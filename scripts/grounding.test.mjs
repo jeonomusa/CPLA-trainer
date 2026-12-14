@@ -13,7 +13,11 @@ import {
   quoteMatchesMaterial,
   GROUNDING_DEFAULT_LIMITS,
 } from "../api/_grounding.js";
-import { parseVerifyCitationsOutput } from "../api/_law_mcp.js";
+import {
+  parseVerifyCitationsOutput,
+  normalizeLawAbbreviations,
+  isStatuteCitation,
+} from "../api/_law_mcp.js";
 import { buildModelChain, MODEL_CHAIN } from "../api/_gemini.js";
 
 test("materials 키 생략과 무관 — sanitize 빈 입력 → usable 0", () => {
@@ -174,6 +178,101 @@ test("트랙 B — JSON이 없으면 ✓/✗ 텍스트 파서로 폴백", () => 
   assert.equal(items.length, 2);
   assert.equal(items[0].status, "valid");
   assert.equal(items[1].status, "error");
+});
+
+/* ── 트랙 B: 법령 약칭 정규화 (MCP 조회 전) ── */
+
+const ABBREVIATION_CASES = [
+  ["민소법", "민사소송법"],
+  ["민집법", "민사집행법"],
+  ["노조법", "노동조합 및 노동관계조정법"],
+  ["근기법", "근로기준법"],
+  ["행소법", "행정소송법"],
+  ["행심법", "행정심판법"],
+  ["행절법", "행정절차법"],
+  ["산재법", "산업재해보상보험법"],
+  ["근퇴법", "근로자퇴직급여 보장법"],
+  ["기간제법", "기간제 및 단시간근로자 보호 등에 관한 법률"],
+  ["파견법", "파견근로자 보호 등에 관한 법률"],
+  ["남녀고용평등법", "남녀고용평등과 일·가정 양립 지원에 관한 법률"],
+];
+
+test("트랙 B — 약칭 12종이 정식 법령명으로 정규화된다", () => {
+  for (const [abbr, full] of ABBREVIATION_CASES) {
+    const out = normalizeLawAbbreviations(`${abbr} 제1조`);
+    assert.equal(out, `${full} 제1조`, `${abbr} → ${full}`);
+    assert.ok(!out.includes(abbr), `${abbr}가 남아 있으면 안 된다`);
+  }
+});
+
+test("트랙 B — 약칭 정규화는 문장 속에서도 조문 번호를 건드리지 않는다", () => {
+  const out = normalizeLawAbbreviations(
+    "민소법 제25조에 따라 관할이 성립하고, 노조법 제82조의 구제신청이 가능하다.",
+  );
+  assert.match(out, /민사소송법 제25조/);
+  assert.match(out, /노동조합 및 노동관계조정법 제82조/);
+  assert.ok(!/민소법|노조법/.test(out));
+});
+
+test("트랙 B — 정규화는 두 번 돌려도 같고, 정식 법령명은 그대로 둔다", () => {
+  const once = normalizeLawAbbreviations("근기법 제26조");
+  assert.equal(normalizeLawAbbreviations(once), once);
+  assert.equal(
+    normalizeLawAbbreviations("민사소송법 제25조"),
+    "민사소송법 제25조",
+  );
+  assert.equal(normalizeLawAbbreviations(""), "");
+});
+
+test("트랙 B — 정규화된 답안은 MCP에 정식 법령명으로 나간다", () => {
+  const answer = "산재법 제37조, 행심법 제27조, 민집법 제24조를 검토한다.";
+  const sent = normalizeLawAbbreviations(answer);
+  for (const full of ["산업재해보상보험법", "행정심판법", "민사집행법"]) {
+    assert.ok(sent.includes(full), `${full} 누락`);
+  }
+  assert.match(answer, /산재법/); // 원본 답안은 그대로다
+});
+
+/* ── 트랙 B: 법령 인용이 아닌 잡음 제거 ── */
+
+test("트랙 B — 비법령 인용('1990년 개정법', '이로써')은 대조 결과에서 뺀다", () => {
+  const raw = `{"검증":[{
+    "인용":"1990년 개정법 제25조","실존":false,"사유":"'1990년 개정법' 과 이름이 일치하는 법령이 없다"
+  },{
+    "인용":"이로써 제65조","실존":true
+  },{
+    "인용":"민사소송법 제25조","실존":true,"조문제목":"관련재판적","원문":"제25조(관련재판적) …"
+  }]}`;
+  const items = parseVerifyCitationsOutput(raw);
+  assert.equal(items.length, 1);
+  assert.equal(items[0].citation, "민사소송법 제25조");
+  assert.equal(items[0].status, "valid");
+});
+
+test("트랙 B — 실제 법령명(약칭·시행령·두 글자 법)은 남긴다", () => {
+  for (const cite of [
+    "근로기준법 제26조",
+    "근로기준법 시행령 제9조",
+    "기간제법 제4조",
+    "민법 제839조의2",
+    "상법 제5조",
+    "헌법 제11조",
+    "노동조합 및 노동관계조정법 제82조",
+    "기간제 및 단시간근로자 보호 등에 관한 법률 제4조",
+    "남녀고용평등과 일·가정 양립 지원에 관한 법률 제7조",
+    "중대재해 처벌 등에 관한 법률 제4조",
+  ]) {
+    assert.equal(isStatuteCitation(cite), true, cite);
+  }
+  for (const cite of ["1990년 개정법 제25조", "이로써 제65조", "동법 제23조", "제65조"]) {
+    assert.equal(isStatuteCitation(cite), false, cite);
+  }
+});
+
+test("트랙 B — 잡음만 있는 응답은 빈 목록(감점 근거 없음)", () => {
+  const raw = `[{"인용":"1990년 개정법 제25조","실존":false}]`;
+  const items = parseVerifyCitationsOutput(raw);
+  assert.deepEqual(items, []);
 });
 
 /* ── P0-2: 폴백 모델 체인 ── */

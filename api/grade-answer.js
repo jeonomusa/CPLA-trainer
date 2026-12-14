@@ -106,6 +106,10 @@ function formatLawVerificationForPrompt(lawVerification) {
     }
   } else if (lawVerification.rawReport) {
     lines.push(truncateText(lawVerification.rawReport, 2000));
+  } else {
+    lines.push(
+      "[법령명이 붙은 조문 인용을 찾지 못했습니다. 답안의 약칭 인용은 정식 법령명 인용과 동일하게 보고, 기준표 대조로만 판단할 것]",
+    );
   }
   return truncateText(lines.join("\n"), 2500);
 }
@@ -171,6 +175,7 @@ function buildPrompt({
 - 채점 기준표에 명시된 법령명·조문 번호(예: 노조법 제82조)를 다른 법률(예: 근로기준법 제28조)로 혼동해 감점하지 마라. 조문 번호는 기준표에 적힌 그대로를 기준으로 판단한다.
 - 감점은 트랙 A/B가 'missing(누락)'·'partial(부분)'·'incorrect(오류)'·'error(틀림/미존재)'로 표시한 항목과, 기준표에 있는데 답안에 없는 내용에만 적용한다.
 - 트랙 B 결과가 생략되었더라도 답안에 적힌 조문을 임의로 다른 조문으로 바꿔 읽지 마라.
+- 수험 표준 법령 약칭(민소법 = 민사소송법, 민집법 = 민사집행법, 노조법 = 노동조합 및 노동관계조정법, 근기법 = 근로기준법, 행소법 = 행정소송법, 행심법 = 행정심판법, 행절법 = 행정절차법, 산재법 = 산업재해보상보험법, 근퇴법 = 근로자퇴직급여 보장법, 기간제법·파견법·남녀고용평등법 등)의 사용 자체는 절대 감점 사유로 삼지 마라. 약칭은 정식 법령명과 동일한 인용으로 보고, 조문 번호와 내용이 맞으면 법적근거(law)·형식(format) 점수를 깎지 말며 deductions·missing·advice에도 이를 문제로 적지 마라. 조문 번호가 틀렸거나 원문과 내용이 다른 경우에만 감점한다.
 
 점수 배점 (만점 100, details 합계 = score):
 - issue(쟁점 파악): 0~25

@@ -11,6 +11,110 @@ const MAX_ITEMS = 20;
 
 let cachedVerifyToolParam = null;
 
+/* ───────────────────── 법령 약칭 → 정식 법령명 정규화 ───────────────────── */
+
+/**
+ * 수험 답안에서 흔히 쓰는 법령 약칭과 정식 법령명.
+ *
+ * 법제처 OPEN LAW MCP `verify_citations`는 "민소법 제25조"처럼 줄인 이름을 법령명으로
+ * 인식하지 못하고 `'민소법' 과 이름이 일치하는 법령이 없다`(실존 false)로 돌려준다.
+ * 그러면 정상 인용이 `틀림/미존재`로 표시되어 법적근거 점수가 깎인다.
+ * 그래서 MCP로 보내는 사본에서만 정식 이름으로 바꾼다(학생 답안·저장 기록은 그대로 둔다).
+ * 긴 약칭이 짧은 약칭에 먹히지 않도록 긴 것부터 나열한다.
+ */
+export const LAW_ABBREVIATIONS = [
+  ["남녀고용평등법", "남녀고용평등과 일·가정 양립 지원에 관한 법률"],
+  ["기간제법", "기간제 및 단시간근로자 보호 등에 관한 법률"],
+  ["파견법", "파견근로자 보호 등에 관한 법률"],
+  ["노조법", "노동조합 및 노동관계조정법"],
+  ["민집법", "민사집행법"],
+  ["민소법", "민사소송법"],
+  ["행소법", "행정소송법"],
+  ["행심법", "행정심판법"],
+  ["행절법", "행정절차법"],
+  ["산재법", "산업재해보상보험법"],
+  ["근퇴법", "근로자퇴직급여 보장법"],
+  ["근기법", "근로기준법"],
+  ["산안법", "산업안전보건법"],
+  ["중처법", "중대재해 처벌 등에 관한 법률"],
+  ["근참법", "근로자참여 및 협력증진에 관한 법률"],
+];
+
+/** 답안 사본의 법령 약칭을 정식 법령명으로 바꾼다(MCP 조회용). */
+export function normalizeLawAbbreviations(text) {
+  let out = String(text || "");
+  if (!out) return "";
+  for (const [abbr, full] of LAW_ABBREVIATIONS) {
+    if (!out.includes(abbr)) continue;
+    out = out.split(abbr).join(full);
+  }
+  return out;
+}
+
+/* ───────────────────── 법령 인용이 아닌 잡음 제거 ───────────────────── */
+
+/** 두 글자여도 실제 법령명인 것만 통과시킨다. */
+const SHORT_STATUTE_NAMES = new Set(["민법", "형법", "상법", "헌법", "세법"]);
+
+/**
+ * 법령명이 여러 단어로 끊기는 경우 마지막 단어가 '법률'로 떨어진다.
+ * ("기간제 및 단시간근로자 보호 등에 관한 법률 제4조")
+ */
+const STATUTE_MARKER_TOKENS = new Set(["법률"]);
+
+/** '법'으로 끝나지만 법령명이 아닌 일반 명사 — MCP가 앞 단어를 법령명으로 잘못 잡는 경우를 걷어낸다. */
+const NON_STATUTE_TOKENS = new Set([
+  "개정법",
+  "현행법",
+  "구법",
+  "신법",
+  "위법",
+  "적법",
+  "불법",
+  "합법",
+  "방법",
+  "수법",
+  "요법",
+  "어법",
+  "문법",
+  "화법",
+  "용법",
+  "기법",
+  "모법",
+  "본법",
+  "동법",
+  "당해법",
+  "관련법",
+  "특별법",
+  "일반법",
+  "실정법",
+  "성문법",
+  "관습법",
+  "판례법",
+  "준용법",
+]);
+
+/**
+ * 인용 문자열 안에 실제 법령명이 있는지 판단한다.
+ * ("1990년 개정법 제25조", "이로써 제65조" 같은 비법령 인용을 걸러내기 위한 검사)
+ */
+export function isStatuteCitation(citation) {
+  const tokens = String(citation || "")
+    .replace(/[「」『』\[\]{}()<>“”"'`·,;:]/g, " ")
+    .split(/\s+/)
+    .filter(Boolean);
+
+  return tokens.some((raw) => {
+    const tok = raw.replace(/[^가-힣A-Za-z0-9]/g, "");
+    if (!tok) return false;
+    if (SHORT_STATUTE_NAMES.has(tok)) return true;
+    if (STATUTE_MARKER_TOKENS.has(tok)) return true;
+    if (NON_STATUTE_TOKENS.has(tok)) return false;
+    if (tok.length < 3) return false;
+    return /(법|법률|령|규칙|규정|조약|예규|고시)$/.test(tok);
+  });
+}
+
 /**
  * 답안에 법령·조문 인용 후보가 있는지 빠르게 사전 판별
  * (조문 언급이 전혀 없으면 MCP 네트워크 호출을 건너뜀)
@@ -20,7 +124,7 @@ export function hasLawCitationCandidate(text) {
   if (!s.trim()) return false;
   const patterns = [
     /제\s*\d+\s*조/,
-    /(근로기준법|근기법|노동조합|노조법|산업재해|산재법|기간제법|파견법|최저임금법|남녀고용평등법|퇴직급여|행정소송법|행소법|행정심판법|행심법|행정절차법|민법|민사소송법|상법|헌법|노동위원회법|근로자참여법|고용보험법|채용절차법|중대재해)/,
+    /(근로기준법|근기법|노동조합|노조법|산업재해|산재법|기간제법|파견법|최저임금법|남녀고용평등법|퇴직급여|근퇴법|행정소송법|행소법|행정심판법|행심법|행정절차법|행절법|민법|민사소송법|민소법|민사집행법|민집법|상법|헌법|노동위원회법|근로자참여법|근참법|고용보험법|채용절차법|중대재해|중처법|산업안전보건법|산안법)/,
     /(시행령|시행규칙)\s*제?\s*\d+/,
   ];
   return patterns.some((re) => re.test(s));
@@ -333,14 +437,21 @@ function parseLegacyStatusLines(text) {
  * 1) JSON 응답(`{"검증":[{"인용":..., "실존":true/false, ...}]}`)을 최우선으로 파싱하고,
  * 2) JSON이 전혀 없을 때만 구 `✓/✗` 줄 파서로 폴백한다.
  */
-export function parseVerifyCitationsOutput(rawReport) {
+function parseVerifyCitationsInternal(rawReport) {
   const text = String(rawReport || "").trim();
-  if (!text) return [];
+  if (!text) return { items: [], dropped: 0 };
 
   const jsonItems = parseJsonVerifications(text);
-  if (jsonItems && jsonItems.length > 0) return jsonItems;
+  const source =
+    jsonItems && jsonItems.length > 0 ? jsonItems : parseLegacyStatusLines(text);
 
-  return parseLegacyStatusLines(text);
+  // 법령명이 없는 인용("1990년 개정법 제25조", "이로써 제65조" 등)은 대조 결과에서 뺀다.
+  const items = source.filter((it) => it && isStatuteCitation(it.citation));
+  return { items, dropped: source.length - items.length };
+}
+
+export function parseVerifyCitationsOutput(rawReport) {
+  return parseVerifyCitationsInternal(rawReport).items;
 }
 
 /** 원문이 JSON 응답이면 UI에 그대로 노출하지 않도록 걸러낸다 */
@@ -361,6 +472,8 @@ export async function verifyLawCitationsViaMcp(answerText, options = {}) {
   const url = options.url || DEFAULT_LAW_MCP_URL;
   const timeoutMs = options.timeoutMs ?? 15000;
   const text = String(answerText || "").trim();
+  // 법령 약칭은 MCP가 법령명으로 인식하지 못하므로 조회용 사본만 정식 이름으로 바꾼다.
+  const queryText = normalizeLawAbbreviations(text);
 
   if (!hasLawCitationCandidate(text)) {
     return {
@@ -426,7 +539,7 @@ export async function verifyLawCitationsViaMcp(answerText, options = {}) {
       method: "tools/call",
       params: {
         name: "verify_citations",
-        arguments: { [cachedVerifyToolParam]: text.slice(0, 8000) },
+        arguments: { [cachedVerifyToolParam]: queryText.slice(0, 8000) },
       },
       id: 3,
       sessionId,
@@ -435,7 +548,7 @@ export async function verifyLawCitationsViaMcp(answerText, options = {}) {
 
     // 자르기 전 원문 전체에서 파싱해야 JSON이 중간에 끊기지 않는다.
     const fullText = extractTextFromMcpToolResult(callRes.result);
-    const items = parseVerifyCitationsOutput(fullText);
+    const { items, dropped } = parseVerifyCitationsInternal(fullText);
     const errorCount = items.filter((x) => x.status === "error").length;
     const validCount = items.filter((x) => x.status === "valid").length;
 
@@ -447,6 +560,8 @@ export async function verifyLawCitationsViaMcp(answerText, options = {}) {
       items,
       errorCount,
       validCount,
+      // 법령명이 없어 대조에서 뺀 인용 수(로그·디버그용)
+      droppedNonStatute: dropped,
       // JSON 원문 조각은 화면·프롬프트에 그대로 노출하지 않는다.
       rawReport: looksLikeJsonReport(fullText) ? "" : fullText.slice(0, 3000),
       elapsedMs: Date.now() - started,

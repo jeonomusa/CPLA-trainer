@@ -1119,21 +1119,59 @@
       }
     }
 
+    // 과목 select에 없는 과목(예전 기록·직접 입력 과목)이면 옵션을 만들어 준다.
+    function ensureExamSubjectOption(subject) {
+      const el = document.getElementById('exam-subject');
+      if (!el || !subject) return;
+      const exists = Array.from(el.options).some(o => o.value === subject || o.textContent.trim() === subject);
+      if (!exists) { const opt = document.createElement('option'); opt.value = subject; opt.textContent = subject; el.appendChild(opt); }
+      el.value = subject;
+    }
+
+    function setExamTimeOption(minutes) {
+      const timeEl = document.getElementById('exam-time');
+      if (!timeEl || !minutes) return;
+      const val = String(minutes);
+      const exists = Array.from(timeEl.options).some(o => o.value === val);
+      if (!exists) { const opt = document.createElement('option'); opt.value = val; opt.textContent = `${val}분`; timeEl.appendChild(opt); }
+      timeEl.value = val;
+      const pagesEl = document.getElementById('exam-pages');
+      if (pagesEl) pagesEl.textContent = Math.max(1, Math.floor(Number(minutes) / 5) || 1);
+    }
+
     function retryExam(id) {
       const record = db.history.find(h => String(h.id) === String(id));
       if(!record) return;
-      
-      document.getElementById('exam-subject').value = record.subject;
-      document.getElementById('exam-direct-q').value = record.question || '문제 내용을 불러올 수 없습니다.';
-      
+
+      // ① 과목 복원 (목록에 없는 과목이면 옵션을 추가)
+      ensureExamSubjectOption(String(record.subject || '').trim());
+
+      // ② 채점 기준표는 기록에 저장된 원문 그대로 복원한다.
+      //    예전 코드는 [기본 모범답안 및 배점]·[강사 채점평…] 헤더 줄을 정규식으로 지워
+      //    배점표 구조가 사라지고 배점 내용이 '강사 채점평'으로 잘못 묶렸다.
+      const rubricText = String(record.rubric || '').trim();
       document.querySelector('input[name="rubric-mode"][value="text"]').click();
       toggleRubricMode();
-      
-      let prevRubric = record.rubric || '';
-      prevRubric = prevRubric.replace(/\[강사 채점평 및 주의사항.*?\]\n/g, '').replace(/\[기본 모범답안 및 배점\]\n/g, '').trim();
-      document.getElementById('exam-rubric-text').value = prevRubric;
-      
+      document.getElementById('exam-rubric-text').value = rubricText;
+      examState.uploadedRubricText = '';
+      const fileEl = document.getElementById('exam-rubric-file'); if (fileEl) fileEl.value = '';
+      const rubricNameEl = document.getElementById('exam-rubric-name');
+      if (rubricNameEl) rubricNameEl.innerHTML = '<i class="ri-upload-cloud-2-line mr-1"></i>여기를 눌러 PDF 첨부';
+      const rubricPreviewEl = document.getElementById('exam-rubric-preview'); if (rubricPreviewEl) rubricPreviewEl.value = '';
+      const previewArea = document.getElementById('rubric-preview-area'); if (previewArea) previewArea.classList.add('hidden');
+
+      // ③ 화면 전환 — navigate('exam')이 문제 목록을 다시 그리면서 지문 입력란을 비우므로,
+      //    지문은 화면을 띄운 뒤 마지막에 채운다.
       navigate('exam');
+      const qSelect = document.getElementById('exam-question-select'); if (qSelect) qSelect.value = '';
+      document.getElementById('exam-direct-q').value = String(record.question || '').trim() || '문제 내용을 불러올 수 없습니다.';
+
+      // ④ 시험 시간도 기록이 있으면 함께 복원
+      if (record.time) setExamTimeOption(record.time);
+
+      document.getElementById('exam-room').style.display = 'none';
+      document.getElementById('exam-setup').style.display = 'block';
+      const examPage = document.getElementById('page-exam'); if (examPage) examPage.classList.add('exam-running');
       showMsg("과거 모의고사 세팅이 완료되었습니다. 타이머를 확인하고 시작하세요!");
     }
 
@@ -2505,19 +2543,26 @@
       
       let baseRubric = '';
       if (id) { const q = db.questions.find(x => String(x.id) === String(id)); if (q) baseRubric = q.rubric; }
-      
-      let combinedRubric = '';
-      if (baseRubric) combinedRubric += `[기본 모범답안 및 배점]\n${baseRubric}\n\n`;
-      
+
       let finalRubricInput = '';
       const rMode = document.querySelector('input[name="rubric-mode"]:checked').value;
       if (rMode === 'text') {
         finalRubricInput = document.getElementById('exam-rubric-text').value.trim();
       } else {
-        finalRubricInput = examState.uploadedRubricText;
+        finalRubricInput = examState.uploadedRubricText || '';
       }
-      
-      if (finalRubricInput) combinedRubric += `[강사 채점평 및 주의사항 (가장 중요하게 반영할 것)]\n${finalRubricInput}`;
+
+      // '동일 조건 다시 풀기'로 복원한 기준표는 이미 [기본 모범답안 및 배점]·[강사 채점평…] 헤더를 갖고 있다.
+      // 그대로 넣어 헤더가 중복되거나 배점표가 채점평으로 잘못 묶이지 않게 한다.
+      const hasBaseHeader = /\[기본 모범답안 및 배점\]/.test(finalRubricInput);
+      const hasNoteHeader = /\[강사 채점평 및 주의사항/.test(finalRubricInput);
+
+      let combinedRubric = '';
+      if (baseRubric && !hasBaseHeader) combinedRubric += `[기본 모범답안 및 배점]\n${baseRubric}\n\n`;
+      if (finalRubricInput) {
+        if (hasBaseHeader || hasNoteHeader) combinedRubric += finalRubricInput;
+        else combinedRubric += `[강사 채점평 및 주의사항 (가장 중요하게 반영할 것)]\n${finalRubricInput}`;
+      }
 
       if (!qText) { showMsg("문제를 입력해주세요."); return; }
 
@@ -2925,6 +2970,8 @@
             subject: examState.subject,
             question: examState.question,
             rubric: examState.rubric,
+            // '동일 조건 다시 풀기'에서 시간까지 같은 조건으로 복원하려고 함께 저장한다.
+            time: examState.time,
             score: result.score,
             feedback: result,
             fullAnswer,
