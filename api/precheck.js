@@ -15,7 +15,6 @@
 
 import {
   FAST_MODEL,
-  FALLBACK_MODEL,
   setCors,
   sendJson,
   readJsonBody,
@@ -24,9 +23,19 @@ import {
 } from "./_gemini.js";
 import { verifyLawCitationsViaMcp } from "./_law_mcp.js";
 
-const MAX_QUESTION = 4000;
-const MAX_RUBRIC = 14000;
-const MAX_ANSWER = 8000;
+// 고품질 180초 모드 — 입력 허용 분량 확대(vercel.json maxDuration 180)
+const MAX_QUESTION = 8000;
+const MAX_RUBRIC = 28000;
+const MAX_ANSWER = 16000;
+
+// 호출당 타임아웃 / 단계 총 예산
+const RUBRIC_CALL_TIMEOUT_MS = 45000;
+const RUBRIC_TOTAL_BUDGET_MS = 110000;
+const LAW_MCP_TIMEOUT_MS = 15000;
+
+// 트랙 A thinkingBudget (환경변수로 조절 가능)
+const RUBRIC_THINKING_BUDGET =
+  Number(process.env.GEMINI_THINKING_BUDGET_TRACK_A) || 1024;
 
 /* ───────────────────────── 트랙 A: 기준표 쟁점·판례 대조 ───────────────────────── */
 
@@ -127,14 +136,14 @@ async function handleRubricTrack(res, body) {
   });
   const schema = buildRubricCheckSchema();
 
-  const { data, usedModel, elapsedMs, fallbackUsed } =
+  const { data, usedModel, elapsedMs, fallbackUsed, attempts } =
     await callGeminiWithFallback({
       prompt,
       schema,
       model: FAST_MODEL,
-      fallbackModel: FALLBACK_MODEL,
-      timeoutMs: 18000,
-      maxTotalMs: 36000,
+      timeoutMs: RUBRIC_CALL_TIMEOUT_MS,
+      maxTotalMs: RUBRIC_TOTAL_BUDGET_MS,
+      thinkingBudget: RUBRIC_THINKING_BUDGET,
     });
 
   const items = Array.isArray(data?.items) ? data.items.slice(0, 10) : [];
@@ -155,6 +164,7 @@ async function handleRubricTrack(res, body) {
     missingPrecedents,
     usedModel,
     fallbackUsed,
+    attempts,
     elapsedMs,
   });
 }
@@ -179,7 +189,7 @@ async function handleLawTrack(res, body) {
   }
 
   const result = await verifyLawCitationsViaMcp(fullAnswer, {
-    timeoutMs: 7500,
+    timeoutMs: LAW_MCP_TIMEOUT_MS,
   });
 
   return sendJson(res, 200, result);

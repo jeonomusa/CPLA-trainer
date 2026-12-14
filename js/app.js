@@ -226,6 +226,8 @@
       const renderLoading = (text) => {
         const t = text == null ? '' : String(text);
         if (overlayLoading) {
+          // 2단계 투트랙 파이프라인(grading-pipeline.js)이 "1/2단계 → 2/2단계" 문구를 소유하는 동안에는 덮지 않음
+          if (typeof window !== 'undefined' && window.__cplaPipelineStatusActive) return;
           const lt = document.getElementById('loading-text');
           if (lt) lt.textContent = t;
         } else if (statusEl) {
@@ -2826,6 +2828,45 @@
       }
     }
 
+    const EXAM_DRAFT_KEY = 'cpla_draft_exam_answer';
+
+    /** 제출 직전 답안·문제·루브릭을 localStorage에 임시 저장(채점 성공 시 삭제) */
+    function saveExamDraft(fullAnswer) {
+      try {
+        localStorage.setItem(EXAM_DRAFT_KEY, JSON.stringify({
+          savedAt: Date.now(),
+          subject: examState.subject,
+          question: examState.question,
+          rubric: examState.rubric,
+          answers: examState.answers || {},
+          fullAnswer: String(fullAnswer || ''),
+        }));
+      } catch (e) {}
+    }
+
+    function clearExamDraft() {
+      try { localStorage.removeItem(EXAM_DRAFT_KEY); } catch (e) {}
+    }
+
+    function removeExamSubmitError() {
+      const el = document.getElementById('exam-submit-error');
+      if (el) el.remove();
+    }
+
+    /** 채점 실패 시 시험 화면 안에 남는 안내(사라지지 않고 바로 재제출 가능) */
+    function showExamSubmitError(msg) {
+      const room = document.getElementById('exam-room');
+      if (!room) return;
+      removeExamSubmitError();
+      const box = document.createElement('div');
+      box.id = 'exam-submit-error';
+      box.className = 'mx-3 md:mx-auto mt-3 max-w-3xl rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-left';
+      box.innerHTML = `<p class="text-[12px] md:text-[13px] font-bold text-rose-800 whitespace-pre-wrap">${escapeHtml(msg)}</p>` +
+        `<p class="text-[11px] text-rose-700 mt-1">작성하신 답안은 그대로 남아 있습니다. 위 메시지를 확인한 뒤 바로 다시 제출할 수 있습니다.</p>` +
+        `<button type="button" onclick="performSubmitExam()" class="mt-2 inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-extrabold active:scale-95"><i class="ri-refresh-line"></i>다시 제출</button>`;
+      room.insertBefore(box, room.firstChild);
+    }
+
     async function performSubmitExam() {
       const submitBtn = document.getElementById('exam-submit-btn');
 
@@ -2841,9 +2882,11 @@
         execute: async () => {
           exitFullScreen();
           clearInterval(examState.timer);
+          removeExamSubmitError();
           const fullAnswer = Object.keys(examState.answers).sort((a, b) => {
             const [ap, al] = a.split('-').map(Number); const [bp, bl] = b.split('-').map(Number); return ap !== bp ? ap - bp : al - bl;
           }).map(k => examState.answers[k]).filter(v => v.trim()).join('\n');
+          saveExamDraft(fullAnswer);
           const submitGroundingPack = gatherExamGroundingMaterials(examState.subject, examState.question, {
             userAnswer: fullAnswer,
             maxItems: 14,
@@ -2897,12 +2940,16 @@
 
           document.getElementById('exam-room').style.display = 'none';
           document.getElementById('exam-setup').style.display = 'block';
+          clearExamDraft();
+          removeExamSubmitError();
           renderExamResult(record);
         },
         onError: (msg) => {
+          // 채점이 실패해도 시험 화면과 작성 답안을 유지한다(바로 재제출 가능).
+          document.getElementById('exam-setup').style.display = 'none';
+          document.getElementById('exam-room').style.display = 'block';
           showMsg(msg);
-          document.getElementById('exam-room').style.display = 'none';
-          document.getElementById('exam-setup').style.display = 'block';
+          showExamSubmitError(msg);
         },
       });
     }

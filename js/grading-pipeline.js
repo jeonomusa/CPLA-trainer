@@ -1,35 +1,19 @@
 /**
  * CPLA 트레이너 2단계 투트랙 채점 파이프라인 (프론트엔드 오케스트레이터)
- * - 1단계: /api/check-rubric (트랙 A: 쟁점·판례 대조) + /api/verify-law (트랙 B: 법제처 MCP 조문·숫자 대조) 병렬 실행
- * - 2단계: /api/grade-answer (최종 채점, 120초 중복 레거시 재시도 제거)
- * - 채점 결과 화면에 사전 검증 리포트(쟁점·판례 체크리스트 + 틀린 조문 표시 + 사용 모델 배지) 렌더링
+ * - 1단계: /api/precheck?track=rubric (트랙 A: 쟁점·판례 대조) + /api/precheck?track=law (트랙 B: 법제처 MCP 조문·숫자 대조) 병렬 실행
+ * - 2단계: /api/grade-answer (최종 채점)
+ * - 채점 중에는 window.__cplaPipelineStatusActive = true 로 로딩 문구를 파이프라인이 소유
+ *   (app.js runAiButtonAction 타이머가 #loading-text를 덮지 않게 함)
+ * - 단계별 소요시간을 결과 화면과 console(`[CPLA-TIMING]`)에 출력
+ * - 채점 결과 화면에 사전 검증 리포트(쟁점·판례 체크리스트 + 틀린 조문 표시 + 사용 모델/소요시간) 렌더링,
+ *   신규 채점(groundingReasonType: rubric_and_law_mcp | question_only)에서는 구 플래시카드 근거 UI를 숨김
  */
 (function () {
-  // app.js의 runAiButtonAction이 채점 중 0.5초마다 자체 문구로 #loading-text를 덮어쓴다.
-  // 단계 문구(1/2단계 → 2/2단계)가 화면에 보이도록, 채점이 끝날 때까지 문구를 되살린다.
-  let gradeStageText = "";
-  let gradeStageKeeper = null;
-
   function setLoadingOverlayText(text) {
     if (!text) return;
-    gradeStageText = String(text);
+    window.__cplaPipelineStatus = String(text);
     const el = document.getElementById("loading-text");
-    if (el) el.textContent = gradeStageText;
-    if (gradeStageKeeper) return;
-    gradeStageKeeper = setInterval(() => {
-      const t = document.getElementById("loading-text");
-      if (t && gradeStageText && t.textContent !== gradeStageText) {
-        t.textContent = gradeStageText;
-      }
-    }, 200);
-  }
-
-  function clearLoadingStageKeeper() {
-    gradeStageText = "";
-    if (gradeStageKeeper) {
-      clearInterval(gradeStageKeeper);
-      gradeStageKeeper = null;
-    }
+    if (el) el.textContent = String(text);
   }
 
   function escapeHtml(s) {
@@ -56,6 +40,10 @@
     }
   }
 
+  function secs(ms) {
+    return `${(Math.max(0, ms) / 1000).toFixed(1)}초`;
+  }
+
   // 기존 gradeAnswerViaServer를 2단계 투트랙 파이프라인으로 교체
   window.gradeAnswerViaServer = async function gradeAnswerTwoTrack(body) {
     const subject = String(body?.subject || "").trim();
@@ -63,51 +51,70 @@
     const rubric = String(body?.rubric || "").trim();
     const fullAnswer = String(body?.fullAnswer || "").trim();
 
+    const startedAt = Date.now();
+    window.__cplaPipelineStatusActive = true;
+
     setLoadingOverlayText(
       "1/2단계: 쟁점·판례 기준표 대조 및 법제처 원문 조문 검증 중...",
     );
 
-    const [rubricCheck, lawVerification] = await Promise.all([
-      postJsonSafe(
-        "/api/precheck?track=rubric",
-        { subject, question, rubric, fullAnswer },
-        {
-          checked: false,
-          skipped: true,
-          skipReason: "client_fetch_error",
-          summary: "사전 기준표 대조를 건너뛰고 최종 채점으로 진행합니다.",
-          items: [],
-          missingIssues: [],
-          missingPrecedents: [],
-        },
-      ),
-      postJsonSafe(
-        "/api/precheck?track=law",
-        { subject, question, fullAnswer },
-        {
-          ok: false,
-          checked: false,
-          skipped: true,
-          skipReason: "client_fetch_error",
-          items: [],
-          errorCount: 0,
-          validCount: 0,
-          rawReport: "",
-        },
-      ),
-    ]);
-
-    const lawNote = lawVerification?.checked
-      ? lawVerification.errorCount > 0
-        ? `조문 오류 ${lawVerification.errorCount}건 감지`
-        : "조문 원문 대조 완료"
-      : "조문 대조 생략";
-
-    setLoadingOverlayText(
-      `2/2단계: 사전 검증 완료(${lawNote}) · 최종 점수 및 피드백 생성 중...`,
-    );
-
     try {
+      let trackAMs = 0;
+      let trackBMs = 0;
+
+      const [rubricCheck, lawVerification] = await Promise.all([
+        (async () => {
+          const s = Date.now();
+          const out = await postJsonSafe(
+            "/api/precheck?track=rubric",
+            { subject, question, rubric, fullAnswer },
+            {
+              checked: false,
+              skipped: true,
+              skipReason: "client_fetch_error",
+              summary: "사전 기준표 대조를 건너뛰고 최종 채점으로 진행합니다.",
+              items: [],
+              missingIssues: [],
+              missingPrecedents: [],
+            },
+          );
+          trackAMs = Date.now() - s;
+          return out;
+        })(),
+        (async () => {
+          const s = Date.now();
+          const out = await postJsonSafe(
+            "/api/precheck?track=law",
+            { subject, question, fullAnswer },
+            {
+              ok: false,
+              checked: false,
+              skipped: true,
+              skipReason: "client_fetch_error",
+              items: [],
+              errorCount: 0,
+              validCount: 0,
+              rawReport: "",
+            },
+          );
+          trackBMs = Date.now() - s;
+          return out;
+        })(),
+      ]);
+
+      const stage1ParallelMs = Date.now() - startedAt;
+
+      const lawNote = lawVerification?.checked
+        ? lawVerification.errorCount > 0
+          ? `조문 오류 ${lawVerification.errorCount}건 감지`
+          : "조문 원문 대조 완료"
+        : "조문 대조 생략";
+
+      setLoadingOverlayText(
+        `2/2단계: 사전 검증 완료(${lawNote}) · 최종 점수 및 피드백 생성 중...`,
+      );
+
+      const stage2Start = Date.now();
       const res = await fetch("/api/grade-answer", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -120,6 +127,7 @@
           lawVerification,
         }),
       });
+      const stage2Ms = Date.now() - stage2Start;
 
       let data = null;
       try {
@@ -131,21 +139,44 @@
           (data && data.message) ||
           (res.status === 504
             ? "채점 서버 응답 시간이 초과되었습니다. 작성하신 답안은 그대로 남아 있으니 잠시 후 다시 시도해 주세요."
-            : `채점 서버 오류 (HTTP ${res.status})`);
+            : res.status === 503
+              ? "AI 서버가 일시적으로 혼잡합니다. 답안은 유지되어 있으니 잠시 후 다시 제출해 주세요."
+              : `채점 서버 오류 (HTTP ${res.status})`);
         const err = new Error(msg);
         err.httpStatus = res.status;
         throw err;
       }
 
+      const timing = {
+        trackAMs,
+        trackBMs,
+        stage1ParallelMs,
+        stage2Ms,
+        totalMs: Date.now() - startedAt,
+        usedModel: data?.usedModel || null,
+        fallbackUsed: data?.fallbackUsed === true,
+        trackAUsedModel: rubricCheck?.usedModel || null,
+        stage1Skip: {
+          rubric: rubricCheck?.checked === false ? rubricCheck?.skipReason || "skipped" : "",
+          law: lawVerification?.checked === false ? lawVerification?.skipReason || "skipped" : "",
+        },
+        attempts: data?.attempts || null,
+      };
+      try {
+        console.log("[CPLA-TIMING] " + JSON.stringify(timing));
+      } catch {}
+
       return {
         ...data,
         rubricCheck: data?.rubricCheck || rubricCheck,
         lawVerification: data?.lawVerification || lawVerification,
+        pipelineTiming: timing,
       };
     } finally {
-      clearLoadingStageKeeper();
+      window.__cplaPipelineStatusActive = false;
+      window.__cplaPipelineStatus = "";
     }
-  }; 
+  };
 
   function statusBadge(status) {
     const map = {
@@ -175,18 +206,45 @@
 
     const rc = fb?.rubricCheck;
     const lv = fb?.lawVerification;
-    if (!rc && !lv && !fb?.usedModel) {
+    const tm = fb?.pipelineTiming;
+    if (!rc && !lv && !fb?.usedModel && !tm) {
       panel.innerHTML = "";
       return;
+    }
+
+    let timingHtml = "";
+    if (tm) {
+      const parts = [];
+      if (typeof tm.trackAMs === "number") parts.push(`기준표 ${secs(tm.trackAMs)}`);
+      if (typeof tm.trackBMs === "number") parts.push(`법령 ${secs(tm.trackBMs)}`);
+      if (typeof tm.stage2Ms === "number") parts.push(`최종 채점 ${secs(tm.stage2Ms)}`);
+      if (typeof tm.totalMs === "number") parts.push(`총 ${secs(tm.totalMs)}`);
+      timingHtml = `<div class="text-[11px] text-slate-500 flex flex-wrap items-center gap-x-2 gap-y-1">
+          <span class="font-bold text-slate-600">1단계</span><span>${escapeHtml(
+            `기준표·법령 병렬 ${secs(tm.stage1ParallelMs)}`,
+          )}</span>
+          <span class="text-slate-300">·</span><span>${escapeHtml(parts.join(" · "))}</span>
+        </div>`;
     }
 
     const modelHtml = fb?.usedModel
       ? `<div class="text-[11px] text-slate-400 flex flex-wrap items-center gap-2">
           <span>채점 모델: <strong class="text-slate-600">${escapeHtml(fb.usedModel)}</strong></span>
           ${fb.fallbackUsed ? '<span class="px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 font-semibold">폴백 자동 전환</span>' : ""}
-          ${typeof fb.elapsedMs === "number" ? `<span>(${(fb.elapsedMs / 1000).toFixed(1)}초)</span>` : ""}
+          ${typeof fb.elapsedMs === "number" ? `<span>(서버 ${secs(fb.elapsedMs)})</span>` : ""}
         </div>`
       : "";
+
+    const deductions = Array.isArray(fb?.deductions) ? fb.deductions : [];
+    const deductionHtml =
+      deductions.length > 0
+        ? `<div class="p-3.5 rounded-xl bg-rose-50/60 border border-rose-100">
+            <div class="text-xs font-extrabold text-rose-800">감점 포인트</div>
+            <ul class="mt-2 list-disc pl-4 text-xs text-slate-700 space-y-1">${deductions
+              .map((d) => `<li>${escapeHtml(String(d))}</li>`)
+              .join("")}</ul>
+          </div>`
+        : "";
 
     let rubricHtml = "";
     if (rc) {
@@ -240,7 +298,27 @@
       </div>`;
     }
 
-    panel.innerHTML = `${modelHtml}${rubricHtml}${lawHtml}`;
+    panel.innerHTML = `${modelHtml}${timingHtml}${deductionHtml}${rubricHtml}${lawHtml}`;
+  }
+
+  // 신규 채점 결과는 구(舊) 플래시카드 근거 UI를 숨기고 사전 검증 패널만 남긴다.
+  const NEW_GROUNDING_TYPES = ["rubric_and_law_mcp", "question_only"];
+
+  function hideLegacyGroundingUi() {
+    [
+      "res-grounding-banner",
+      "res-grounding-actions",
+      "res-grounding-action-banner",
+      "res-grounding-action-buttons",
+      "res-grade-grounding-row",
+      "res-grounding-used-wrap",
+      "res-grounding-debug",
+    ].forEach((id) => {
+      const el = document.getElementById(id);
+      if (!el) return;
+      el.classList.add("hidden");
+      el.innerHTML = "";
+    });
   }
 
   // 기존 renderExamResult 래핑하여 사전 검증 리포트 패널 표시
@@ -248,7 +326,11 @@
   if (typeof origRenderExamResult === "function") {
     window.renderExamResult = function wrappedRenderExamResult(data) {
       origRenderExamResult.call(this, data);
-      renderPrecheckPanel(data?.feedback || {});
+      const fb = data?.feedback || {};
+      if (NEW_GROUNDING_TYPES.includes(fb.groundingReasonType)) {
+        hideLegacyGroundingUi();
+      }
+      renderPrecheckPanel(fb);
     };
   }
 })();

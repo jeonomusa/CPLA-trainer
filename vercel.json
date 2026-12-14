@@ -1,13 +1,13 @@
 {
   "functions": {
     "api/precheck.js": {
-      "maxDuration": 60
+      "maxDuration": 180
     },
     "api/grade-answer.js": {
-      "maxDuration": 60
+      "maxDuration": 180
     },
     "api/exam-grounded-explain.js": {
-      "maxDuration": 60
+      "maxDuration": 180
     }
   }
 }

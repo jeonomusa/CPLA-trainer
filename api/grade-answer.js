@@ -8,7 +8,6 @@
 
 import {
   PRIMARY_MODEL,
-  FALLBACK_MODEL,
   setCors,
   sendJson,
   safeInt,
@@ -18,10 +17,18 @@ import {
   callGeminiWithFallback,
 } from "./_gemini.js";
 
-const MAX_QUESTION = 4000;
-const MAX_RUBRIC = 14000;
-const MAX_FULL_ANSWER = 8000;
+// 고품질 180초 모드 — 입력 허용 분량 확대(vercel.json maxDuration 180)
+const MAX_QUESTION = 8000;
+const MAX_RUBRIC = 28000;
+const MAX_FULL_ANSWER = 16000;
 const MAX_REQUEST_BODY_BYTES = 2_000_000;
+
+// 최종 채점 호출당 타임아웃 / 단계 총 예산
+const GRADE_CALL_TIMEOUT_MS = 60000;
+const GRADE_TOTAL_BUDGET_MS = 150000;
+
+// 최종 채점 thinkingBudget (환경변수 GEMINI_THINKING_BUDGET로 조절 가능)
+const GRADE_THINKING_BUDGET = Number(process.env.GEMINI_THINKING_BUDGET) || 2048;
 
 function normalizeCoreScores(result) {
   const details =
@@ -159,6 +166,12 @@ function buildPrompt({
 4) 소문항 배점표, 답안 분량 적정성, 목차 체계(Ⅰ. → 1. → (1))와 사안의 포섭 완성도를 형식(format)과 논리(logic)에 반영한다.
 5) 출력은 간결하게 압축한다: feedback·good·missing·advice는 각 2~3문장, deductions는 핵심 3~5개, next3는 실행 과제 3개.
 
+[절대 규칙 — 사전 검증 결과 뒤집기 금지]
+- 트랙 A에서 'matched(충족)'로 확인된 쟁점·판례·조문과 트랙 B에서 'valid(일치)'로 확인된 조문을 임의로 '오인용'이라며 뒤집어 감점하지 마라.
+- 채점 기준표에 명시된 법령명·조문 번호(예: 노조법 제82조)를 다른 법률(예: 근로기준법 제28조)로 혼동해 감점하지 마라. 조문 번호는 기준표에 적힌 그대로를 기준으로 판단한다.
+- 감점은 트랙 A/B가 'missing(누락)'·'partial(부분)'·'incorrect(오류)'·'error(틀림/미존재)'로 표시한 항목과, 기준표에 있는데 답안에 없는 내용에만 적용한다.
+- 트랙 B 결과가 생략되었더라도 답안에 적힌 조문을 임의로 다른 조문으로 바꿔 읽지 마라.
+
 점수 배점 (만점 100, details 합계 = score):
 - issue(쟁점 파악): 0~25
 - law(법적 근거·조문·판례): 0~30
@@ -237,14 +250,14 @@ export default async function handler(req, res) {
       lawVerificationBlock: formatLawVerificationForPrompt(lawVerification),
     });
 
-    const { data: raw, usedModel, elapsedMs, fallbackUsed } =
+    const { data: raw, usedModel, elapsedMs, fallbackUsed, attempts } =
       await callGeminiWithFallback({
         prompt,
         schema: buildSchema(),
         model: PRIMARY_MODEL,
-        fallbackModel: FALLBACK_MODEL,
-        timeoutMs: 22000,
-        maxTotalMs: 48000,
+        timeoutMs: GRADE_CALL_TIMEOUT_MS,
+        maxTotalMs: GRADE_TOTAL_BUDGET_MS,
+        thinkingBudget: GRADE_THINKING_BUDGET,
       });
 
     const core = normalizeCoreScores(raw);
@@ -268,6 +281,7 @@ export default async function handler(req, res) {
         : "question_only",
       usedModel,
       fallbackUsed,
+      attempts,
       elapsedMs,
       rubricCheck,
       lawVerification,
@@ -283,6 +297,9 @@ export default async function handler(req, res) {
     let message = e?.message || "Server error";
     if (status === 429) {
       message = "무료 API 호출 한도를 초과했습니다. 잠시 후 시도해주세요.";
+    } else if (status === 503) {
+      message =
+        "AI 서버가 일시적으로 혼잡합니다. 답안은 유지되어 있으니 잠시 후 다시 제출해 주세요.";
     } else if (status === 504) {
       message =
         "채점 AI 응답이 지연되어 시간 초과되었습니다. 작성하신 답안은 그대로 남아 있으니 잠시 후 다시 제출해 주세요.";
