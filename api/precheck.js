@@ -246,7 +246,14 @@ export default async function handler(req, res) {
   try {
     return await handleRubricTrack(res, body);
   } catch (e) {
-    console.error("[precheck:rubric] failed:", e?.stack || e);
+    console.error(
+      "[precheck:rubric] failed:",
+      String(e?.message || e).slice(0, 300),
+      "status=",
+      e?.statusCode,
+      "attempts=",
+      JSON.stringify(e?.attempts || []),
+    );
     return sendJson(res, 200, {
       checked: false,
       skipped: true,

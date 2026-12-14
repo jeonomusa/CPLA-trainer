@@ -287,7 +287,14 @@ export default async function handler(req, res) {
       lawVerification,
     });
   } catch (e) {
-    console.error("[grade-answer] failed:", e?.stack || e);
+    console.error(
+      "[grade-answer] failed:",
+      String(e?.message || e).slice(0, 300),
+      "status=",
+      e?.statusCode,
+      "attempts=",
+      JSON.stringify(e?.attempts || []),
+    );
     const status =
       typeof e?.statusCode === "number"
         ? e.statusCode
