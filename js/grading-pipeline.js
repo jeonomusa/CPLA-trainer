@@ -220,6 +220,53 @@
     return `<span class="inline-block px-2 py-0.5 rounded-full text-[11px] font-bold ${cls}">${escapeHtml(label)}</span>`;
   }
 
+  /** 상단 메타 줄 — 캡션 한 줄 + `채점 상세 정보` 토글(모델·단계별 소요시간). */
+  function renderMetaLine(fb, tm) {
+    const captionEl = document.getElementById("res-meta-caption");
+    const detailsEl = document.getElementById("res-meta-details");
+    const detailsBody = document.getElementById("res-meta-details-body");
+
+    const totalMs = typeof tm?.totalMs === "number" ? tm.totalMs : null;
+    const caption =
+      totalMs !== null
+        ? `AI 정밀 채점 완료 · ${secs(totalMs)}`
+        : fb?.usedModel
+          ? "AI 정밀 채점 완료"
+          : "";
+
+    if (captionEl) {
+      captionEl.textContent = caption;
+      captionEl.classList.toggle("hidden", !caption);
+    }
+
+    const rows = [];
+    if (fb?.usedModel) {
+      const fallback = fb.fallbackUsed
+        ? ' <span class="px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 font-semibold">폴백 자동 전환</span>'
+        : "";
+      const server =
+        typeof fb.elapsedMs === "number"
+          ? `<span class="text-slate-400">(서버 ${secs(fb.elapsedMs)})</span>`
+          : "";
+      rows.push(
+        `<div>채점 모델 <strong class="text-slate-600 font-bold">${escapeHtml(fb.usedModel)}</strong>${fallback} ${server}</div>`,
+      );
+    }
+    if (tm) {
+      const parts = [];
+      if (typeof tm.trackAMs === "number") parts.push(`기준표 ${secs(tm.trackAMs)}`);
+      if (typeof tm.trackBMs === "number" && tm.trackBMs > 0) parts.push(`법령 ${secs(tm.trackBMs)}`);
+      if (typeof tm.stage2Ms === "number") parts.push(`최종 채점 ${secs(tm.stage2Ms)}`);
+      if (parts.length) rows.push(`<div>${escapeHtml(parts.join(" · "))}</div>`);
+      if (typeof tm.stage1ParallelMs === "number") {
+        rows.push(`<div class="text-slate-400">1단계 병렬 ${escapeHtml(secs(tm.stage1ParallelMs))}</div>`);
+      }
+    }
+
+    if (detailsBody) detailsBody.innerHTML = rows.join("");
+    if (detailsEl) detailsEl.classList.toggle("hidden", rows.length === 0);
+  }
+
   function renderPrecheckPanel(fb, subject) {
     const feedbackEl = document.getElementById("res-feedback");
     if (!feedbackEl || !feedbackEl.parentNode) return;
@@ -236,33 +283,11 @@
     const rc = fb?.rubricCheck;
     const lv = fb?.lawVerification;
     const tm = fb?.pipelineTiming;
+    renderMetaLine(fb, tm);
     if (!rc && !lv && !fb?.usedModel && !tm) {
       panel.innerHTML = "";
       return;
     }
-
-    let timingHtml = "";
-    if (tm) {
-      const parts = [];
-      if (typeof tm.trackAMs === "number") parts.push(`기준표 ${secs(tm.trackAMs)}`);
-      if (typeof tm.trackBMs === "number") parts.push(`법령 ${secs(tm.trackBMs)}`);
-      if (typeof tm.stage2Ms === "number") parts.push(`최종 채점 ${secs(tm.stage2Ms)}`);
-      if (typeof tm.totalMs === "number") parts.push(`총 ${secs(tm.totalMs)}`);
-      timingHtml = `<div class="text-[11px] text-slate-500 flex flex-wrap items-center gap-x-2 gap-y-1">
-          <span class="font-bold text-slate-600">1단계</span><span>${escapeHtml(
-            `기준표·법령 병렬 ${secs(tm.stage1ParallelMs)}`,
-          )}</span>
-          <span class="text-slate-300">·</span><span>${escapeHtml(parts.join(" · "))}</span>
-        </div>`;
-    }
-
-    const modelHtml = fb?.usedModel
-      ? `<div class="text-[11px] text-slate-400 flex flex-wrap items-center gap-2">
-          <span>채점 모델: <strong class="text-slate-600">${escapeHtml(fb.usedModel)}</strong></span>
-          ${fb.fallbackUsed ? '<span class="px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 font-semibold">폴백 자동 전환</span>' : ""}
-          ${typeof fb.elapsedMs === "number" ? `<span>(서버 ${secs(fb.elapsedMs)})</span>` : ""}
-        </div>`
-      : "";
 
     const deductions = Array.isArray(fb?.deductions) ? fb.deductions : [];
     const deductionHtml =
@@ -292,8 +317,8 @@
             </ul>`
           : `<p class="mt-1 text-xs text-slate-500">${escapeHtml(rc.summary || "기준표 대조 생략")}</p>`;
       rubricHtml = `<div class="p-3.5 rounded-xl bg-slate-50 border border-slate-200">
-        <div class="text-xs font-extrabold text-slate-700">1단계 · 트랙 A: ${
-          nonLawSubject ? "쟁점 및 이론·모형·인사제도 대조" : "쟁점 및 판례 법리 대조"
+        <div class="text-xs font-extrabold text-slate-700">${
+          nonLawSubject ? "쟁점 · 이론 핵심 체크" : "쟁점 · 판례 핵심 체크"
         }</div>
         ${itemsHtml}
       </div>`;
@@ -326,21 +351,16 @@
             : "법제처 원문 자동 대조가 일시 생략되었습니다.";
         bodyHtml = `<p class="mt-1 text-xs text-slate-500">${escapeHtml(msg)}</p>`;
       }
+      // 인사노무관리 등 경영학 계열은 "법령 대조 생략" 박스 자체를 화면에서 감춘다.
       lawHtml = nonLawSkip
-        ? `<div class="p-3.5 rounded-xl bg-slate-50 border border-slate-200">
-        <div class="flex flex-wrap items-center gap-2">
-          <div class="text-xs font-extrabold text-slate-700">1단계 · 트랙 B: 법제처 MCP 조문·숫자 원문 대조</div>
-          <span class="inline-block px-2 py-0.5 rounded-full text-[11px] font-bold bg-slate-200 text-slate-600">법령 대조 생략 (경영학 과목)</span>
-        </div>
-        ${bodyHtml}
-      </div>`
+        ? ""
         : `<div class="p-3.5 rounded-xl bg-indigo-50/60 border border-indigo-100">
-        <div class="text-xs font-extrabold text-indigo-800">1단계 · 트랙 B: 법제처 MCP 조문·숫자 원문 대조</div>
+        <div class="text-xs font-extrabold text-indigo-800">인용 법령 정확도 검증</div>
         ${bodyHtml}
       </div>`;
     }
 
-    panel.innerHTML = `${modelHtml}${timingHtml}${deductionHtml}${rubricHtml}${lawHtml}`;
+    panel.innerHTML = `${deductionHtml}${rubricHtml}${lawHtml}`;
   }
 
   // 신규 채점 결과는 구(舊) 플래시카드 근거 UI를 숨기고 사전 검증 패널만 남긴다.

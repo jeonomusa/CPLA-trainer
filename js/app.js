@@ -3763,6 +3763,15 @@
       },
     };
 
+    // 점수 숫자 색 — 배지 포인트 컬러와 톤을 맞춘 별도 팔레트(숫자는 조금 더 진하게).
+    const EXAM_SCORE_COLORS = {
+      S: '#B78A28',
+      A: '#7C3AED',
+      B: '#2563EB',
+      C: '#64748B',
+      D: '#DC2626',
+    };
+
     const EXAM_GRADE_WORDS = {
       '최상위': 'S',
       '합격권': 'A',
@@ -3811,40 +3820,69 @@
       return v.trim().slice(0, 160);
     }
 
-    /** 이중 선 방패 앰블럼 + 중앙 등급 문자 (등급별 은은한 변주) */
+    /** 그라데이션 채움 + 두꺼운 이중 테두리 + 상단 광택이 있는 방패 앰블럼 */
     function gradeEmblemSvg(letter, spec) {
-      return `<svg viewBox="0 0 48 48" width="40" height="40" aria-hidden="true" focusable="false">
-        <path d="M24 4.5 L39.5 10 V23 C39.5 33 32.7 40.4 24 44 C15.3 40.4 8.5 33 8.5 23 V10 Z" fill="none" stroke="${spec.point}" stroke-width="1.7" stroke-linejoin="round" opacity="0.95"/>
-        <path d="M24 9.6 L35 13.4 V23 C35 30.4 30.2 36.2 24 39 C17.8 36.2 13 30.4 13 23 V13.4 Z" fill="none" stroke="${spec.point}" stroke-width="1" stroke-linejoin="round" opacity="0.45"/>
-        <text x="24" y="28" text-anchor="middle" font-family="'Pretendard','Inter',system-ui,-apple-system,sans-serif" font-size="14.5" font-weight="800" fill="${spec.point}">${letter}</text>
-        <path d="${spec.ornament}" fill="none" stroke="${spec.point}" stroke-width="1.3" stroke-linecap="round" opacity="0.55"/>
+      const uid = `cpla-grade-${letter}`;
+      const shieldPath =
+        'M32 5.5 L54 13.5 V31 C54 45.5 44.5 54.5 32 59.5 C19.5 54.5 10 45.5 10 31 V13.5 Z';
+      // S등급만 방패 상단에 은은한 별·광채 포인트
+      const sparkle =
+        letter === 'S'
+          ? `<path d="M32 9.4 L33.4 12.6 L36.6 13.9 L33.4 15.2 L32 18.4 L30.6 15.2 L27.4 13.9 L30.6 12.6 Z" fill="${spec.point}" opacity="0.75"/>
+        <circle cx="43.6" cy="16.4" r="1.15" fill="${spec.point}" opacity="0.45"/>
+        <circle cx="20.4" cy="16.4" r="0.95" fill="${spec.point}" opacity="0.35"/>`
+          : '';
+      return `<svg viewBox="0 0 64 64" width="64" height="64" aria-hidden="true" focusable="false">
+        <defs>
+          <linearGradient id="${uid}-fill" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#FFFFFF"/>
+            <stop offset="42%" stop-color="${spec.box}"/>
+            <stop offset="100%" stop-color="${spec.box}"/>
+          </linearGradient>
+          <linearGradient id="${uid}-gloss" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.95"/>
+            <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+          </linearGradient>
+          <clipPath id="${uid}-clip"><path d="${shieldPath}"/></clipPath>
+        </defs>
+        <path d="${shieldPath}" fill="url(#${uid}-fill)" stroke="${spec.point}" stroke-width="2.8" stroke-linejoin="round"/>
+        <g clip-path="url(#${uid}-clip)">
+          <path d="M10 13 L32 5.5 L54 13 L54 27 C44 23.2 20 23.2 10 27 Z" fill="url(#${uid}-gloss)" opacity="0.6"/>
+          <ellipse cx="32" cy="9.2" rx="15" ry="3" fill="#FFFFFF" opacity="0.45"/>
+        </g>
+        <path d="M32 11.2 L49.2 17.6 V30.6 C49.2 42.1 41.8 49.5 32 53.4 C22.2 49.5 14.8 42.1 14.8 30.6 V17.6 Z" fill="none" stroke="${spec.point}" stroke-width="1.4" stroke-linejoin="round" opacity="0.45"/>
+        <text x="32" y="38.6" text-anchor="middle" font-family="'Pretendard','Inter',system-ui,-apple-system,sans-serif" font-size="21" font-weight="900" letter-spacing="0.5" fill="${spec.point}">${letter}</text>
+        <path d="M27.5 45.8 H36.5" stroke="${spec.point}" stroke-width="1.6" stroke-linecap="round" opacity="0.35"/>
+        ${sparkle}
       </svg>`;
     }
 
     function renderExamGradeBadge(data, fb) {
       const wrap = document.getElementById('res-grade-badge');
       if (!wrap) return;
+      const scoreEl = document.getElementById('res-score');
       const scoreNum = coerceExamScore(data?.score);
       if (fb?.insufficientGrounding === true || !Number.isFinite(scoreNum)) {
         wrap.classList.add('hidden');
         wrap.classList.remove('flex');
         wrap.innerHTML = '';
+        if (scoreEl) scoreEl.style.color = '';
         return;
       }
       const verdict = String(fb?.verdict || data?.feedback?.verdict || '');
       const letter = parseExamGradeLetter(scoreNum, verdict);
       const spec = EXAM_GRADE_SPECS[letter] || EXAM_GRADE_SPECS.D;
-      const reason = gradeReasonFromVerdict(verdict);
-      wrap.innerHTML = `<div class="inline-flex items-center gap-3 md:gap-4 px-4 py-3 md:px-5 md:py-3.5 rounded-2xl bg-white shadow-sm" style="border:1px solid ${spec.box}">
+      // 히어로 카드 좌측 — 방패 아이콘 + 등급 타이틀 + 재치 서브 문구 (verdict 사유는 아래 총평과 겹치므로 넣지 않는다)
+      wrap.innerHTML = `<div class="flex items-center gap-3 md:gap-4">
         <div class="shrink-0 w-16 h-16 rounded-2xl flex items-center justify-center" style="background:${spec.box}">${gradeEmblemSvg(letter, spec)}</div>
         <div class="text-left">
-          <p class="text-base md:text-xl font-extrabold leading-none" style="color:${spec.point}">${spec.title}</p>
-          <p class="text-[11px] md:text-[13px] font-bold mt-1" style="color:${spec.sub}">${escapeHtml(spec.subtitle)}</p>
-          ${reason ? `<p class="text-[10px] md:text-[11px] text-slate-500 font-medium mt-1.5 max-w-[230px] md:max-w-[360px] leading-snug">${escapeHtml(reason)}</p>` : ''}
+          <p class="text-lg md:text-2xl font-extrabold leading-none tracking-tight" style="color:${spec.point}">${spec.title}</p>
+          <p class="text-[11px] md:text-[13px] font-bold mt-1.5 leading-snug" style="color:${spec.sub}">${escapeHtml(spec.subtitle)}</p>
         </div>
       </div>`;
       wrap.classList.remove('hidden');
       wrap.classList.add('flex');
+      if (scoreEl) scoreEl.style.color = EXAM_SCORE_COLORS[letter] || EXAM_SCORE_COLORS.D;
     }
 
     function renderExamResult(data) {
@@ -3888,9 +3926,9 @@
             const prevNum = coerceExamScore(prevScore);
             if (Number.isFinite(currNum) && Number.isFinite(prevNum)) {
               const diff = currNum - prevNum;
-              if (diff > 0) trendHtml = `<div class="bg-emerald-100 text-emerald-700 px-3 py-1 rounded-full text-[11px] font-extrabold mt-2 tracking-wide animate-pulse">▲ 이전 대비 ${diff}점 상승!</div>`;
-              else if (diff < 0) trendHtml = `<div class="bg-rose-100 text-rose-700 px-3 py-1 rounded-full text-[11px] font-extrabold mt-2 tracking-wide">▼ 이전 대비 ${Math.abs(diff)}점 하락</div>`;
-              else trendHtml = `<div class="bg-gray-100 text-gray-500 px-3 py-1 rounded-full text-[11px] font-extrabold mt-2 tracking-wide">- 이전 점수와 동일</div>`;
+              if (diff > 0) trendHtml = `<span class="inline-flex items-center px-2.5 py-1 rounded-full text-[10px] md:text-[11px] font-extrabold tracking-wide bg-emerald-50 text-emerald-600 border border-emerald-100">▲ 이전 대비 ${diff}점</span>`;
+              else if (diff < 0) trendHtml = `<span class="inline-flex items-center px-2.5 py-1 rounded-full text-[10px] md:text-[11px] font-extrabold tracking-wide bg-rose-50 text-rose-600 border border-rose-100">▼ 이전 대비 ${Math.abs(diff)}점</span>`;
+              else trendHtml = `<span class="inline-flex items-center px-2.5 py-1 rounded-full text-[10px] md:text-[11px] font-extrabold tracking-wide bg-slate-50 text-slate-500 border border-slate-200">이전과 동일</span>`;
             }
          }
       }
@@ -3899,11 +3937,12 @@
       const scoreNum = coerceExamScore(data.score);
       if (fb.insufficientGrounding === true || !Number.isFinite(scoreNum)) {
         scoreEl.className =
-          'text-4xl md:text-6xl font-black text-amber-600 flex flex-col sm:flex-row items-center justify-center gap-1 sm:gap-2';
-        scoreEl.innerHTML = '<span>미확정</span><span class="text-base md:text-lg font-bold text-slate-500">근거 확인 필요</span>';
+          'text-3xl md:text-5xl font-black text-amber-600 flex flex-col sm:flex-row items-center justify-center gap-1 sm:gap-2 leading-none';
+        scoreEl.style.color = '';
+        scoreEl.innerHTML = '<span>미확정</span><span class="text-xs md:text-sm font-bold text-slate-500">근거 확인 필요</span>';
       } else {
-        scoreEl.className = 'text-5xl md:text-7xl font-black text-emerald-500 flex items-center justify-center';
-        scoreEl.innerHTML = `${Math.round(scoreNum)}<span class="text-xl md:text-2xl text-gray-300 ml-1">점</span>`;
+        scoreEl.className = 'text-6xl md:text-7xl font-black leading-none flex items-end justify-center';
+        scoreEl.innerHTML = `${Math.round(scoreNum)}<span class="text-xl md:text-2xl text-gray-300 ml-1 font-bold leading-none pb-1">점</span>`;
       }
 
       applyExamGroundingBanner(fb, data.score);
@@ -3917,13 +3956,8 @@
         lawDimLabelEl.textContent = isNonLawSubject(data.subject) ? '이론·제도 근거' : '법적 근거';
       }
 
-      let scoreBox = document.getElementById('res-score').parentNode;
-      let existingBadge = document.getElementById('score-trend-badge');
-      if(existingBadge) existingBadge.remove(); 
-      
-      if(trendHtml) {
-          scoreBox.insertAdjacentHTML('beforeend', `<div id="score-trend-badge">${trendHtml}</div>`);
-      }
+      const trendSlot = document.getElementById('res-score-trend-slot');
+      if (trendSlot) trendSlot.innerHTML = trendHtml;
 
       document.getElementById('res-feedback').textContent = fb.insufficientGrounding === true
         ? (fb.groundingReason || '저장된 학습 자료에서 채점에 필요한 유효 인용을 확보하지 못했습니다.')
