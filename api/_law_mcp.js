@@ -383,7 +383,9 @@ const MISMATCH_RE =
  * 기간·금액·형량·일수·비율처럼 뜻이 있는 숫자 불일치는 그대로 오류로 둔다.
  */
 const NUMERIC_TOPIC_RE = /(숫자|번호|목차)/;
-const NUMERIC_UNIT_RE = /(기간|금액|형량|일수|비율|개월|시간|퍼센트|%|만원|년|월|일(?!치))/;
+/** 숫자에 뜻이 붙은 단위(기간·금액·기간·일수)가 바로 붙어 있으면 진짜 오류로 본다. */
+const NUMERIC_ATTACHED_UNIT_RE =
+  /\d[\s'"'"']*(?:개월|년|월|일|시간|주|원|만원|퍼센트|%|배|점|명)/;
 const NUMERIC_MISMATCH_RE =
   /(원문에\s*(없|나오지|나타나지|존재하지)|원문과\s*(다르|맞지|불일치)|불일치)/;
 
@@ -392,13 +394,15 @@ export function isNumericOnlyNoise(text) {
   if (!s) return false;
   if (!NUMERIC_TOPIC_RE.test(s)) return false;
   if (!NUMERIC_MISMATCH_RE.test(s)) return false;
-  if (NUMERIC_UNIT_RE.test(s)) return false;
-  // 조문·항·호 번호는 잡음 판정 대상에서 빼고, 남은 숫자가 모두 한 자리일 때만 잡음으로 본다.
+  // 조문·항·호 번호는 잡음 판정 대상에서 뺀다.
   const stripped = s
     .replace(/제\s*\d+\s*조(?:\s*의\s*\d+)?/g, " ")
     .replace(/제\s*\d+\s*[항호]/g, " ");
+  // 뜻이 붙은 단위가 바로 따라붙은 숫자('3개월', '2년')는 무관한 숫자가 아니다.
+  if (NUMERIC_ATTACHED_UNIT_RE.test(stripped)) return false;
   const digits = stripped.match(/\d+/g) || [];
   if (digits.length === 0) return false;
+  // 여러 자리 숫자('60')는 실제 숫자 불일치 가능성이 높으므로 오류로 둔다.
   return digits.every((d) => d.length === 1);
 }
 

@@ -342,6 +342,15 @@ test("경계 보정 — 더 긴 법령명 안쪽은 쪼개지 않는다", () => 
 test("숫자 잡음 — 조문은 실존하고 무관한 한 자리 숫자만 어긋나면 잡음", () => {
   assert.equal(isNumericOnlyNoise("제151조에서 숫자 2가 원문에 없다"), true);
   assert.equal(isNumericOnlyNoise("목차 번호 '2'가 원문과 불일치"), true);
+  // 법제처 MCP가 실제로 돌려주는 문장(뒤에 단위 안내 문구가 붙는다)
+  assert.equal(
+    isNumericOnlyNoise("인용문의 숫자 '2' 가 원문에 없다. 형량·기간·금액을 원문과 대조할 것."),
+    true,
+  );
+});
+
+test("숫자 잡음 — 단위가 붙은 숫자는 잡음으로 보지 않는다", () => {
+  assert.equal(isNumericOnlyNoise("인용문의 숫자 '3'개월이 원문에 없다"), false);
 });
 
 test("숫자 잡음 — 뜻이 있는 숫자(기간·금액·형량) 불일치는 잡음이 아니다", () => {
