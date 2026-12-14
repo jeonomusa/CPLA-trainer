@@ -275,7 +275,7 @@
               ? '서버가 잠시 응답하지 않습니다. 잠시 후 다시 시도해주세요.'
               : raw || '요청 처리에 실패했습니다. 잠시 후 다시 시도해주세요.';
 
-        onError(userMsg);
+        onError(userMsg, e);
       } finally {
         if (tick) clearInterval(tick);
 
@@ -323,6 +323,7 @@
 
     async function gradeAnswerViaServer(body, opts) {
       const options = opts || {};
+      const startedAt = Date.now();
       const postOnce = async (payload) => {
         const res = await fetch('/api/grade-answer', {
           method: 'POST',
@@ -347,11 +348,32 @@
       try {
         return await postOnce(body);
       } catch (e) {
+        const status = Number(e?.httpStatus || 0);
+        const elapsedMs = Date.now() - startedAt;
+        const timedOut =
+          status === 504 ||
+          e?.name === 'AbortError' ||
+          /시간\s*초과|timeout|timed?\s*out/i.test(String(e?.message || ''));
+
+        // 타임아웃·서버 지연 시에는 최대 60초짜리 무자료 재시도를 한 번 더 붙여
+        // 사용자를 두 배로 기다리게 하지 않고, 바로 명확한 재시도 안내를 보여준다.
+        if (timedOut || elapsedMs >= 25000) {
+          const slowErr = new Error(
+            timedOut
+              ? '채점이 제한 시간 안에 끝나지 않았습니다. 답안은 그대로 두었으니 잠시 뒤 다시 제출해 주세요. 답안·채점기준이 길면 분량을 조금 줄여 보세요.'
+              : '채점 서버 응답이 오래 걸려 자동 재시도를 멈췄습니다. 답안은 그대로 두었으니 잠시 뒤 다시 제출해 주세요.',
+          );
+          slowErr.httpStatus = status || 504;
+          slowErr.isSlowGrade = true;
+          slowErr.cause = e;
+          throw slowErr;
+        }
+
         const canLegacyFallback =
           options.allowLegacyFallback !== false &&
           body &&
           Object.prototype.hasOwnProperty.call(body, 'materials') &&
-          (e.httpStatus === 502 || e.httpStatus === 503 || e.httpStatus === 504);
+          (status === 502 || status === 503 || status === 504);
         if (!canLegacyFallback) throw e;
         const { materials, ...legacyBody } = body;
         void materials;
@@ -2846,9 +2868,9 @@
           }).map(k => examState.answers[k]).filter(v => v.trim()).join('\n');
           const submitGroundingPack = gatherExamGroundingMaterials(examState.subject, examState.question, {
             userAnswer: fullAnswer,
-            maxItems: 14,
-            maxTextPerItem: 1400,
-            maxTotalChars: 36000,
+            maxItems: 10,
+            maxTextPerItem: 2000,
+            maxTotalChars: 12000,
             debugGroundingLog: !!(typeof window !== 'undefined' && window.localStorage && window.localStorage.getItem('debug_grounding') === '1'),
           });
           const result = await gradeAnswerViaServer({
@@ -2899,8 +2921,14 @@
           document.getElementById('exam-setup').style.display = 'block';
           renderExamResult(record);
         },
-        onError: (msg) => {
+        onError: (msg, err) => {
           showMsg(msg);
+          if (err && err.isSlowGrade) {
+            // 타임아웃·서버 지연: 답안을 잃지 않도록 시험 화면을 그대로 두고 다시 제출할 수 있게 한다.
+            const retryBtn = document.getElementById('exam-submit-btn');
+            if (retryBtn) retryBtn.disabled = false;
+            return;
+          }
           document.getElementById('exam-room').style.display = 'none';
           document.getElementById('exam-setup').style.display = 'block';
         },
@@ -3196,9 +3224,9 @@
         const fa = String(rec.fullAnswer || '');
         const pack = gatherExamGroundingMaterials(rec.subject, rec.question, {
           userAnswer: fa,
-          maxItems: 14,
-          maxTextPerItem: 1400,
-          maxTotalChars: 36000,
+          maxItems: 10,
+          maxTextPerItem: 2000,
+          maxTotalChars: 12000,
           debugGroundingLog:
             typeof localStorage !== 'undefined' && localStorage.getItem('debug_grounding') === '1',
         });
@@ -3609,9 +3637,9 @@
 
       lastExamGroundingPack = gatherExamGroundingMaterials(data.subject, data.question, {
         userAnswer: data.fullAnswer || '',
-        maxItems: 14,
-        maxTextPerItem: 1400,
-        maxTotalChars: 36000,
+        maxItems: 10,
+        maxTextPerItem: 2000,
+        maxTotalChars: 12000,
         debugGroundingLog: !!(typeof window !== 'undefined' && window.localStorage && window.localStorage.getItem('debug_grounding') === '1'),
       });
       updateExamGroundingPanelFromPack();
