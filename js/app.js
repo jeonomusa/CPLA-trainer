@@ -3719,6 +3719,7 @@
       S: {
         min: 72,
         box: '#F7F1E3',
+        deep: '#EFE2C3',
         point: '#B78A28',
         sub: '#7A5A14',
         title: '수석각',
@@ -3728,6 +3729,7 @@
       A: {
         min: 62,
         box: '#F3ECF9',
+        deep: '#E3D3F5',
         point: '#9266CC',
         sub: '#5F3C93',
         title: '합격각',
@@ -3737,6 +3739,7 @@
       B: {
         min: 52,
         box: '#ECF3FC',
+        deep: '#D6E6F9',
         point: '#458CE2',
         sub: '#2B5C96',
         title: '턱걸이각',
@@ -3746,6 +3749,7 @@
       C: {
         min: 45,
         box: '#F1F3F5',
+        deep: '#E1E5E9',
         point: '#7E8E9F',
         sub: '#4F5C6A',
         title: '장수각',
@@ -3755,6 +3759,7 @@
       D: {
         min: 0,
         box: '#FBEEEE',
+        deep: '#F3D9D9',
         point: '#C95A58',
         sub: '#8E3A38',
         title: '과락각',
@@ -3828,29 +3833,29 @@
       // S등급만 방패 상단에 은은한 별·광채 포인트
       const sparkle =
         letter === 'S'
-          ? `<path d="M32 9.4 L33.4 12.6 L36.6 13.9 L33.4 15.2 L32 18.4 L30.6 15.2 L27.4 13.9 L30.6 12.6 Z" fill="${spec.point}" opacity="0.75"/>
-        <circle cx="43.6" cy="16.4" r="1.15" fill="${spec.point}" opacity="0.45"/>
-        <circle cx="20.4" cy="16.4" r="0.95" fill="${spec.point}" opacity="0.35"/>`
+          ? `<path d="M45.4 12.6 L46.3 15 L48.7 15.9 L46.3 16.8 L45.4 19.2 L44.5 16.8 L42.1 15.9 L44.5 15 Z" fill="${spec.point}" opacity="0.85"/>
+        <path d="M18.6 14.2 L19.2 15.7 L20.7 16.3 L19.2 16.9 L18.6 18.4 L18 16.9 L16.5 16.3 L18 15.7 Z" fill="${spec.point}" opacity="0.55"/>
+        <circle cx="23.4" cy="13.4" r="0.85" fill="${spec.point}" opacity="0.4"/>`
           : '';
       return `<svg viewBox="0 0 64 64" width="64" height="64" aria-hidden="true" focusable="false">
         <defs>
-          <linearGradient id="${uid}-fill" x1="0" y1="0" x2="0" y2="1">
+          <linearGradient id="${uid}-fill" x1="0.2" y1="0" x2="0.8" y2="1">
             <stop offset="0%" stop-color="#FFFFFF"/>
-            <stop offset="42%" stop-color="${spec.box}"/>
-            <stop offset="100%" stop-color="${spec.box}"/>
+            <stop offset="38%" stop-color="${spec.box}"/>
+            <stop offset="100%" stop-color="${spec.deep}"/>
           </linearGradient>
-          <linearGradient id="${uid}-gloss" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.95"/>
+          <radialGradient id="${uid}-sheen" cx="0.5" cy="0.22" r="0.68">
+            <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.9"/>
+            <stop offset="55%" stop-color="#FFFFFF" stop-opacity="0.28"/>
             <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
-          </linearGradient>
+          </radialGradient>
           <clipPath id="${uid}-clip"><path d="${shieldPath}"/></clipPath>
         </defs>
-        <path d="${shieldPath}" fill="url(#${uid}-fill)" stroke="${spec.point}" stroke-width="2.8" stroke-linejoin="round"/>
+        <path d="${shieldPath}" fill="url(#${uid}-fill)" stroke="${spec.point}" stroke-width="2.8" stroke-linejoin="round" style="filter:drop-shadow(0 1px 1.4px rgba(15,23,42,0.12))"/>
         <g clip-path="url(#${uid}-clip)">
-          <path d="M10 13 L32 5.5 L54 13 L54 27 C44 23.2 20 23.2 10 27 Z" fill="url(#${uid}-gloss)" opacity="0.6"/>
-          <ellipse cx="32" cy="9.2" rx="15" ry="3" fill="#FFFFFF" opacity="0.45"/>
+          <rect x="6" y="3" width="52" height="40" fill="url(#${uid}-sheen)"/>
         </g>
-        <path d="M32 11.2 L49.2 17.6 V30.6 C49.2 42.1 41.8 49.5 32 53.4 C22.2 49.5 14.8 42.1 14.8 30.6 V17.6 Z" fill="none" stroke="${spec.point}" stroke-width="1.4" stroke-linejoin="round" opacity="0.45"/>
+        <path d="M32 11.6 L48.8 17.9 V30.6 C48.8 41.9 41.5 49.2 32 53 C22.5 49.2 15.2 41.9 15.2 30.6 V17.9 Z" fill="none" stroke="${spec.point}" stroke-width="1.5" stroke-linejoin="round" opacity="0.6"/>
         <text x="32" y="38.6" text-anchor="middle" font-family="'Pretendard','Inter',system-ui,-apple-system,sans-serif" font-size="21" font-weight="900" letter-spacing="0.5" fill="${spec.point}">${letter}</text>
         <path d="M27.5 45.8 H36.5" stroke="${spec.point}" stroke-width="1.6" stroke-linecap="round" opacity="0.35"/>
         ${sparkle}
@@ -3874,7 +3879,7 @@
       const spec = EXAM_GRADE_SPECS[letter] || EXAM_GRADE_SPECS.D;
       // 히어로 카드 좌측 — 방패 아이콘 + 등급 타이틀 + 재치 서브 문구 (verdict 사유는 아래 총평과 겹치므로 넣지 않는다)
       wrap.innerHTML = `<div class="flex items-center gap-3 md:gap-4">
-        <div class="shrink-0 w-16 h-16 rounded-2xl flex items-center justify-center" style="background:${spec.box}">${gradeEmblemSvg(letter, spec)}</div>
+        <div class="shrink-0 w-16 h-16 flex items-center justify-center">${gradeEmblemSvg(letter, spec)}</div>
         <div class="text-left">
           <p class="text-lg md:text-2xl font-extrabold leading-none tracking-tight" style="color:${spec.point}">${spec.title}</p>
           <p class="text-[11px] md:text-[13px] font-bold mt-1.5 leading-snug" style="color:${spec.sub}">${escapeHtml(spec.subtitle)}</p>
