@@ -1,5 +1,11 @@
 {
   "functions": {
+    "api/check-rubric.js": {
+      "maxDuration": 60
+    },
+    "api/verify-law.js": {
+      "maxDuration": 60
+    },
     "api/grade-answer.js": {
       "maxDuration": 60
     },
