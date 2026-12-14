@@ -5,9 +5,31 @@
  * - 채점 결과 화면에 사전 검증 리포트(쟁점·판례 체크리스트 + 틀린 조문 표시 + 사용 모델 배지) 렌더링
  */
 (function () {
+  // app.js의 runAiButtonAction이 채점 중 0.5초마다 자체 문구로 #loading-text를 덮어쓴다.
+  // 단계 문구(1/2단계 → 2/2단계)가 화면에 보이도록, 채점이 끝날 때까지 문구를 되살린다.
+  let gradeStageText = "";
+  let gradeStageKeeper = null;
+
   function setLoadingOverlayText(text) {
+    if (!text) return;
+    gradeStageText = String(text);
     const el = document.getElementById("loading-text");
-    if (el && text) el.textContent = text;
+    if (el) el.textContent = gradeStageText;
+    if (gradeStageKeeper) return;
+    gradeStageKeeper = setInterval(() => {
+      const t = document.getElementById("loading-text");
+      if (t && gradeStageText && t.textContent !== gradeStageText) {
+        t.textContent = gradeStageText;
+      }
+    }, 200);
+  }
+
+  function clearLoadingStageKeeper() {
+    gradeStageText = "";
+    if (gradeStageKeeper) {
+      clearInterval(gradeStageKeeper);
+      gradeStageKeeper = null;
+    }
   }
 
   function escapeHtml(s) {
@@ -47,7 +69,7 @@
 
     const [rubricCheck, lawVerification] = await Promise.all([
       postJsonSafe(
-        "/api/check-rubric",
+        "/api/precheck?track=rubric",
         { subject, question, rubric, fullAnswer },
         {
           checked: false,
@@ -60,7 +82,7 @@
         },
       ),
       postJsonSafe(
-        "/api/verify-law",
+        "/api/precheck?track=law",
         { subject, question, fullAnswer },
         {
           ok: false,
@@ -85,41 +107,45 @@
       `2/2단계: 사전 검증 완료(${lawNote}) · 최종 점수 및 피드백 생성 중...`,
     );
 
-    const res = await fetch("/api/grade-answer", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        subject,
-        question,
-        rubric,
-        fullAnswer,
-        rubricCheck,
-        lawVerification,
-      }),
-    });
-
-    let data = null;
     try {
-      data = await res.json();
-    } catch {}
+      const res = await fetch("/api/grade-answer", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          subject,
+          question,
+          rubric,
+          fullAnswer,
+          rubricCheck,
+          lawVerification,
+        }),
+      });
 
-    if (!res.ok) {
-      const msg =
-        (data && data.message) ||
-        (res.status === 504
-          ? "채점 서버 응답 시간이 초과되었습니다. 작성하신 답안은 그대로 남아 있으니 잠시 후 다시 시도해 주세요."
-          : `채점 서버 오류 (HTTP ${res.status})`);
-      const err = new Error(msg);
-      err.httpStatus = res.status;
-      throw err;
+      let data = null;
+      try {
+        data = await res.json();
+      } catch {}
+
+      if (!res.ok) {
+        const msg =
+          (data && data.message) ||
+          (res.status === 504
+            ? "채점 서버 응답 시간이 초과되었습니다. 작성하신 답안은 그대로 남아 있으니 잠시 후 다시 시도해 주세요."
+            : `채점 서버 오류 (HTTP ${res.status})`);
+        const err = new Error(msg);
+        err.httpStatus = res.status;
+        throw err;
+      }
+
+      return {
+        ...data,
+        rubricCheck: data?.rubricCheck || rubricCheck,
+        lawVerification: data?.lawVerification || lawVerification,
+      };
+    } finally {
+      clearLoadingStageKeeper();
     }
-
-    return {
-      ...data,
-      rubricCheck: data?.rubricCheck || rubricCheck,
-      lawVerification: data?.lawVerification || lawVerification,
-    };
-  };
+  }; 
 
   function statusBadge(status) {
     const map = {
