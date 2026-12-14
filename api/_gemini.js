@@ -156,7 +156,8 @@ export async function callGeminiWithFallback({
     });
     return { ...first, fallbackUsed: false };
   } catch (firstErr) {
-    if (firstErr?.statusCode === 429) throw firstErr;
+    // 429(쿼터 초과)도 폴백 대상이다. 무료 티어 일일 한도는 모델별로 따로 잡히므로
+    // 주 모델이 막혀도 폴백 모델로 채점을 끝낼 수 있다. (예: gemini-4-hydrogen 20 RPD 소진)
     const elapsed = Date.now() - startedAt;
     const remaining = maxTotalMs - elapsed;
     const nextModel = fallbackModel && fallbackModel !== model ? fallbackModel : null;
