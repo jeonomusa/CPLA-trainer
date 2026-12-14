@@ -9,6 +9,12 @@
  *   신규 채점(groundingReasonType: rubric_and_law_mcp | question_only)에서는 구 플래시카드 근거 UI를 숨김
  */
 (function () {
+  // 인사노무관리 등 경영학 계열 과목 판별 — api/_subject.js와 같은 식을 쓴다(프론트는 ESM import 불가).
+  const NON_LAW_SUBJECT_RE = /인사노무|경영조직|노동경제/;
+  function isNonLawSubject(subject) {
+    return NON_LAW_SUBJECT_RE.test(String(subject || ""));
+  }
+
   function setLoadingOverlayText(text) {
     if (!text) return;
     window.__cplaPipelineStatus = String(text);
@@ -52,10 +58,13 @@
     const fullAnswer = String(body?.fullAnswer || "").trim();
 
     const startedAt = Date.now();
+    const nonLawSubject = isNonLawSubject(subject);
     window.__cplaPipelineStatusActive = true;
 
     setLoadingOverlayText(
-      "1/2단계: 쟁점·판례 기준표 대조 및 법제처 원문 조문 검증 중...",
+      nonLawSubject
+        ? "1/2단계: 쟁점·이론·제도 기준표 대조 중..."
+        : "1/2단계: 쟁점·판례 기준표 대조 및 법제처 원문 조문 검증 중...",
     );
 
     try {
@@ -83,6 +92,20 @@
         })(),
         (async () => {
           const s = Date.now();
+          // 경영학 계열 과목은 법제처 조문 대조 대상이 아니므로 호출하지 않고 바로 건너뛴다.
+          if (nonLawSubject) {
+            trackBMs = 0;
+            return {
+              ok: true,
+              checked: false,
+              skipped: true,
+              skipReason: "non_law_subject",
+              items: [],
+              errorCount: 0,
+              validCount: 0,
+              rawReport: "",
+            };
+          }
           const out = await postJsonSafe(
             "/api/precheck?track=law",
             { subject, question, fullAnswer },
@@ -108,7 +131,9 @@
         ? lawVerification.errorCount > 0
           ? `조문 오류 ${lawVerification.errorCount}건 감지`
           : "조문 원문 대조 완료"
-        : "조문 대조 생략";
+        : lawVerification?.skipReason === "non_law_subject"
+          ? "법령 대조 생략(경영학 과목)"
+          : "조문 대조 생략";
 
       setLoadingOverlayText(
         `2/2단계: 사전 검증 완료(${lawNote}) · 최종 점수 및 피드백 생성 중...`,
@@ -178,7 +203,10 @@
     }
   };
 
-  function statusBadge(status) {
+  function statusBadge(status, noise) {
+    if (noise) {
+      return `<span class="inline-block px-2 py-0.5 rounded-full text-[11px] font-bold bg-slate-100 text-slate-500">참고</span>`;
+    }
     const map = {
       matched: ["충족", "bg-emerald-100 text-emerald-700"],
       partial: ["부분", "bg-amber-100 text-amber-700"],
@@ -192,9 +220,10 @@
     return `<span class="inline-block px-2 py-0.5 rounded-full text-[11px] font-bold ${cls}">${escapeHtml(label)}</span>`;
   }
 
-  function renderPrecheckPanel(fb) {
+  function renderPrecheckPanel(fb, subject) {
     const feedbackEl = document.getElementById("res-feedback");
     if (!feedbackEl || !feedbackEl.parentNode) return;
+    const nonLawSubject = isNonLawSubject(subject);
 
     let panel = document.getElementById("res-precheck-panel");
     if (!panel) {
@@ -263,13 +292,16 @@
             </ul>`
           : `<p class="mt-1 text-xs text-slate-500">${escapeHtml(rc.summary || "기준표 대조 생략")}</p>`;
       rubricHtml = `<div class="p-3.5 rounded-xl bg-slate-50 border border-slate-200">
-        <div class="text-xs font-extrabold text-slate-700">1단계 · 트랙 A: 쟁점 및 판례 법리 대조</div>
+        <div class="text-xs font-extrabold text-slate-700">1단계 · 트랙 A: ${
+          nonLawSubject ? "쟁점 및 이론·모형·인사제도 대조" : "쟁점 및 판례 법리 대조"
+        }</div>
         ${itemsHtml}
       </div>`;
     }
 
     let lawHtml = "";
     if (lv) {
+      const nonLawSkip = lv.skipReason === "non_law_subject";
       let bodyHtml = "";
       if (lv.checked && Array.isArray(lv.items) && lv.items.length > 0) {
         bodyHtml = `<ul class="mt-2 space-y-1.5 text-xs text-slate-700">
@@ -277,7 +309,7 @@
             .map(
               (it) =>
                 `<li class="flex items-start gap-2">
-                  <span class="shrink-0 mt-0.5">${statusBadge(it.status)}</span>
+                  <span class="shrink-0 mt-0.5">${statusBadge(it.status, it.noise)}</span>
                   <span><strong>${escapeHtml(it.citation)}</strong> — ${escapeHtml(it.detail)}</span>
                 </li>`,
             )
@@ -285,6 +317,8 @@
         </ul>`;
       } else if (lv.checked && lv.rawReport) {
         bodyHtml = `<pre class="mt-2 text-xs text-slate-600 whitespace-pre-wrap font-sans">${escapeHtml(lv.rawReport)}</pre>`;
+      } else if (nonLawSkip) {
+        bodyHtml = `<p class="mt-1 text-xs text-slate-500">인사노무관리 등 경영학 계열 과목은 법령 조문 대조를 하지 않습니다. 이론·학자·모형·인사제도와 사례 적용으로 채점합니다.</p>`;
       } else {
         const msg =
           lv.skipReason === "no_law_citations_found"
@@ -292,7 +326,15 @@
             : "법제처 원문 자동 대조가 일시 생략되었습니다.";
         bodyHtml = `<p class="mt-1 text-xs text-slate-500">${escapeHtml(msg)}</p>`;
       }
-      lawHtml = `<div class="p-3.5 rounded-xl bg-indigo-50/60 border border-indigo-100">
+      lawHtml = nonLawSkip
+        ? `<div class="p-3.5 rounded-xl bg-slate-50 border border-slate-200">
+        <div class="flex flex-wrap items-center gap-2">
+          <div class="text-xs font-extrabold text-slate-700">1단계 · 트랙 B: 법제처 MCP 조문·숫자 원문 대조</div>
+          <span class="inline-block px-2 py-0.5 rounded-full text-[11px] font-bold bg-slate-200 text-slate-600">법령 대조 생략 (경영학 과목)</span>
+        </div>
+        ${bodyHtml}
+      </div>`
+        : `<div class="p-3.5 rounded-xl bg-indigo-50/60 border border-indigo-100">
         <div class="text-xs font-extrabold text-indigo-800">1단계 · 트랙 B: 법제처 MCP 조문·숫자 원문 대조</div>
         ${bodyHtml}
       </div>`;
@@ -330,7 +372,7 @@
       if (NEW_GROUNDING_TYPES.includes(fb.groundingReasonType)) {
         hideLegacyGroundingUi();
       }
-      renderPrecheckPanel(fb);
+      renderPrecheckPanel(fb, data?.subject);
     };
   }
 })();

@@ -22,6 +22,7 @@ import {
   callGeminiWithFallback,
 } from "./_gemini.js";
 import { verifyLawCitationsViaMcp } from "./_law_mcp.js";
+import { isNonLawSubject } from "./_subject.js";
 
 // 고품질 180초 모드 — 입력 허용 분량 확대(vercel.json maxDuration 180)
 const MAX_QUESTION = 8000;
@@ -51,7 +52,7 @@ function buildRubricCheckSchema() {
           properties: {
             category: {
               type: "STRING",
-              enum: ["issue", "precedent", "structure"],
+              enum: ["issue", "theory", "precedent", "structure"],
             },
             title: { type: "STRING" },
             status: {
@@ -70,12 +71,24 @@ function buildRubricCheckSchema() {
   };
 }
 
-function buildRubricCheckPrompt({ subject, question, rubric, fullAnswer }) {
-  return `
-역할: 공인노무사 2차 서술형 시험의 [1단계 사전 검증관]이다.
-목표: 아래 [채점 기준표(모범답안·배점·강사 채점평)]에서 핵심 쟁점, 필수 판례 법리(판례 속 핵심 키워드·숫자·요건 포함), 소문항 배점/구성 요구사항을 최대 10개 항목으로 뽑아 [학생 답안]과 1:1 대조한다.
-
-규칙:
+function buildRubricCheckPrompt({ subject, question, rubric, fullAnswer, nonLaw }) {
+  const target = nonLaw
+    ? `핵심 쟁점, 필수 이론·학자·모형(이론 속 핵심 개념·명칭·구성요소 포함), 인사제도·관행과 사례 적용 요구사항을 최대 10개 항목으로 뽑아 [학생 답안]과 1:1 대조한다.`
+    : `핵심 쟁점, 필수 판례 법리(판례 속 핵심 키워드·숫자·요건 포함), 소문항 배점/구성 요구사항을 최대 10개 항목으로 뽑아 [학생 답안]과 1:1 대조한다.`;
+  const rules = nonLaw
+    ? `규칙:
+1) 반드시 [채점 기준표]에 실제로 명시된 쟁점·이론·모형·제도만 체크리스트로 만든다.
+2) 이 과목은 경영학(인사노무관리) 과목이다. 판례·법령 조문을 기준으로 삼지 말고, 이론·학자·모형의 명칭과 내용(예: 테일러 과학적 관리법, 허즈버그 동기·위생요인, 브룸 기대이론, 맥그리거 X·Y이론, 직무특성이론 등)과 인사제도 설계, 제시된 기업 상황에의 적용(사례 포섭)이 맞는지 판단한다.
+3) 이론·모형 항목은 category를 "theory"로 적는다. 학자·모형·제도 명칭이나 구성요소를 틀리게 썼으면 status를 "incorrect"로 표기한다.
+4) status 기준:
+   - matched: 핵심 내용이 정확히 서술됨
+   - partial: 언급은 있으나 요건·논거·포섭이 부족함
+   - missing: 답안에 아예 누락됨
+   - incorrect: 이론·모형 명칭이나 내용, 제도 장단점을 틀리게 서술함
+5) note는 각 항목당 1문장(60자 이내)으로 간결하게 적는다.
+6) summary는 1~2문장으로 핵심 누락과 충족 현황만 요약한다.
+7) 법령 조문이나 판례를 쓰지 않았다는 사실은 누락·오류로 적지 않는다.`
+    : `규칙:
 1) 반드시 [채점 기준표]에 실제로 명시된 쟁점·판례·요건만 체크리스트로 만든다.
 2) 판례는 사건번호가 없더라도 핵심 법리·판단기준·숫자·요건이 맞게 서술됐는지 판단한다. 숫자나 요건이 틀렸으면 status를 "incorrect"로 표기한다.
 3) status 기준:
@@ -84,7 +97,13 @@ function buildRubricCheckPrompt({ subject, question, rubric, fullAnswer }) {
    - missing: 답안에 아예 누락됨
    - incorrect: 법리·요건·숫자를 틀리게 서술함
 4) note는 각 항목당 1문장(60자 이내)으로 간결하게 적는다.
-5) summary는 1~2문장으로 핵심 누락과 충족 현황만 요약한다.
+5) summary는 1~2문장으로 핵심 누락과 충족 현황만 요약한다.`;
+
+  return `
+역할: 공인노무사 2차 서술형 시험의 [1단계 사전 검증관]이다.
+목표: 아래 [채점 기준표(모범답안·배점·강사 채점평)]에서 ${target}
+
+${rules}
 
 [과목]
 ${subject}
@@ -133,6 +152,7 @@ async function handleRubricTrack(res, body) {
     question,
     rubric,
     fullAnswer,
+    nonLaw: isNonLawSubject(subject),
   });
   const schema = buildRubricCheckSchema();
 
@@ -172,7 +192,24 @@ async function handleRubricTrack(res, body) {
 /* ───────────────────────── 트랙 B: 법제처 조문 원문 대조 ───────────────────────── */
 
 async function handleLawTrack(res, body) {
+  const subject = String(body?.subject || "").trim();
   const fullAnswer = truncateText(body?.fullAnswer, MAX_ANSWER).trim();
+
+  // 인사노무관리 등 경영학 과목은 법령 조문 대조 대상이 아니다 — 호출 자체를 건너뛰고
+  // 화면에는 중립 색 배지("법령 대조 생략 (경영학 과목)")로 알린다.
+  if (isNonLawSubject(subject)) {
+    return sendJson(res, 200, {
+      ok: true,
+      checked: false,
+      skipped: true,
+      skipReason: "non_law_subject",
+      items: [],
+      errorCount: 0,
+      validCount: 0,
+      rawReport: "",
+      elapsedMs: 0,
+    });
+  }
 
   if (!fullAnswer) {
     return sendJson(res, 200, {

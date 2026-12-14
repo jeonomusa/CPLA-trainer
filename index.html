@@ -614,6 +614,8 @@
                0<span class="text-xl md:text-2xl text-gray-300 ml-1">점</span>
              </div>
           </div>
+
+          <div id="res-grade-badge" class="hidden mt-3 md:mt-4 justify-center"></div>
           
           <p class="text-xs md:text-sm font-bold text-slate-600 bg-white inline-block px-4 py-2 md:px-6 md:py-3 rounded-full border border-gray-100" id="res-feedback"></p>
 
@@ -696,7 +698,7 @@
           <h3 class="font-bold text-sm md:text-base text-slate-800 mb-4 md:mb-6 border-b border-gray-100 pb-2">세부 평가 항목</h3>
           <div class="space-y-3 md:space-y-4">
             <div class="flex items-center"><span class="w-20 md:w-24 text-[10px] md:text-xs font-bold text-gray-500">쟁점 파악</span><div class="flex-1 h-2 md:h-3 bg-gray-100 rounded-full mx-2 md:mx-4 overflow-hidden"><div class="h-full bg-blue-500" id="bar-issue"></div></div><span class="w-6 md:w-8 text-right font-bold text-xs md:text-sm" id="score-issue">0</span></div>
-            <div class="flex items-center"><span class="w-20 md:w-24 text-[10px] md:text-xs font-bold text-gray-500">법적 근거</span><div class="flex-1 h-2 md:h-3 bg-gray-100 rounded-full mx-2 md:mx-4 overflow-hidden"><div class="h-full bg-emerald-500" id="bar-law"></div></div><span class="w-6 md:w-8 text-right font-bold text-xs md:text-sm" id="score-law">0</span></div>
+            <div class="flex items-center"><span class="w-20 md:w-24 text-[10px] md:text-xs font-bold text-gray-500" id="label-law">법적 근거</span><div class="flex-1 h-2 md:h-3 bg-gray-100 rounded-full mx-2 md:mx-4 overflow-hidden"><div class="h-full bg-emerald-500" id="bar-law"></div></div><span class="w-6 md:w-8 text-right font-bold text-xs md:text-sm" id="score-law">0</span></div>
             <div class="flex items-center"><span class="w-20 md:w-24 text-[10px] md:text-xs font-bold text-gray-500">논리 전개</span><div class="flex-1 h-2 md:h-3 bg-gray-100 rounded-full mx-2 md:mx-4 overflow-hidden"><div class="h-full bg-purple-500" id="bar-logic"></div></div><span class="w-6 md:w-8 text-right font-bold text-xs md:text-sm" id="score-logic">0</span></div>
             <div class="flex items-center"><span class="w-20 md:w-24 text-[10px] md:text-xs font-bold text-gray-500">결론 명확</span><div class="flex-1 h-2 md:h-3 bg-gray-100 rounded-full mx-2 md:mx-4 overflow-hidden"><div class="h-full bg-orange-500" id="bar-conc"></div></div><span class="w-6 md:w-8 text-right font-bold text-xs md:text-sm" id="score-conc">0</span></div>
             <div class="flex items-center"><span class="w-20 md:w-24 text-[10px] md:text-xs font-bold text-gray-500">형식·구조</span><div class="flex-1 h-2 md:h-3 bg-gray-100 rounded-full mx-2 md:mx-4 overflow-hidden"><div class="h-full bg-slate-500" id="bar-form"></div></div><span class="w-6 md:w-8 text-right font-bold text-xs md:text-sm" id="score-form">0</span></div>
@@ -777,8 +779,8 @@
     <button class="nav-btn flex-1 min-w-[50px]" id="m-nav-settings" onclick="navigate('settings')"><i class="ri-settings-4-line text-lg"></i><span class="text-[9px] whitespace-nowrap">설정</span></button>
   </div>
 
-  <script src="js/app.js?v=20261125k"></script>
-  <script src="js/grading-pipeline.js?v=20261214a"></script>
+  <script src="js/app.js?v=20261215a"></script>
+  <script src="js/grading-pipeline.js?v=20261215a"></script>
 
   <script type="module" src="js/firebase.js?v=20261125i"></script>
 </body>

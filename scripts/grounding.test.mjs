@@ -17,7 +17,10 @@ import {
   parseVerifyCitationsOutput,
   normalizeLawAbbreviations,
   isStatuteCitation,
+  separateStatuteNameBoundaries,
+  isNumericOnlyNoise,
 } from "../api/_law_mcp.js";
+import { isNonLawSubject } from "../api/_subject.js";
 import { buildModelChain, MODEL_CHAIN } from "../api/_gemini.js";
 
 test("materials 키 생략과 무관 — sanitize 빈 입력 → usable 0", () => {
@@ -273,6 +276,89 @@ test("트랙 B — 잡음만 있는 응답은 빈 목록(감점 근거 없음)",
   const raw = `[{"인용":"1990년 개정법 제25조","실존":false}]`;
   const items = parseVerifyCitationsOutput(raw);
   assert.deepEqual(items, []);
+});
+
+/* ── 과목 분기: 인사노무관리 등 경영학 과목 ── */
+
+test("과목 분기 — 인사노무·경영조직·노동경제는 비법학 과목", () => {
+  for (const sub of ["인사노무관리", "인사노무", "경영조직론", "노동경제학"]) {
+    assert.equal(isNonLawSubject(sub), true, sub);
+  }
+});
+
+test("과목 분기 — 법학 과목과 빈 값은 법학 취급", () => {
+  for (const sub of ["민사소송법", "노동법", "행정쟁송법", "행정법", "", null, undefined]) {
+    assert.equal(isNonLawSubject(sub), false, String(sub));
+  }
+});
+
+/* ── 트랙 B: 법령명 앞 경계 보정 (40자 줄 붙임 오탐) ── */
+
+test("경계 보정 — 앞 한글에 붙은 법령명을 떼어 낸다", () => {
+  assert.equal(
+    separateStatuteNameBoundaries("소송물의 동일성 여부민사소송법 제203조"),
+    "소송물의 동일성 여부 민사소송법 제203조",
+  );
+  assert.equal(
+    separateStatuteNameBoundaries("이 사건에 적용근로기준법 제26조"),
+    "이 사건에 적용 근로기준법 제26조",
+  );
+  assert.equal(
+    separateStatuteNameBoundaries("검토한 여부노동조합 및 노동관계조정법 제82조"),
+    "검토한 여부 노동조합 및 노동관계조정법 제82조",
+  );
+});
+
+test("경계 보정 — 약칭 정규화 뒤에도 경계를 떼고, 원본 답안은 그대로 둔다", () => {
+  const answer = "동일성 여부민소법 제203조";
+  const sent = separateStatuteNameBoundaries(normalizeLawAbbreviations(answer));
+  assert.equal(sent, "동일성 여부 민사소송법 제203조");
+  assert.match(answer, /여부민소법/);
+});
+
+test("경계 보정 — 이미 떨어졌거나 문장부호·숫자 뒤면 건드리지 않는다", () => {
+  for (const s of [
+    "민사소송법 제203조",
+    "「민사소송법」 제203조",
+    "근로기준법·산업안전보건법 제29조",
+    "제151조제2항",
+    "산업안전보건법 제29조",
+    "근로자참여 및 협력증진에 관한 법률 제3조",
+    "기간제 및 단시간근로자 보호 등에 관한 법률 제4조",
+  ]) {
+    assert.equal(separateStatuteNameBoundaries(s), s, s);
+  }
+});
+
+test("경계 보정 — 더 긴 법령명 안쪽은 쪼개지 않는다", () => {
+  // 가상 이름으로 중첩 상황을 만든다: '보건법'은 '산업안전보건법' 안쪽에 있다.
+  const names = ["산업안전보건법", "보건법"];
+  assert.equal(separateStatuteNameBoundaries("산업안전보건법 제29조", names), "산업안전보건법 제29조");
+  assert.equal(separateStatuteNameBoundaries("질병보건법 제3조", names), "질병 보건법 제3조");
+});
+
+/* ── 트랙 B: 숫자 잡음 완화 ── */
+
+test("숫자 잡음 — 조문은 실존하고 무관한 한 자리 숫자만 어긋나면 잡음", () => {
+  assert.equal(isNumericOnlyNoise("제151조에서 숫자 2가 원문에 없다"), true);
+  assert.equal(isNumericOnlyNoise("목차 번호 '2'가 원문과 불일치"), true);
+});
+
+test("숫자 잡음 — 뜻이 있는 숫자(기간·금액·형량) 불일치는 잡음이 아니다", () => {
+  assert.equal(
+    isNumericOnlyNoise("인용문의 숫자 ['60'] 가 원문에 없다. 형량·기간·금액을 원문과 대조할 것."),
+    false,
+  );
+  assert.equal(isNumericOnlyNoise("2027.1.1 개정 예정 — 확인 필요"), false);
+});
+
+test("숫자 잡음 — 제151조 한 자리 숫자 불일치는 error가 아니라 warning(감점 제외)", () => {
+  const raw = `{"검증":[{"인용":"민사소송법 제151조","실존":true,"조문제목":"소송절차에 관한 이의권","원문":"제151조(소송절차에 관한 이의권) ①당사자는…","주의":"숫자 2가 원문에 없다."}]}`;
+  const items = parseVerifyCitationsOutput(raw);
+  assert.equal(items.length, 1);
+  assert.equal(items[0].status, "warning");
+  assert.equal(items[0].noise, true);
+  assert.match(items[0].detail, /감점 제외/);
 });
 
 /* ── P0-2: 폴백 모델 체인 ── */

@@ -59,6 +59,26 @@
     ];
     const EXAM_WEAK_RATIO = 0.7;
 
+    /** 인사노무관리 등 경영학 계열 과목 판별 (api/_subject.js와 같은 식을 쓴다) */
+    const NON_LAW_SUBJECT_RE = /인사노무|경영조직|노동경제/;
+    function isNonLawSubject(subject) {
+      return NON_LAW_SUBJECT_RE.test(String(subject || ''));
+    }
+
+    /** 과목에 따라 세부 점수 카드의 law(30점) 라벨·복습 팁을 바꾼다. 법학='법적 근거', 경영학='이론·제도 근거' */
+    function examRubricDims(subject) {
+      if (!isNonLawSubject(subject)) return EXAM_RUBRIC_DIMS;
+      return EXAM_RUBRIC_DIMS.map((row) =>
+        row.key === 'law'
+          ? {
+              ...row,
+              label: '이론·제도 근거',
+              tip: '핵심 이론·학자·모형의 명칭과 내용, 인사제도의 장단점·한계, 제시된 사례에의 적용을 구체적으로 쓰는 연습을 하세요.',
+            }
+          : row,
+      );
+    }
+
     function getExamRoomEl() {
       return document.getElementById('exam-room');
     }
@@ -2928,9 +2948,11 @@
           exitFullScreen();
           clearInterval(examState.timer);
           removeExamSubmitError();
+          // 줄과 줄 사이는 줄바꿈으로 잇는다. 40자 줄 끝 단어와 다음 줄 첫 단어가 공백 없이
+          // 붙으면('여부' + '민사소송법') 트랙 B가 없는 법령명으로 오탐하므로 구분자를 유지한다.
           const fullAnswer = Object.keys(examState.answers).sort((a, b) => {
             const [ap, al] = a.split('-').map(Number); const [bp, bl] = b.split('-').map(Number); return ap !== bp ? ap - bp : al - bl;
-          }).map(k => examState.answers[k]).filter(v => v.trim()).join('\n');
+          }).map(k => String(examState.answers[k] || '').replace(/\r/g, '')).filter(v => v.trim()).join('\n');
           saveExamDraft(fullAnswer);
           const submitGroundingPack = gatherExamGroundingMaterials(examState.subject, examState.question, {
             userAnswer: fullAnswer,
@@ -3001,9 +3023,9 @@
       });
     }
 
-    function buildExamDimensionRows(fb) {
+    function buildExamDimensionRows(fb, subject) {
       const d = fb && fb.details ? fb.details : {};
-      return EXAM_RUBRIC_DIMS.map((row) => {
+      return examRubricDims(subject).map((row) => {
         const val = Math.min(Math.max(Number(d[row.key]) || 0, 0), row.max);
         const ratio = row.max ? val / row.max : 1;
         return { ...row, val, ratio, weak: ratio < EXAM_WEAK_RATIO };
@@ -3012,7 +3034,7 @@
 
     function renderExamOutcomeSummary(data) {
       const fb = data.feedback || {};
-      const dims = buildExamDimensionRows(fb);
+      const dims = buildExamDimensionRows(fb, data.subject);
       const weakDims = dims.filter((x) => x.weak);
       const strongCount = dims.length - weakDims.length;
 
@@ -3691,6 +3713,140 @@
       }
     }
 
+    /* ── S·A·B·C·D 등급 배지 ── */
+    // 점수 구간과 표시 문구는 api/grade-answer.js의 [verdict 등급 기준]과 같다.
+    const EXAM_GRADE_SPECS = {
+      S: {
+        min: 72,
+        box: '#F7F1E3',
+        point: '#B78A28',
+        sub: '#7A5A14',
+        title: '수석각',
+        subtitle: '명함 파셔도 됩니다',
+        ornament: 'M17.5 32 L24 36.5 L30.5 32',
+      },
+      A: {
+        min: 62,
+        box: '#F3ECF9',
+        point: '#9266CC',
+        sub: '#5F3C93',
+        title: '합격각',
+        subtitle: '면접 정장 다려두세요',
+        ornament: 'M18.5 34 H29.5',
+      },
+      B: {
+        min: 52,
+        box: '#ECF3FC',
+        point: '#458CE2',
+        sub: '#2B5C96',
+        title: '턱걸이각',
+        subtitle: '합격자 발표 날까지 기도메타',
+        ornament: 'M20 34 H28',
+      },
+      C: {
+        min: 45,
+        box: '#F1F3F5',
+        point: '#7E8E9F',
+        sub: '#4F5C6A',
+        title: '장수각',
+        subtitle: '독서실 사장님이 좋아합니다',
+        ornament: 'M21.5 34 H26.5',
+      },
+      D: {
+        min: 0,
+        box: '#FBEEEE',
+        point: '#C95A58',
+        sub: '#8E3A38',
+        title: '과락각',
+        subtitle: '혹시 우리 초면인가요?',
+        ornament: 'M23 34 H25',
+      },
+    };
+
+    const EXAM_GRADE_WORDS = {
+      '최상위': 'S',
+      '합격권': 'A',
+      '보통': 'B',
+      '보완 필요': 'C',
+      '보완필요': 'C',
+      '재학습 필요': 'D',
+      '재학습필요': 'D',
+    };
+
+    function gradeLetterFromScore(score) {
+      if (typeof score !== 'number' || !Number.isFinite(score)) return null;
+      if (score >= 72) return 'S';
+      if (score >= 62) return 'A';
+      if (score >= 52) return 'B';
+      if (score >= 45) return 'C';
+      return 'D';
+    }
+
+    /** API verdict("최상위(S) — 사유")에서 등급을 뽑고, 없으면 점수 구간으로 메긴다. */
+    function parseExamGradeLetter(score, verdict) {
+      const v = String(verdict || '').trim();
+      if (v) {
+        const bracket = v.match(/[\[\\(]\s*([SABCD])\s*[\]\\)]/);
+        if (bracket) return bracket[1];
+        const named = v.match(/([SABCD])\s*(?:등급|급)/);
+        if (named) return named[1];
+        for (const [word, letter] of Object.entries(EXAM_GRADE_WORDS)) {
+          if (v.startsWith(word)) return letter;
+        }
+        const loose = v.match(/^([SABCD])(?:\s|—|-|:|$)/);
+        if (loose) return loose[1];
+      }
+      return gradeLetterFromScore(score);
+    }
+
+    /** verdict 앞머리의 등급 표기를 걷어내고 한 줄 판정 사유만 남긴다. */
+    function gradeReasonFromVerdict(verdict) {
+      let v = String(verdict || '').trim();
+      if (!v) return '';
+      v = v.replace(
+        /^(?:최상위|합격권|보통|보완\s*필요|재학습\s*필요)\s*[\(\[]?\s*[SABCD]?\s*[\)\]]?\s*(?:등급|급)?\s*[—–\-:·,]?\s*/,
+        '',
+      );
+      v = v.replace(/^[\(\[]?\s*[SABCD]\s*[\)\]]?\s*(?:등급|급)?\s*[—–\-:·,]?\s*/, '');
+      return v.trim().slice(0, 160);
+    }
+
+    /** 이중 선 방패 앰블럼 + 중앙 등급 문자 (등급별 은은한 변주) */
+    function gradeEmblemSvg(letter, spec) {
+      return `<svg viewBox="0 0 48 48" width="40" height="40" aria-hidden="true" focusable="false">
+        <path d="M24 4.5 L39.5 10 V23 C39.5 33 32.7 40.4 24 44 C15.3 40.4 8.5 33 8.5 23 V10 Z" fill="none" stroke="${spec.point}" stroke-width="1.7" stroke-linejoin="round" opacity="0.95"/>
+        <path d="M24 9.6 L35 13.4 V23 C35 30.4 30.2 36.2 24 39 C17.8 36.2 13 30.4 13 23 V13.4 Z" fill="none" stroke="${spec.point}" stroke-width="1" stroke-linejoin="round" opacity="0.45"/>
+        <text x="24" y="28" text-anchor="middle" font-family="'Pretendard','Inter',system-ui,-apple-system,sans-serif" font-size="14.5" font-weight="800" fill="${spec.point}">${letter}</text>
+        <path d="${spec.ornament}" fill="none" stroke="${spec.point}" stroke-width="1.3" stroke-linecap="round" opacity="0.55"/>
+      </svg>`;
+    }
+
+    function renderExamGradeBadge(data, fb) {
+      const wrap = document.getElementById('res-grade-badge');
+      if (!wrap) return;
+      const scoreNum = coerceExamScore(data?.score);
+      if (fb?.insufficientGrounding === true || !Number.isFinite(scoreNum)) {
+        wrap.classList.add('hidden');
+        wrap.classList.remove('flex');
+        wrap.innerHTML = '';
+        return;
+      }
+      const verdict = String(fb?.verdict || data?.feedback?.verdict || '');
+      const letter = parseExamGradeLetter(scoreNum, verdict);
+      const spec = EXAM_GRADE_SPECS[letter] || EXAM_GRADE_SPECS.D;
+      const reason = gradeReasonFromVerdict(verdict);
+      wrap.innerHTML = `<div class="inline-flex items-center gap-3 md:gap-4 px-4 py-3 md:px-5 md:py-3.5 rounded-2xl bg-white shadow-sm" style="border:1px solid ${spec.box}">
+        <div class="shrink-0 w-16 h-16 rounded-2xl flex items-center justify-center" style="background:${spec.box}">${gradeEmblemSvg(letter, spec)}</div>
+        <div class="text-left">
+          <p class="text-base md:text-xl font-extrabold leading-none" style="color:${spec.point}">${spec.title}</p>
+          <p class="text-[11px] md:text-[13px] font-bold mt-1" style="color:${spec.sub}">${escapeHtml(spec.subtitle)}</p>
+          ${reason ? `<p class="text-[10px] md:text-[11px] text-slate-500 font-medium mt-1.5 max-w-[230px] md:max-w-[360px] leading-snug">${escapeHtml(reason)}</p>` : ''}
+        </div>
+      </div>`;
+      wrap.classList.remove('hidden');
+      wrap.classList.add('flex');
+    }
+
     function renderExamResult(data) {
       __examResultContextRecord = data;
       lastExamResultRecord = data;
@@ -3754,6 +3910,12 @@
       updateExamGroundingDebugStrip(fb);
       renderExamGroundingUsedBlock(fb);
       renderExamGroundingCtas(fb);
+      renderExamGradeBadge(data, fb);
+
+      const lawDimLabelEl = document.getElementById('label-law');
+      if (lawDimLabelEl) {
+        lawDimLabelEl.textContent = isNonLawSubject(data.subject) ? '이론·제도 근거' : '법적 근거';
+      }
 
       let scoreBox = document.getElementById('res-score').parentNode;
       let existingBadge = document.getElementById('score-trend-badge');

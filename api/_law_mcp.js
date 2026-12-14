@@ -51,6 +51,76 @@ export function normalizeLawAbbreviations(text) {
   return out;
 }
 
+/* ───────────────────── 법령명 앞 경계 보정 ───────────────────── */
+
+/**
+ * 답안을 40자 줄로 붙여 쓰면 `…여부` + `민사소송법 제203조`가 한 덩어리로 인식되어
+ * MCP가 '여부민사소송법'이라는 없는 법령명으로 되돌려주고, 정상 인용이 미존재(감점)로 잡힌다.
+ * MCP로 보내는 사본에서만 법령명 바로 앞에 한글이 공백 없이 붙어 있으면 공백 1칸을 넣는다.
+ *
+ * - 긴 정식 법령명부터 우선 매칭하고, 이미 더 긴 법령명의 일부로 매칭된 위치는 쪼개지 않는다.
+ *   (예: '산업안전보건법' 속 '보건법', '근로자참여 및 협력증진에 관한 법률' 속 '근로자참여')
+ * - 두 글자 법령명(민법·형법·상법·헌법)은 '보상법'·'불법' 같은 일반 명사에 잘못 걸리므로 넣지 않는다.
+ */
+export const CANONICAL_STATUTE_NAMES = Array.from(
+  new Set([
+    ...LAW_ABBREVIATIONS.map(([, full]) => full),
+    "국제사법",
+    "최저임금법",
+    "고용보험법",
+    "근로복지기본법",
+    "노동위원회법",
+    "채용절차의 공정화에 관한 법률",
+    "산업안전보건법",
+    "근로자참여 및 협력증진에 관한 법률",
+  ]),
+)
+  .filter((name) => name.length >= 4)
+  .sort((a, b) => b.length - a.length);
+
+const HANGUL_RE = /[가-힣]/;
+
+/** text 안에서 (긴 법령명 우선) 매칭된 구간 목록 */
+function findStatuteNameRanges(text, names) {
+  const ranges = [];
+  let i = 0;
+  while (i < text.length) {
+    const hit = names.find((name) => text.startsWith(name, i));
+    if (hit) {
+      ranges.push([i, i + hit.length]);
+      i += hit.length;
+    } else {
+      i += 1;
+    }
+  }
+  return ranges;
+}
+
+/** 법령명 앞에 공백 없이 붙은 한글을 분리한다(MCP 조회용 사본 전용). */
+export function separateStatuteNameBoundaries(
+  text,
+  names = CANONICAL_STATUTE_NAMES,
+) {
+  const src = String(text || "");
+  if (!src) return "";
+  const sorted = [...names].sort((a, b) => b.length - a.length);
+  const ranges = findStatuteNameRanges(src, sorted);
+
+  const insertAt = [];
+  for (const [start] of ranges) {
+    if (start <= 0) continue;
+    if (!HANGUL_RE.test(src[start - 1])) continue;
+    insertAt.push(start);
+  }
+  if (insertAt.length === 0) return src;
+
+  let out = src;
+  for (const pos of insertAt.sort((a, b) => b - a)) {
+    out = `${out.slice(0, pos)} ${out.slice(pos)}`;
+  }
+  return out;
+}
+
 /* ───────────────────── 법령 인용이 아닌 잡음 제거 ───────────────────── */
 
 /** 두 글자여도 실제 법령명인 것만 통과시킨다. */
@@ -306,6 +376,32 @@ function collectNotes(entry) {
 const MISMATCH_RE =
   /(불일치|원문에\s*없|원문과\s*(다르|맞지)|숫자[^\n]{0,20}(틀|다르|없|맞지)|(기간|금액|형량|일수|비율)[^\n]{0,20}(틀|다르|없|맞지)|오인용|잘못\s*(인용|적용))/;
 
+/**
+ * 숫자 잡음 판별 — 조문 자체는 실존하는데, 목차·항·호 번호나 본문 속 무관한 한 자리 숫자만
+ * "원문에 없다"로 잡힌 경우(예: 제151조에서 "숫자 2가 원문에 없다").
+ * 이런 건을 오류로 올리면 법적근거 감점 사유에 잡음이 섞인다.
+ * 기간·금액·형량·일수·비율처럼 뜻이 있는 숫자 불일치는 그대로 오류로 둔다.
+ */
+const NUMERIC_TOPIC_RE = /(숫자|번호|목차)/;
+const NUMERIC_UNIT_RE = /(기간|금액|형량|일수|비율|개월|시간|퍼센트|%|만원|년|월|일(?!치))/;
+const NUMERIC_MISMATCH_RE =
+  /(원문에\s*(없|나오지|나타나지|존재하지)|원문과\s*(다르|맞지|불일치)|불일치)/;
+
+export function isNumericOnlyNoise(text) {
+  const s = String(text || "").trim();
+  if (!s) return false;
+  if (!NUMERIC_TOPIC_RE.test(s)) return false;
+  if (!NUMERIC_MISMATCH_RE.test(s)) return false;
+  if (NUMERIC_UNIT_RE.test(s)) return false;
+  // 조문·항·호 번호는 잡음 판정 대상에서 빼고, 남은 숫자가 모두 한 자리일 때만 잡음으로 본다.
+  const stripped = s
+    .replace(/제\s*\d+\s*조(?:\s*의\s*\d+)?/g, " ")
+    .replace(/제\s*\d+\s*[항호]/g, " ");
+  const digits = stripped.match(/\d+/g) || [];
+  if (digits.length === 0) return false;
+  return digits.every((d) => d.length === 1);
+}
+
 const WARNING_RE = /(개정\s*예정|개정\s*예고|시행\s*예정|곧\s*(개정|시행)|확인\s*필요|유예|폐지\s*예정)/;
 
 function isMismatchNote(note) {
@@ -351,6 +447,7 @@ function toVerificationItem(entry) {
 
   let status = "valid";
   let detail = "";
+  let noise = false;
 
   if (explicitMissing) {
     status = "error";
@@ -361,8 +458,15 @@ function toVerificationItem(entry) {
         (title ? `${title} 조문을 원문에서 찾지 못했습니다.` : "원문에서 확인되지 않았습니다."),
     );
   } else if (mismatchNote) {
-    status = "error";
-    detail = cleanDetail(mismatchNote.text);
+    if (isNumericOnlyNoise(mismatchNote.text)) {
+      // 조문은 실존하고, 무관한 한 자리 숫자만 어긋난 경우 — 감점 사유가 아니라 참고로 내린다.
+      status = "warning";
+      noise = true;
+      detail = cleanDetail(`참고(감점 제외): ${mismatchNote.text}`);
+    } else {
+      status = "error";
+      detail = cleanDetail(mismatchNote.text);
+    }
   } else if (warningNote) {
     status = "warning";
     detail = cleanDetail(warningNote.text);
@@ -379,11 +483,13 @@ function toVerificationItem(entry) {
 
   const fallbackCitation = title || asText(entry.법령명_확인) || "조문 인용";
 
-  return {
+  const item = {
     citation: citation || fallbackCitation,
     status,
     detail: detail || "원문 대조 결과를 정리하지 못했습니다.",
   };
+  if (noise) item.noise = true;
+  return item;
 }
 
 function parseJsonVerifications(text) {
@@ -472,8 +578,11 @@ export async function verifyLawCitationsViaMcp(answerText, options = {}) {
   const url = options.url || DEFAULT_LAW_MCP_URL;
   const timeoutMs = options.timeoutMs ?? 15000;
   const text = String(answerText || "").trim();
-  // 법령 약칭은 MCP가 법령명으로 인식하지 못하므로 조회용 사본만 정식 이름으로 바꾼다.
-  const queryText = normalizeLawAbbreviations(text);
+  // 법령 약칭은 MCP가 법령명으로 인식하지 못하므로 조회용 사본만 정식 이름으로 바꾸고,
+  // 40자 줄로 붙여 쓴 답안에서 법령명 앞에 딸려 붙은 한글은 공백으로 떼어 낸다.
+  const queryText = separateStatuteNameBoundaries(
+    normalizeLawAbbreviations(text),
+  );
 
   if (!hasLawCitationCandidate(text)) {
     return {
