@@ -12,7 +12,7 @@ import {
   buildInsufficientGradePayload,
   quoteMatchesMaterial,
   GROUNDING_DEFAULT_LIMITS,
-} from "./_grounding.js";
+} from "../api/_grounding.js";
 
 test("materials 키 생략과 무관 — sanitize 빈 입력 → usable 0", () => {
   const { materialsOut } = sanitizeMaterialsForPrompt([], GROUNDING_DEFAULT_LIMITS);
