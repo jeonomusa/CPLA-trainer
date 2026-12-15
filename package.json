@@ -3,7 +3,9 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test scripts/grounding.test.mjs scripts/redpen.test.mjs scripts/study-library.test.mjs scripts/study-library-phase2.test.mjs",
-    "grounding:aggregate": "node scripts/aggregate-grounding-log.mjs"
+    "test": "node --test scripts/grounding.test.mjs scripts/redpen.test.mjs scripts/study-library.test.mjs scripts/study-library-phase2.test.mjs scripts/phase2-1-limits.test.mjs",
+    "grounding:aggregate": "node scripts/aggregate-grounding-log.mjs",
+    "check:release": "node scripts/release-check.mjs",
+    "measure:db": "node scripts/measure-db.mjs"
   }
 }

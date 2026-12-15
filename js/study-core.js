@@ -30,6 +30,19 @@
     maxPdfBytes: 150 * 1024 * 1024,
     /** IndexedDB 이미지 캐시 최대 페이지 수(자료당) */
     imageCachePages: 40,
+    /**
+     * 서버(api/*.js)와 빨간펜 클라이언트가 실제로 쓰는 입력 한도.
+     * 문자 수는 String.length, 본문은 JSON.stringify 결과의 UTF-8 바이트.
+     * 값은 scripts/phase2-1-limits.test.mjs 가 서버 소스와 대조한다(서버를 바꾸면 테스트가 실패).
+     */
+    server: {
+      grade: { questionChars: 8000, rubricChars: 28000, answerChars: 16000, bodyBytes: 2000000 },
+      precheck: { questionChars: 8000, rubricChars: 28000, answerChars: 16000 },
+      annotate: { questionChars: 6000, answerChars: 16000, bodyBytes: 100 * 1024, rateLimitMax: 8, rateLimitWindowMs: 10 * 60 * 1000 },
+      redpenClient: { questionChars: 6000 },
+      explain: { questionChars: 12000, answerChars: 24000, rubricExcerptChars: 16000 },
+      convert: { sourceTextChars: 3000, pageIndexChars: 60000, roundTextChars: 150000, rubricTextChars: 40000, bodyBytes: 3500000 },
+    },
   };
 
   var STATUS_LABELS = {
