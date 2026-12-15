@@ -25,7 +25,10 @@
       if (window.triggerCloudSave) window.triggerCloudSave(); 
     }
 
-    const LINES_PER_PAGE = 22; const MAX_CHARS_PER_LINE = 40; 
+    /* 답안지 규격은 js/sheet-layout.js 한 곳에서만 관리한다(작성 화면 · 빨간펜 첨삭 답안지 공용). */
+    const SHEET_LAYOUT = window.CPLASheetLayout || null;
+    const LINES_PER_PAGE = (SHEET_LAYOUT && SHEET_LAYOUT.LINES_PER_PAGE) || 22;
+    const MAX_CHARS_PER_LINE = (SHEET_LAYOUT && SHEET_LAYOUT.MAX_CHARS_PER_LINE) || 40;
     let examState = { subject: '', question: '', rubric: '', time: 0, seconds: 0, totalPage: 5, currPage: 1, timer: null, answers: {}, uploadedRubricText: '' };
     let blankState = { outline: null, lines: [], answers: [], activeInput: null };
     let fcClozeState = { answers: [], activeInput: null };
@@ -900,7 +903,7 @@
     }
 
     async function getFcHintViaServer({ subject, front, back }) {
-      const res = await fetch('/api/fc-hint', {
+      const res = await fetch('/api/fc-assist?mode=hint', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ subject, front, back }),
@@ -915,7 +918,7 @@
     }
 
     async function getFcMnemonicViaServer({ subject, front, back }) {
-      const res = await fetch('/api/fc-mnemonic', {
+      const res = await fetch('/api/fc-assist?mode=mnemonic', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ subject, front, back }),
@@ -2950,9 +2953,11 @@
           removeExamSubmitError();
           // 줄과 줄 사이는 줄바꿈으로 잇는다. 40자 줄 끝 단어와 다음 줄 첫 단어가 공백 없이
           // 붙으면('여부' + '민사소송법') 트랙 B가 없는 법령명으로 오탐하므로 구분자를 유지한다.
-          const fullAnswer = Object.keys(examState.answers).sort((a, b) => {
-            const [ap, al] = a.split('-').map(Number); const [bp, bl] = b.split('-').map(Number); return ap !== bp ? ap - bp : al - bl;
-          }).map(k => String(examState.answers[k] || '').replace(/\r/g, '')).filter(v => v.trim()).join('\n');
+          const fullAnswer = (window.CPLASheetLayout && window.CPLASheetLayout.answersToFullAnswer)
+            ? window.CPLASheetLayout.answersToFullAnswer(examState.answers)
+            : Object.keys(examState.answers).sort((a, b) => {
+                const [ap, al] = a.split('-').map(Number); const [bp, bl] = b.split('-').map(Number); return ap !== bp ? ap - bp : al - bl;
+              }).map(k => String(examState.answers[k] || '').replace(/\r/g, '')).filter(v => v.trim()).join('\n');
           saveExamDraft(fullAnswer);
           const submitGroundingPack = gatherExamGroundingMaterials(examState.subject, examState.question, {
             userAnswer: fullAnswer,
@@ -2997,6 +3002,8 @@
             score: result.score,
             feedback: result,
             fullAnswer,
+            // 빨간펜 첨삭 답안지가 작성 화면과 같은 페이지·줄 배치로 되살릴 수 있게 원본 줄을 함께 저장한다.
+            answerLines: { ...(examState.answers || {}) },
           };
           db.history.push(record);
           markStudiedToday('exam');

@@ -1,11 +1,12 @@
 /**
- * POST /api/fc-mnemonic
+ * POST /api/fc-assist?mode=hint | ?mode=mnemonic
  *
- * Input:
- * - { subject, front, back }
- *
- * Output:
- * - { mnemonic }
+ * 기존 /api/fc-hint · /api/fc-mnemonic 두 파일은 로직이 거의 같아
+ * Vercel Hobby의 함수 12개 한도 안에서 빨간펜 첨삭(api/annotate-answer.js)을 함께 쓰기 위해
+ * 이 파일 하나로 합쳤다. 동작·응답 모양·프롬프트는 기존과 동일하다.
+ *   - mode=hint     → { hint }
+ *   - mode=mnemonic → { mnemonic }
+ * (구 경로는 vercel.json 리라이트로 그대로 살아 있다.)
  *
  * Env:
  * - GEMINI_API_KEY (required)
@@ -42,32 +43,49 @@ async function readJsonBody(req) {
   }
 }
 
+function normalizeHint(raw) {
+  const hint = typeof raw?.hint === "string" ? raw.hint.trim() : "";
+  return {
+    hint: (hint || "정답의 의미, 쓰임, 반대 개념을 떠올려 보세요.").slice(0, 500),
+  };
+}
+
 function normalizeMnemonic(raw) {
   const mnemonic = typeof raw?.mnemonic === "string" ? raw.mnemonic.trim() : "";
   return {
-    mnemonic: (mnemonic || "앞글자, 순서, 이미지 연상으로 핵심어를 연결해 보세요.").slice(
-      0,
-      500
-    ),
+    mnemonic: (mnemonic || "앞글자, 순서, 이미지 연상으로 핵심어를 연결해 보세요.").slice(0, 500),
   };
 }
 
-function buildSchema() {
+function buildSchema(mode) {
+  if (mode === "mnemonic") {
+    return {
+      type: "OBJECT",
+      properties: { mnemonic: { type: "STRING" } },
+      required: ["mnemonic"],
+    };
+  }
   return {
     type: "OBJECT",
-    properties: { mnemonic: { type: "STRING" } },
-    required: ["mnemonic"],
+    properties: { hint: { type: "STRING" } },
+    required: ["hint"],
   };
 }
 
-function buildPrompt({ subject, front, back }) {
+function buildPrompt({ mode, subject, front, back }) {
+  const task =
+    mode === "mnemonic"
+      ? `사용자가 이 내용을 오래 기억할 수 있도록, 짧고 강한 암기법을 만들어주세요.
+가능하면 두문자, 연상 이미지, 이야기식 연결 중 가장 적합한 방식으로 1~2문장으로 작성해주세요.`
+      : `사용자가 정답을 떠올리지 못하고 있습니다.
+정답에 포함된 직접적인 핵심 단어는 절대 노출하지 말고, 정답을 유추할 수 있도록 돕는 아주 결정적인 힌트나 초성을 1~2문장으로 제공해주세요.`;
+
   return `
 과목: ${subject}
 질문: ${front}
 정답: ${back}
 
-사용자가 이 내용을 오래 기억할 수 있도록, 짧고 강한 암기법을 만들어주세요.
-가능하면 두문자, 연상 이미지, 이야기식 연결 중 가장 적합한 방식으로 1~2문장으로 작성해주세요.
+${task}
 
 반드시 JSON 객체만 반환하세요.
 설명, 마크다운, 코드블록, 인사말, 추가 문장은 절대 포함하지 마세요.
@@ -82,7 +100,7 @@ async function callGeminiServer({ prompt, schema }) {
   }
 
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-    DEFAULT_MODEL
+    DEFAULT_MODEL,
   )}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
 
   const payload = {
@@ -134,6 +152,16 @@ async function callGeminiServer({ prompt, schema }) {
   throw lastErr || new Error("Gemini call failed");
 }
 
+/** ?mode= 또는 본문 mode 로 종류를 고른다. 없으면 기존 기본값(힌트). */
+function resolveMode(req, body) {
+  const fromQuery =
+    req.query && typeof req.query.mode === "string"
+      ? req.query.mode
+      : new URL(req.url || "/api/fc-assist", "https://local").searchParams.get("mode");
+  const mode = String(fromQuery || body?.mode || "hint").toLowerCase();
+  return mode === "mnemonic" ? "mnemonic" : "hint";
+}
+
 export default async function handler(req, res) {
   setCors(res);
 
@@ -148,6 +176,7 @@ export default async function handler(req, res) {
 
   try {
     const body = await readJsonBody(req);
+    const mode = resolveMode(req, body);
     const subject = String(body?.subject || "").trim();
     const front = String(body?.front || "").trim();
     const back = String(body?.back || "").trim();
@@ -160,10 +189,10 @@ export default async function handler(req, res) {
       return sendJson(res, 400, { message: "Input too long" });
     }
 
-    const schema = buildSchema();
-    const prompt = buildPrompt({ subject, front, back });
+    const schema = buildSchema(mode);
+    const prompt = buildPrompt({ mode, subject, front, back });
     const raw = await callGeminiServer({ prompt, schema });
-    const normalized = normalizeMnemonic(raw);
+    const normalized = mode === "mnemonic" ? normalizeMnemonic(raw) : normalizeHint(raw);
 
     return sendJson(res, 200, normalized);
   } catch (e) {
@@ -182,4 +211,3 @@ export default async function handler(req, res) {
     return sendJson(res, status, { message });
   }
 }
-

@@ -109,3 +109,151 @@
     .sym-btn:active { transform: scale(0.96); }
 
     .sym-btn.is-active { background: #ecfdf5; border-color: #6ee7b7; color: #64748b; }
+
+    /* ===================== 빨간펜 첨삭 답안지 ===================== */
+    .result-view.is-hidden { display: none !important; }
+
+    #result-tabbar { position: relative; z-index: 20; }
+    .rtab-btn { display: inline-flex; align-items: center; gap: 4px; padding: 7px 12px; border-radius: 9px; font-size: 12px; font-weight: 800; color: #64748b; background: transparent; transition: all 0.15s ease; white-space: nowrap; }
+    .rtab-btn:hover { color: #0f172a; }
+    .rtab-btn.is-active { background: #ffffff; color: #0f172a; box-shadow: 0 1px 3px rgba(15,23,42,0.12); }
+    .rtab-redpen-dot { width: 6px; height: 6px; border-radius: 999px; background: #dc2626; display: inline-block; }
+    .rp-dot { width: 8px; height: 8px; border-radius: 999px; display: inline-block; }
+    .rp-dot-error { background: #dc2626; }
+    .rp-dot-weak { background: #d97706; }
+    .rp-dot-good { background: #059669; }
+    .rp-print-btn { display: inline-flex; align-items: center; gap: 5px; padding: 8px 12px; border-radius: 10px; background: #0f172a; color: #fff; font-size: 11px; font-weight: 800; white-space: nowrap; }
+    .rp-print-btn:hover:not(:disabled) { background: #1e293b; }
+    .rp-print-btn:disabled { opacity: 0.45; cursor: default; }
+
+    .rp-status { display: flex; align-items: center; gap: 8px; border-radius: 12px; padding: 10px 12px; font-size: 11px; font-weight: 700; line-height: 1.5; margin-bottom: 12px; }
+    .rp-status-loading { background: #fff7ed; border: 1px solid #fed7aa; color: #9a3412; }
+    .rp-status-error { background: #fef2f2; border: 1px solid #fecaca; color: #991b1b; }
+    .rp-status-info { background: #f8fafc; border: 1px solid #e2e8f0; color: #475569; }
+    .rp-status .rp-spin { width: 12px; height: 12px; border: 2px solid #fdba74; border-left-color: #ea580c; border-radius: 999px; animation: spin 0.9s linear infinite; flex-shrink: 0; }
+    .rp-retry-btn { margin-left: auto; padding: 6px 10px; border-radius: 8px; background: #dc2626; color: #fff; font-size: 11px; font-weight: 800; white-space: nowrap; }
+    .rp-retry-btn:hover { background: #b91c1c; }
+
+    .rp-page { position: relative; background: #fff; border: 1px solid #e2e8f0; border-radius: 16px; padding: 16px 14px 18px; margin-bottom: 16px; box-shadow: 0 1px 3px rgba(15,23,42,0.04); }
+    .rp-page-head { position: relative; display: flex; align-items: center; justify-content: space-between; gap: 8px; border-bottom: 1px solid #e2e8f0; padding-bottom: 8px; margin-bottom: 10px; }
+    .rp-page-head--with-stamp { align-items: flex-start; min-height: 80px; }
+    .rp-page-head-title { font-size: 11px; font-weight: 800; color: #475569; letter-spacing: 0.02em; }
+    .rp-page-head-title .rp-subject { color: #0f172a; }
+    .rp-page-head-meta { font-size: 10px; font-weight: 700; color: #94a3b8; white-space: nowrap; }
+    .rp-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; }
+    @media (min-width: 900px) { .rp-body { grid-template-columns: minmax(0, 1fr) 248px; } }
+
+    .rp-sheet { min-width: 0; border: 1px solid #e2e8f0; border-radius: 10px; overflow: hidden; }
+    .rp-lines { background: #fff; }
+    .rp-line { display: flex; align-items: center; height: 27px; border-bottom: 1px solid #f1f5f9; }
+    .rp-line:last-child { border-bottom: none; }
+    .rp-lineno { width: 22px; flex-shrink: 0; text-align: center; font-size: 9px; font-weight: 700; color: #cbd5e1; background: #f8fafc; border-right: 1px solid #f1f5f9; align-self: stretch; display: flex; align-items: center; justify-content: center; }
+    .rp-text { flex: 1 1 auto; min-width: 0; padding: 0 8px; font-family: 'Nanum Gothic Coding', 'D2Coding', 'Courier New', monospace; font-size: 14px; line-height: 27px; white-space: pre; overflow: hidden; color: #334155; }
+
+    @media (max-width: 640px) {
+        .rp-text { font-size: 11.5px; padding: 0 6px; }
+        .rp-lineno { width: 18px; font-size: 8px; }
+    }
+    @media (max-width: 420px) {
+        .rp-text { font-size: 11px; }
+    }
+
+    .rp-mark { position: relative; color: inherit; background: rgba(220,38,38,0.09); text-decoration: underline; text-decoration-thickness: 2px; text-underline-offset: 2px; text-decoration-color: #dc2626; border-radius: 2px; cursor: pointer; }
+    .rp-mark.rp-type-weak { background: rgba(217,119,6,0.10); text-decoration-color: #d97706; }
+    .rp-mark.rp-type-good { background: rgba(5,150,105,0.10); text-decoration-color: #059669; }
+    .rp-badge { position: absolute; top: -10px; left: -1px; font-size: 9px; line-height: 1; font-weight: 800; color: #dc2626; background: #fff; border-radius: 999px; padding: 0 1px; text-decoration: none; pointer-events: none; }
+    .rp-mark.rp-type-weak .rp-badge { color: #b45309; }
+    .rp-mark.rp-type-good .rp-badge { color: #047857; }
+
+    .rp-margin { display: none; position: relative; }
+    .rp-card { position: absolute; left: 0; right: 0; border-radius: 10px; border: 1px solid #fecaca; background: #fff; padding: 7px 9px; box-shadow: 0 1px 2px rgba(15,23,42,0.05); }
+    .rp-card.rp-type-weak { border-color: #fed7aa; }
+    .rp-card.rp-type-good { border-color: #a7f3d0; }
+    .rp-card-head { display: flex; align-items: center; gap: 4px; margin-bottom: 3px; }
+    .rp-card-badge { font-size: 10px; font-weight: 800; color: #dc2626; }
+    .rp-card.rp-type-weak .rp-card-badge { color: #b45309; }
+    .rp-card.rp-type-good .rp-card-badge { color: #047857; }
+    .rp-card-type { font-size: 9px; font-weight: 800; color: #fff; background: #dc2626; border-radius: 999px; padding: 1px 5px; }
+    .rp-card.rp-type-weak .rp-card-type { background: #d97706; }
+    .rp-card.rp-type-good .rp-card-type { background: #059669; }
+    .rp-card-label { font-size: 9px; font-weight: 800; color: #64748b; }
+    .rp-card-comment { font-size: 10.5px; line-height: 1.5; color: #334155; font-weight: 600; word-break: keep-all; }
+    @media (min-width: 900px) { .rp-margin { display: block; } }
+
+    .rp-stamp { position: absolute; top: -2px; right: 2px; width: 74px; height: 74px; border-radius: 999px; border: 2.5px solid #dc2626; color: #dc2626; display: flex; flex-direction: column; align-items: center; justify-content: center; transform: rotate(-11deg); background: rgba(254,242,242,0.55); box-shadow: inset 0 0 0 2px rgba(220,38,38,0.18); }
+    .rp-page-head--with-stamp .rp-page-head-title { padding-right: 86px; }
+    .rp-stamp-score { font-size: 22px; font-weight: 900; line-height: 1; letter-spacing: -0.02em; }
+    .rp-stamp-max { font-size: 8px; font-weight: 800; opacity: 0.8; margin-top: 1px; }
+    .rp-stamp-label { font-size: 10px; font-weight: 900; margin-top: 2px; }
+    @media (min-width: 900px) { .rp-stamp { width: 80px; height: 80px; } .rp-stamp-score { font-size: 25px; } .rp-page-head--with-stamp .rp-page-head-title { padding-right: 92px; } }
+
+    .rp-summary { background: #fff; border: 1px solid #e2e8f0; border-radius: 16px; padding: 16px 14px; margin-bottom: 16px; }
+    .rp-summary h3 { display: flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 900; color: #0f172a; margin-bottom: 8px; }
+    .rp-summary + .rp-summary-block { margin-top: 4px; }
+    .rp-summary-group { padding: 10px 0; border-top: 1px dashed #e2e8f0; }
+    .rp-summary-group:first-of-type { border-top: none; padding-top: 0; }
+    .rp-summary-group h4 { font-size: 11px; font-weight: 900; color: #9a3412; margin-bottom: 6px; }
+    .rp-summary-group.rp-group-general h4 { color: #475569; }
+    .rp-summary-group.rp-group-next h4 { color: #1d4ed8; }
+    .rp-note { display: flex; gap: 6px; font-size: 11px; line-height: 1.6; color: #334155; font-weight: 600; margin-bottom: 5px; }
+    .rp-note-section { flex-shrink: 0; font-size: 9.5px; font-weight: 800; color: #b45309; background: #fffbeb; border: 1px solid #fde68a; border-radius: 6px; padding: 1px 5px; align-self: flex-start; margin-top: 1px; }
+    .rp-next-item { display: flex; gap: 8px; margin-bottom: 8px; }
+    .rp-next-num { flex-shrink: 0; width: 18px; height: 18px; border-radius: 999px; background: #1d4ed8; color: #fff; font-size: 10px; font-weight: 900; display: flex; align-items: center; justify-content: center; }
+    .rp-next-title { font-size: 11.5px; font-weight: 900; color: #1e3a8a; }
+    .rp-next-action { font-size: 11px; line-height: 1.6; color: #334155; font-weight: 600; }
+    .rp-source-chip { font-size: 9px; font-weight: 800; color: #64748b; background: #f1f5f9; border-radius: 999px; padding: 1px 5px; margin-left: 4px; }
+    .rp-empty { font-size: 11px; font-weight: 700; color: #94a3b8; }
+
+    .rp-sheet-backdrop { display: none; position: fixed; inset: 0; background: rgba(15,23,42,0.45); z-index: 85; }
+    .rp-sheet-backdrop.is-open { display: block; }
+    .rp-sheet-pop { display: none; position: fixed; left: 0; right: 0; bottom: 0; z-index: 86; background: #fff; border-radius: 18px 18px 0 0; padding: 14px 16px 22px; box-shadow: 0 -8px 24px rgba(15,23,42,0.18); max-height: 60vh; overflow-y: auto; }
+    .rp-sheet-pop.is-open { display: block; }
+    .rp-sheet-pop-head { display: flex; align-items: center; gap: 6px; margin-bottom: 8px; }
+    .rp-pop-badge { font-size: 13px; font-weight: 900; color: #dc2626; }
+    .rp-pop-type { font-size: 10px; font-weight: 900; color: #fff; background: #dc2626; border-radius: 999px; padding: 2px 7px; }
+    .rp-pop-type.rp-type-weak { background: #d97706; }
+    .rp-pop-type.rp-type-good { background: #059669; }
+    .rp-sheet-pop-close { margin-left: auto; font-size: 14px; font-weight: 800; color: #94a3b8; padding: 2px 6px; }
+    .rp-pop-label { font-size: 11px; font-weight: 900; color: #64748b; margin-bottom: 4px; }
+    .rp-pop-comment { font-size: 12.5px; line-height: 1.65; color: #1e293b; font-weight: 700; word-break: keep-all; }
+    .rp-pop-quote { margin-top: 8px; font-size: 11px; line-height: 1.5; color: #64748b; font-weight: 600; border-left: 3px solid #fecaca; padding-left: 8px; }
+    @media (min-width: 900px) { .rp-sheet-backdrop, .rp-sheet-pop { display: none !important; } }
+
+    /* ===================== 인쇄 / PDF (@media print) ===================== */
+    @media print {
+        @page { size: A4 portrait; margin: 12mm; }
+        * { -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
+        header, .no-print, #result-tabbar, #result-container, #loading-overlay, #message-box,
+        #confirm-modal, #result-redpen-view .rp-status, body > div.fixed { display: none !important; }
+        main { padding: 0 !important; margin: 0 !important; max-width: none !important; }
+        body { background: #fff !important; padding-bottom: 0 !important; }
+        #page-result { padding: 0 !important; }
+        #result-redpen-view { max-width: none !important; display: block !important; }
+
+        .rp-page { border: none !important; border-radius: 0 !important; box-shadow: none !important; padding: 0 !important; margin: 0 !important; break-after: page; page-break-after: always; }
+        .rp-page.rp-page-last { break-after: auto; page-break-after: auto; }
+        .rp-page-head { border-bottom: 1px solid #cbd5e1 !important; margin-bottom: 6px !important; padding-bottom: 4px !important; }
+        .rp-page-head--with-stamp { min-height: 22mm !important; }
+        .rp-page-head--with-stamp .rp-page-head-title { padding-right: 22mm !important; }
+        .rp-page-head-title { font-size: 9pt !important; }
+        .rp-page-head-meta { font-size: 8pt !important; }
+        .rp-body { display: block !important; }
+        .rp-sheet { border: 1px solid #cbd5e1 !important; border-radius: 0 !important; }
+        .rp-line { height: 4.6mm !important; border-bottom: 1px solid #eef2f7 !important; }
+        .rp-lineno { width: 7mm !important; font-size: 6.5pt !important; background: #f8fafc !important; }
+        .rp-text { font-size: 8.4pt !important; line-height: 4.6mm !important; padding: 0 2mm !important; }
+        .rp-badge { top: -1.6mm !important; font-size: 6.5pt !important; }
+        .rp-stamp { top: 0 !important; right: 0 !important; width: 20mm !important; height: 20mm !important; }
+        .rp-stamp-score { font-size: 15pt !important; }
+        .rp-stamp-label { font-size: 7pt !important; }
+
+        /* 접힌/모바일 코멘트도 인쇄에서는 모두 펼쳐 번호와 함께 보여 준다 */
+        .rp-margin { display: block !important; position: static !important; margin-top: 4mm !important; min-height: 0 !important; height: auto !important; }
+        .rp-card { position: static !important; left: auto !important; right: auto !important; top: auto !important; width: auto !important; margin: 0 0 2mm 0 !important; break-inside: avoid; page-break-inside: avoid; }
+        .rp-card-comment { font-size: 8pt !important; }
+
+        .rp-summary { border: 1px solid #cbd5e1 !important; border-radius: 0 !important; padding: 4mm !important; margin: 0 !important; break-inside: avoid; page-break-inside: avoid; }
+        .rp-summary.rp-summary-newpage { break-before: page; page-break-before: always; }
+        .rp-summary h3 { font-size: 9.5pt !important; }
+        .rp-note, .rp-next-action { font-size: 8.5pt !important; }
+    }
