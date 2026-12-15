@@ -1,0 +1,48 @@
+---
+inclusion: auto
+name: project-structure
+description: CPLA TRAINER의 디렉터리와 파일별 역할, 모듈 연결 방식, 스크립트 로드 순서. 코드 수정·기능 추가·버그 수정·파일 위치 확인 등 소스 코드를 다루는 작업에 사용한다.
+---
+
+# 프로젝트 구조 (커밋 7dd4c9a)
+
+여기 없는 파일이나 기능은 있다고 가정하지 않는다. 파일이 추가·삭제되면 이 문서도 고친다.
+
+## 디렉터리
+- `index.html`: 화면 전체와 스크립트 로드 순서. 페이지 영역은 `page-dashboard`, `page-library`, `page-flashcard`, `page-blank`, `page-lawdb`, `page-exam`, `page-result`, `page-settings`.
+- `css/app.css`: 전체 스타일, 빨간펜 인쇄(`@media print`) 규격.
+- `js/`: 브라우저 코드. `api/`: 서버리스 함수(`_` 접두 파일은 공용 모듈). `scripts/`: 테스트와 보조 스크립트.
+
+## 앱 본체·저장
+- `js/app.js`: 앱 DB, 화면 이동, 대시보드, 플래시카드, 개요, 모의고사 응시(`startExam`, `submitExam`), 결과·등급 표시, 백업, AI 호출 래퍼(`gradeAnswerViaServer`, `processAiConvertViaServer`). `window.getAppDB`·`setAppDB`·`saveAppDB`로 다른 모듈에 DB를 연다.
+- `js/firebase.js`: Google 로그인, Firestore 동기화, 용량 추정, `window.CPLACloudStatus`.
+- `js/config.js`: pdf.js 워커 주소.
+
+## 학습자료실
+- `js/study-library.js`: 화면과 4단계 등록 마법사. 앱 DB의 `studyMaterials`, `studyRounds`를 읽고 쓴다.
+- `js/study-core.js`: 순수 규칙(용량 한도, 해시 중복 방지, 회차 범위, 상태 문구).
+- `js/study-idb.js`: IndexedDB 저장소(계정별 DB 이름).
+- `js/study-adapter.js`: 학습자료를 채점 요청의 `rubric` 문자열로 조합. 28,000자를 넘으면 자르지 않고 초과로 알린다.
+- `js/rubric-verify.js`: 배점표 숫자를 코드로 검증.
+
+## PDF 추출
+- `js/pdf-extract.js`(브라우저)와 `api/_anchor.js`(서버)는 같은 동작의 두 구현이다. 테스트가 결과 일치를 검사한다.
+- `api/process-ai-convert.js`: `mode`별 처리(`exam`, `flashcard`, `detect_rounds`, `extract_boundaries`, `extract_rubric_structure`, `analyze_visual_page`).
+
+## AI 채점 엔진
+- `api/precheck.js`(`?track=rubric|law` 사전 검증), `api/grade-answer.js`(최종 채점), `api/exam-grounded-explain.js`(근거 해설).
+- 공용: `_gemini.js`(호출·폴백), `_grounding.js`(근거 인용 검증), `_grounding_log.js`(관측 로그), `_law_mcp.js`(법제처 MCP), `_subject.js`(과목 분류).
+- `js/grading-pipeline.js`: 브라우저의 2단계 호출 조율과 사전 검증 리포트 표시. 과목 판별이 `_subject.js`와 중복되어 있다.
+
+## 빨간펜·답안지
+- `api/annotate-answer.js`(엔드포인트), `api/_annotate.js`(검증·개수 제한), `js/redpen-matcher.js`(원문 위치 매칭), `js/redpen.js`(뷰어).
+- `js/sheet-layout.js`: 22줄 × 40자 규격. 시험 작성 화면과 빨간펜이 함께 쓴다.
+
+## 그 밖의 API
+`ai-tutor`, `fc-assist`(`?mode=hint|mnemonic`), `compare-concepts`, `generate-outline`, `generate-paragraph`, `analyze-study-history`, `search-law`.
+
+## 테스트 (`scripts/`)
+`grounding.test.mjs`, `redpen.test.mjs`, `study-library.test.mjs`, `study-library-phase2.test.mjs`. 브라우저 배포 파일을 `vm`으로 그대로 읽어 검증한다. 보조: `aggregate-grounding-log.mjs`.
+
+## 스크립트 로드 순서
+`config` → `sheet-layout` → `pdf-extract` → `rubric-verify` → `study-core` → `study-idb` → `study-adapter` → `app` → `grading-pipeline` → `study-library` → `redpen-matcher` → `redpen` → `firebase`(모듈). 순서를 바꾸면 전역 객체 참조가 깨질 수 있다.
