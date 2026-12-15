@@ -228,6 +228,19 @@
     .rp-pop-quote { margin-top: 8px; font-size: 11px; line-height: 1.5; color: #64748b; font-weight: 600; border-left: 3px solid #fecaca; padding-left: 8px; }
     @media (min-width: 900px) { .rp-sheet-backdrop, .rp-sheet-pop { display: none !important; } }
 
+    /* ===================== 학습자료실 (통합) ===================== */
+    .lib-tab { padding: 7px 14px; border-radius: 9px; font-size: 12px; font-weight: 800; color: #64748b; background: transparent; transition: all .15s ease; white-space: nowrap; }
+    .lib-tab:hover { color: #0f172a; }
+    .lib-tab.is-active { background: #fff; color: #0f172a; box-shadow: 0 1px 3px rgba(15,23,42,.12); }
+    .lib-input { width: 100%; padding: 10px 12px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 12px; font-size: 13px; font-weight: 700; color: #0f172a; outline: none; }
+    .lib-input:focus { border-color: #10b981; background: #fff; box-shadow: 0 0 0 3px rgba(16,185,129,.12); }
+    /* 검토 화면은 PC·태블릿에서만 좌우로 나누고, 모바일은 한 입으로 쌓아 조회 중심으로 본다 */
+    #lib-wizard .rank-1 { min-width: 0; }
+    @media (max-width: 767px) {
+        #lib-viewer-wrap { max-height: 320px; }
+        #lib-wizard .neo-card { padding: 14px; }
+    }
+
     /* ===================== 인쇄 / PDF (@media print) ===================== */
     @media print {
         @page { size: A4 portrait; margin: 12mm; }

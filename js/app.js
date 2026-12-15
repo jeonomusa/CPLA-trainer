@@ -21,7 +21,13 @@
     };
 
     function saveDB() { 
-      try { localStorage.setItem('nomusa_db_v4', JSON.stringify(db)); } catch(e) {} 
+      try { localStorage.setItem('nomusa_db_v4', JSON.stringify(db)); } catch(e) {
+        // 저장 실패(용량 초과 등)를 조용히 넘기면 사용자가 데이터를 잃은 줄 모른다.
+        const msg = (window.CPLAStudyCore && window.CPLAStudyCore.describeLocalSaveError)
+          ? window.CPLAStudyCore.describeLocalSaveError(e)
+          : '이 기기에 저장하지 못했습니다. 기존 데이터는 그대로 두었습니다.';
+        showMsg(msg);
+      } 
       if (window.triggerCloudSave) window.triggerCloudSave(); 
     }
 
@@ -193,6 +199,9 @@
         if (pDrawer && pDrawer.dataset.open === '1') toggleExamPassage(false);
         try { placePassageForFullscreen(false); } catch (e) {}
       }
+      // '자료 변환'은 학습자료실 안의 '간편 변환' 탭으로 통합됐다(최상위 메뉴 중복 금지).
+      const requested = id;
+      if (id === 'convert') id = 'library';
       
       document.querySelectorAll('.page-content').forEach(p => p.classList.remove('active'));
       const target = document.getElementById('page-' + id); if(target) target.classList.add('active');
@@ -203,7 +212,13 @@
       if (id === 'dashboard') renderDashboard();
       if (id === 'flashcard') renderDueFlashcards();
       if (id === 'exam') updateExamQList();
-      if (id === 'convert') updateConvertInputUi();
+      if (id === 'library') {
+        updateConvertInputUi();
+        if (window.CPLAStudyLibrary) {
+          if (requested === 'convert') window.CPLAStudyLibrary.setTab('convert');
+          window.CPLAStudyLibrary.enter();
+        }
+      }
       if (id === 'blank') { document.getElementById('blank-list-view').classList.remove('hidden'); document.getElementById('blank-quiz-view').classList.add('hidden'); renderOutlineList(); }
     }
 
@@ -2441,16 +2456,70 @@
       }
     }
 
+    let examMaterialOverride = null;
+
+    function examRoundForQuestion(q) {
+      if (!q || !q.sourceRoundId || !Array.isArray(db.studyRounds)) return null;
+      return db.studyRounds.find(r => r.roundId === q.sourceRoundId) || null;
+    }
+
+    /** 학습자료실에서 등록한 문항의 강사 자료 적용 상태(사용자가 체크한 값을 우선) */
+    function examMaterialSelection(q) {
+      const adapter = window.CPLAStudyAdapter;
+      if (!adapter) return { modelAnswer: true, instructorFeedback: true, gradingRubric: true };
+      if (examMaterialOverride && examMaterialOverride.questionId === String(q.id)) return examMaterialOverride.selection;
+      return adapter.defaultSelection(q);
+    }
+
+    /** 선택한 문항이 학습자료실 자료와 연결됐으면 적용 토글을 보여준다 */
+    function renderExamLibraryMaterials(questionId) {
+      const panel = document.getElementById('exam-library-materials');
+      const rowsEl = document.getElementById('exam-library-material-rows');
+      const noteEl = document.getElementById('exam-library-material-note');
+      if (!panel || !rowsEl) return;
+      const adapter = window.CPLAStudyAdapter;
+      const q = questionId ? db.questions.find(x => String(x.id) === String(questionId)) : null;
+      if (!q || !q.sourceMaterialId || !adapter) { panel.classList.add('hidden'); rowsEl.innerHTML = ''; return; }
+      const round = examRoundForQuestion(q);
+      const atts = adapter.describeAttachments(q, round);
+      rowsEl.innerHTML = atts.map(a => `
+        <label class="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg bg-white border border-indigo-100 ${a.available ? '' : 'opacity-70'}">
+          <span class="text-[11px] font-bold text-slate-700">${escapeHtml(a.label)} <span class="text-[10px] ${a.available ? 'text-slate-400' : 'text-rose-500'} font-bold">${a.available ? a.chars + '자' : '미등록'}</span></span>
+          <input type="checkbox" class="exam-mat-toggle" data-key="${a.key}" ${a.applied ? 'checked' : ''} ${a.available ? '' : 'disabled'} onchange="refreshExamMaterialUsage()">
+        </label>`).join('');
+      const compose = adapter.composeForQuestion(q, round, examMaterialSelection(q));
+      if (noteEl) {
+        noteEl.innerHTML = `${escapeHtml(adapter.noticeText())}<br><span class="${compose.exceeded ? 'text-rose-600 font-bold' : 'text-slate-400 font-bold'}">채점 자료 ${compose.length.toLocaleString()}자 / 한도 ${compose.limit.toLocaleString()}자${compose.exceeded ? ' — 초과: 자료를 끄거나 직접 줄여 주세요(자동 절단 안 함)' : ''}</span>`;
+      }
+      panel.classList.remove('hidden');
+    }
+
+    window.refreshExamMaterialUsage = () => {
+      const qid = document.getElementById('exam-question-select').value;
+      const sel = {};
+      document.querySelectorAll('#exam-library-material-rows .exam-mat-toggle').forEach(t => { sel[t.dataset.key] = !!t.checked; });
+      if (qid) examMaterialOverride = { questionId: String(qid), selection: sel };
+      renderExamLibraryMaterials(qid);
+    };
+
     function updateExamQList() {
       const sub = document.getElementById('exam-subject').value; const sel = document.getElementById('exam-question-select'); sel.innerHTML = '<option value="">직접 입력하기</option>';
-      db.questions.filter(q => q.subject === sub).forEach(q => { const opt = document.createElement('option'); opt.value = String(q.id); opt.textContent = `[추출] ${q.question.substring(0, 30)}...`; sel.appendChild(opt); });
+      db.questions.filter(q => q.subject === sub).forEach(q => {
+        const opt = document.createElement('option'); opt.value = String(q.id);
+        opt.textContent = q.sourceMaterialId
+          ? `[자료실] ${q.roundLabel || '회차'} · 제${q.sourceQuestionNo || 1}문 · ${String(q.question || '').substring(0, 24)}`
+          : `[추출] ${q.question.substring(0, 30)}...`;
+        sel.appendChild(opt);
+      });
       previewQuestion();
     }
 
     function previewQuestion() {
       const id = document.getElementById('exam-question-select').value;
+      examMaterialOverride = null;
       if (id) { const q = db.questions.find(x => String(x.id) === String(id)); if (q) document.getElementById('exam-direct-q').value = q.question; } 
       else { document.getElementById('exam-direct-q').value = ''; }
+      renderExamLibraryMaterials(id);
     }
 
     function toggleExamManager() {
@@ -2464,7 +2533,7 @@
       if(filtered.length === 0) { container.innerHTML = '<p class="text-sm text-gray-400 py-4 text-center">이 과목에 추출된 문제가 없습니다.</p>'; return; }
       container.innerHTML = filtered.map(q => `
         <div class="p-3 bg-gray-50 border border-gray-200 rounded-lg hover:border-blue-300 transition-colors">
-           <div class="flex justify-between items-start mb-2"><span class="text-[10px] text-blue-500 font-bold bg-blue-50 px-2 py-0.5 rounded">${q.subject}</span>
+           <div class="flex justify-between items-start mb-2"><div class="flex items-center gap-1"><span class="text-[10px] text-blue-500 font-bold bg-blue-50 px-2 py-0.5 rounded">${q.subject}</span>${q.sourceMaterialId ? `<span class="text-[10px] text-indigo-600 font-bold bg-indigo-50 px-2 py-0.5 rounded">자료실 ${escapeHtml(q.roundLabel || '')}</span>` : ''}</div>
               <div class="flex gap-2"><button onclick="editExamQ('${q.id}')" class="px-2 py-1 bg-white border border-gray-200 text-xs font-bold text-slate-600 rounded hover:bg-gray-100">수정</button><button onclick="deleteExamQ('${q.id}')" class="px-2 py-1 border border-red-100 text-xs font-bold text-red-500 rounded hover:bg-red-50">삭제</button></div>
            </div>
            <p class="font-bold text-sm text-slate-800 mb-1 truncate">${q.question}</p>
@@ -2565,7 +2634,8 @@
       const id = document.getElementById('exam-question-select').value;
       
       let baseRubric = '';
-      if (id) { const q = db.questions.find(x => String(x.id) === String(id)); if (q) baseRubric = q.rubric; }
+      const selQ = id ? db.questions.find(x => String(x.id) === String(id)) : null;
+      if (selQ && !selQ.sourceMaterialId) baseRubric = selQ.rubric;
 
       let finalRubricInput = '';
       const rMode = document.querySelector('input[name="rubric-mode"]:checked').value;
@@ -2575,22 +2645,42 @@
         finalRubricInput = examState.uploadedRubricText || '';
       }
 
+      // 학습자료실 연결 문항은 채점 직전에 승인·활성 자료만 조합한다(채점 엔진은 그대로).
+      let libraryCompose = null;
+      if (selQ && selQ.sourceMaterialId && window.CPLAStudyAdapter) {
+        libraryCompose = window.CPLAStudyAdapter.composeForQuestion(selQ, examRoundForQuestion(selQ), examMaterialSelection(selQ));
+        if (libraryCompose.empty || libraryCompose.exceeded) {
+          showMsg(libraryCompose.message);
+          return;
+        }
+      }
+
       // '동일 조건 다시 풀기'로 복원한 기준표는 이미 [기본 모범답안 및 배점]·[강사 채점평…] 헤더를 갖고 있다.
       // 그대로 넣어 헤더가 중복되거나 배점표가 채점평으로 잘못 묶이지 않게 한다.
-      const hasBaseHeader = /\[기본 모범답안 및 배점\]/.test(finalRubricInput);
+      const hasBaseHeader = /\[기본 모범답안/.test(finalRubricInput);
       const hasNoteHeader = /\[강사 채점평 및 주의사항/.test(finalRubricInput);
 
       let combinedRubric = '';
-      if (baseRubric && !hasBaseHeader) combinedRubric += `[기본 모범답안 및 배점]\n${baseRubric}\n\n`;
-      if (finalRubricInput) {
-        if (hasBaseHeader || hasNoteHeader) combinedRubric += finalRubricInput;
-        else combinedRubric += `[강사 채점평 및 주의사항 (가장 중요하게 반영할 것)]\n${finalRubricInput}`;
+      if (libraryCompose) {
+        combinedRubric = libraryCompose.text;
+        if (finalRubricInput) combinedRubric += (combinedRubric ? '\n\n' : '') + finalRubricInput;
+        // 28,000자는 원문 길이(공백 포함) 기준이다. 넘치면 자르지 않고 시작을 막는다.
+        if (combinedRubric.length > 28000) {
+          showMsg('채점 자료가 ' + combinedRubric.length.toLocaleString() + '자로 한도(28,000자)를 넘습니다. 자동으로 자르지 않았습니다. 적용할 자료를 줄이거나 직접 편집해 주세요.');
+          return;
+        }
+      } else {
+        if (baseRubric && !hasBaseHeader) combinedRubric += `[기본 모범답안 및 배점]\n${baseRubric}\n\n`;
+        if (finalRubricInput) {
+          if (hasBaseHeader || hasNoteHeader) combinedRubric += finalRubricInput;
+          else combinedRubric += `[강사 채점평 및 주의사항 (가장 중요하게 반영할 것)]\n${finalRubricInput}`;
+        }
       }
 
       if (!qText) { showMsg("문제를 입력해주세요."); return; }
 
       if (examState.timer) clearInterval(examState.timer);
-      examState = { subject: sub, question: qText, rubric: combinedRubric, time: time, seconds: time * 60, totalPage: Math.floor(time / 5), currPage: 1, answers: {}, timer: null, uploadedRubricText: examState.uploadedRubricText, isSubmitting: false };
+      examState = { subject: sub, question: qText, rubric: combinedRubric, time: time, seconds: time * 60, totalPage: Math.floor(time / 5), currPage: 1, answers: {}, timer: null, uploadedRubricText: examState.uploadedRubricText, isSubmitting: false, sourceMaterialId: selQ && selQ.sourceMaterialId ? selQ.sourceMaterialId : null, sourceRoundId: selQ && selQ.sourceRoundId ? selQ.sourceRoundId : null, sourceQuestionId: id || null };
 
       document.getElementById('room-subject').textContent = sub;
       document.getElementById('room-q-full').textContent = qText; document.getElementById('room-total-page').textContent = examState.totalPage;
@@ -3004,6 +3094,10 @@
             fullAnswer,
             // 빨간펜 첨삭 답안지가 작성 화면과 같은 페이지·줄 배치로 되살릴 수 있게 원본 줄을 함께 저장한다.
             answerLines: { ...(examState.answers || {}) },
+            // 학습자료실에서 등록한 문항이면 어느 자료·회차로 채점했는지 남긴다.
+            sourceMaterialId: examState.sourceMaterialId || null,
+            sourceRoundId: examState.sourceRoundId || null,
+            sourceQuestionId: examState.sourceQuestionId || null,
           };
           db.history.push(record);
           markStudiedToday('exam');
@@ -4027,6 +4121,7 @@
     
     function getAppDB() { return db; }
     function setAppDB(newDB) { db = { ...db, ...newDB }; }
+    window.saveAppDB = saveDB;
 
     function doImportDB(event) {
       const file = event.target.files[0]; if (!file) return; const reader = new FileReader();

@@ -17,6 +17,34 @@
       const firestore = getFirestore(app);
       let unsubSnapshot = null;
 
+      const CLOUD_LIMIT = 1024 * 1024; // Firestore 단일 문서 한도
+
+      /** 문서 크기 추정(UTF-8 바이트 + 보수적 8% 가산) */
+      window.estimateDocBytes = (value) => {
+        try {
+          const json = JSON.stringify(value == null ? {} : value);
+          let bytes = 0;
+          for (let i = 0; i < json.length; i++) {
+            const c = json.charCodeAt(i);
+            if (c < 0x80) bytes += 1;
+            else if (c < 0x800) bytes += 2;
+            else if (c >= 0xd800 && c <= 0xdbff) { bytes += 4; i++; }
+            else bytes += 3;
+          }
+          return Math.round(bytes * 1.08);
+        } catch (e) { return 0; }
+      };
+
+      // 로컬 저장 완료와 클라우드 동기화 완료를 구분해 화면에 알린다(§9.4).
+      window.CPLACloudStatus = { state: 'local_only', lastError: null, lastSavedAt: null, bytes: 0, limit: CLOUD_LIMIT };
+      const setCloudState = (state, detail) => {
+        const status = window.CPLACloudStatus || {};
+        window.CPLACloudStatus = Object.assign({}, status, { state }, detail || {});
+        try {
+          window.dispatchEvent(new CustomEvent('cpla-cloud-status', { detail: window.CPLACloudStatus }));
+        } catch (e) {}
+      };
+
       window.loginWithGoogle = () => {
         const provider = new GoogleAuthProvider();
         signInWithPopup(auth, provider).catch(error => {
@@ -37,6 +65,7 @@
         if (user) {
           if (statusEl) statusEl.textContent = user.displayName + " (연동됨)"; 
           if (headerStatus) { headerStatus.textContent = "Cloud Sync: ON"; headerStatus.classList.replace('text-slate-400', 'text-blue-400'); }
+          setCloudState('unknown', { lastError: null });
           if (loginBtn) loginBtn.classList.add('hidden'); 
           if (logoutBtn) logoutBtn.classList.remove('hidden');
           
@@ -56,6 +85,7 @@
                    if(document.getElementById('page-flashcard').classList.contains('active')) window.renderDueFlashcards();
                    if(document.getElementById('page-exam').classList.contains('active')) window.updateExamQList();
                    if(document.getElementById('page-blank').classList.contains('active')) window.renderOutlineList();
+                   if(document.getElementById('page-library') && document.getElementById('page-library').classList.contains('active') && window.CPLAStudyLibrary) window.CPLAStudyLibrary.render();
                 }
               }
               window.isFirstSyncDone = true;
@@ -69,6 +99,7 @@
         } else {
           if (statusEl) statusEl.textContent = "로컬 모드 (로그인 안됨)"; 
           if (headerStatus) { headerStatus.textContent = "Mode: Local Storage"; headerStatus.classList.replace('text-blue-400', 'text-slate-400'); }
+          setCloudState('local_only', { lastError: null });
           if (loginBtn) loginBtn.classList.remove('hidden'); 
           if (logoutBtn) logoutBtn.classList.add('hidden');
           if (unsubSnapshot) { unsubSnapshot(); unsubSnapshot = null; }
@@ -76,7 +107,8 @@
       });
 
       window.triggerCloudSave = () => {
-        if (window.currentUser && window.getAppDB) {
+        if (!window.currentUser || !window.getAppDB) { setCloudState('local_only'); return; }
+        {
           const currentDB = window.getAppDB();
           if (!currentDB || Object.keys(currentDB).length === 0) return;
 
@@ -92,8 +124,20 @@
           };
 
           const sanitizedDB = removeUndefined(currentDB);
-          
-          setDoc(doc(firestore, 'users', window.currentUser.uid), { db: sanitizedDB }, { merge: true }).catch(err => {
+          const bytes = window.estimateDocBytes({ db: sanitizedDB });
+
+          // 용량을 넘으면 자르거나 기존 자료를 지우지 않고, 동기화만 중단하고 상태로 알린다.
+          if (bytes > CLOUD_LIMIT) {
+            setCloudState('too_large', { bytes, lastError: 'document_too_large' });
+            console.warn('Cloud sync skipped: estimated document size ' + bytes + ' bytes exceeds the 1MiB limit.');
+            return;
+          }
+
+          setDoc(doc(firestore, 'users', window.currentUser.uid), { db: sanitizedDB }, { merge: true }).then(() => {
+            setCloudState('synced', { bytes, lastError: null, lastSavedAt: new Date().toISOString() });
+          }).catch(err => {
+              // 로컬 저장은 끝났지만 클라우드 동기화는 실패한 상태를 구분해 남긴다.
+              setCloudState('failed', { bytes, lastError: (err && (err.code || err.message)) || 'sync_failed' });
               console.error("Sync Error:", err);
           });
         }
