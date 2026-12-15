@@ -3039,7 +3039,12 @@
       const strongCount = dims.length - weakDims.length;
 
       const sumScoreEl = document.getElementById('res-sum-score');
-      if (sumScoreEl) sumScoreEl.textContent = typeof data.score === 'number' ? String(data.score) : '—';
+      if (sumScoreEl) {
+        sumScoreEl.textContent = typeof data.score === 'number' ? String(data.score) : '—';
+        // 하단 총점 숫자도 상단 히어로 카드와 같은 등급 포인트 컬러로 맞춘다.
+        const spec = lastExamGradeLetter ? EXAM_GRADE_SPECS[lastExamGradeLetter] : null;
+        sumScoreEl.style.color = spec ? spec.point : '';
+      }
 
       const dimTotalEl = document.getElementById('res-sum-dim-total');
       if (dimTotalEl) dimTotalEl.textContent = String(dims.length);
@@ -3715,67 +3720,63 @@
 
     /* ── S·A·B·C·D 등급 배지 ── */
     // 점수 구간과 표시 문구는 api/grade-answer.js의 [verdict 등급 기준]과 같다.
+    // card = 히어로 카드 틴트 배경, box = 68×68 배지 박스 배경, point = 타이틀·점수·테두리,
+    // shield = 방패 앰블럼 선 색(디자인 지시서의 등급별 스펙).
     const EXAM_GRADE_SPECS = {
       S: {
         min: 72,
+        card: '#FDFBF5',
         box: '#F7F1E3',
         deep: '#EFE2C3',
         point: '#B78A28',
-        sub: '#7A5A14',
+        shield: '#B78A28',
         title: '수석각',
         subtitle: '명함 파셔도 됩니다',
-        ornament: 'M17.5 32 L24 36.5 L30.5 32',
       },
       A: {
         min: 62,
+        card: '#FAF7FE',
         box: '#F3ECF9',
         deep: '#E3D3F5',
-        point: '#9266CC',
-        sub: '#5F3C93',
+        point: '#7C3AED',
+        shield: '#9266CC',
         title: '합격각',
         subtitle: '면접 정장 다려두세요',
-        ornament: 'M18.5 34 H29.5',
       },
       B: {
         min: 52,
+        card: '#F5F9FF',
         box: '#ECF3FC',
         deep: '#D6E6F9',
-        point: '#458CE2',
-        sub: '#2B5C96',
+        point: '#2563EB',
+        shield: '#458CE2',
         title: '턱걸이각',
         subtitle: '합격자 발표 날까지 기도메타',
-        ornament: 'M20 34 H28',
       },
       C: {
         min: 45,
+        card: '#F8FAFC',
         box: '#F1F3F5',
         deep: '#E1E5E9',
-        point: '#7E8E9F',
-        sub: '#4F5C6A',
+        point: '#64748B',
+        shield: '#7E8E9F',
         title: '장수각',
         subtitle: '독서실 사장님이 좋아합니다',
-        ornament: 'M21.5 34 H26.5',
       },
       D: {
         min: 0,
+        card: '#FEF7F7',
         box: '#FBEEEE',
         deep: '#F3D9D9',
-        point: '#C95A58',
-        sub: '#8E3A38',
+        point: '#DC2626',
+        shield: '#C95A58',
         title: '과락각',
         subtitle: '혹시 우리 초면인가요?',
-        ornament: 'M23 34 H25',
       },
     };
 
-    // 점수 숫자 색 — 배지 포인트 컬러와 톤을 맞춘 별도 팔레트(숫자는 조금 더 진하게).
-    const EXAM_SCORE_COLORS = {
-      S: '#B78A28',
-      A: '#7C3AED',
-      B: '#2563EB',
-      C: '#64748B',
-      D: '#DC2626',
-    };
+    // 이번 결과의 등급 문자 — 하단 `결과 한눈에 보기` 총점 색을 상단과 맞출 때 쓴다.
+    let lastExamGradeLetter = null;
 
     const EXAM_GRADE_WORDS = {
       '최상위': 'S',
@@ -3826,8 +3827,10 @@
     }
 
     /** 그라데이션 채움 + 두꺼운 이중 테두리 + 상단 광택이 있는 방패 앰블럼 */
-    function gradeEmblemSvg(letter, spec) {
+    function gradeEmblemSvg(letter, spec, sizePx) {
       const uid = `cpla-grade-${letter}`;
+      const size = sizePx || 64;
+      const stroke = spec.shield || spec.point;
       const shieldPath =
         'M32 5.5 L54 13.5 V31 C54 45.5 44.5 54.5 32 59.5 C19.5 54.5 10 45.5 10 31 V13.5 Z';
       // S등급만 방패 상단에 은은한 별·광채 포인트
@@ -3837,7 +3840,7 @@
         <path d="M18.6 14.2 L19.2 15.7 L20.7 16.3 L19.2 16.9 L18.6 18.4 L18 16.9 L16.5 16.3 L18 15.7 Z" fill="${spec.point}" opacity="0.55"/>
         <circle cx="23.4" cy="13.4" r="0.85" fill="${spec.point}" opacity="0.4"/>`
           : '';
-      return `<svg viewBox="0 0 64 64" width="64" height="64" aria-hidden="true" focusable="false">
+      return `<svg viewBox="0 0 64 64" width="${size}" height="${size}" aria-hidden="true" focusable="false">
         <defs>
           <linearGradient id="${uid}-fill" x1="0.2" y1="0" x2="0.8" y2="1">
             <stop offset="0%" stop-color="#FFFFFF"/>
@@ -3851,13 +3854,13 @@
           </radialGradient>
           <clipPath id="${uid}-clip"><path d="${shieldPath}"/></clipPath>
         </defs>
-        <path d="${shieldPath}" fill="url(#${uid}-fill)" stroke="${spec.point}" stroke-width="2.8" stroke-linejoin="round" style="filter:drop-shadow(0 1px 1.4px rgba(15,23,42,0.12))"/>
+        <path d="${shieldPath}" fill="url(#${uid}-fill)" stroke="${stroke}" stroke-width="2.8" stroke-linejoin="round" style="filter:drop-shadow(0 1px 1.4px rgba(15,23,42,0.12))"/>
         <g clip-path="url(#${uid}-clip)">
           <rect x="6" y="3" width="52" height="40" fill="url(#${uid}-sheen)"/>
         </g>
-        <path d="M32 11.6 L48.8 17.9 V30.6 C48.8 41.9 41.5 49.2 32 53 C22.5 49.2 15.2 41.9 15.2 30.6 V17.9 Z" fill="none" stroke="${spec.point}" stroke-width="1.5" stroke-linejoin="round" opacity="0.6"/>
-        <text x="32" y="38.6" text-anchor="middle" font-family="'Pretendard','Inter',system-ui,-apple-system,sans-serif" font-size="21" font-weight="900" letter-spacing="0.5" fill="${spec.point}">${letter}</text>
-        <path d="M27.5 45.8 H36.5" stroke="${spec.point}" stroke-width="1.6" stroke-linecap="round" opacity="0.35"/>
+        <path d="M32 11.6 L48.8 17.9 V30.6 C48.8 41.9 41.5 49.2 32 53 C22.5 49.2 15.2 41.9 15.2 30.6 V17.9 Z" fill="none" stroke="${stroke}" stroke-width="1.5" stroke-linejoin="round" opacity="0.6"/>
+        <text x="32" y="38.6" text-anchor="middle" font-family="'Pretendard','Inter',system-ui,-apple-system,sans-serif" font-size="21" font-weight="900" letter-spacing="0.5" fill="${stroke}">${letter}</text>
+        <path d="M27.5 45.8 H36.5" stroke="${stroke}" stroke-width="1.6" stroke-linecap="round" opacity="0.35"/>
         ${sparkle}
       </svg>`;
     }
@@ -3865,29 +3868,48 @@
     function renderExamGradeBadge(data, fb) {
       const wrap = document.getElementById('res-grade-badge');
       if (!wrap) return;
+      const heroCard = document.getElementById('res-hero-card');
+      const feedbackWrap = document.getElementById('res-hero-feedback-wrap');
       const scoreEl = document.getElementById('res-score');
       const scoreNum = coerceExamScore(data?.score);
-      if (fb?.insufficientGrounding === true || !Number.isFinite(scoreNum)) {
+      const resetHero = () => {
         wrap.classList.add('hidden');
         wrap.classList.remove('flex');
         wrap.innerHTML = '';
+        lastExamGradeLetter = null;
+        if (heroCard) {
+          heroCard.style.backgroundColor = '';
+          heroCard.style.borderColor = '';
+        }
+        if (feedbackWrap) feedbackWrap.style.borderColor = '#e2e8f0';
         if (scoreEl) scoreEl.style.color = '';
+      };
+      if (fb?.insufficientGrounding === true || !Number.isFinite(scoreNum)) {
+        resetHero();
         return;
       }
       const verdict = String(fb?.verdict || data?.feedback?.verdict || '');
       const letter = parseExamGradeLetter(scoreNum, verdict);
       const spec = EXAM_GRADE_SPECS[letter] || EXAM_GRADE_SPECS.D;
-      // 히어로 카드 좌측 — 방패 아이콘 + 등급 타이틀 + 재치 서브 문구 (verdict 사유는 아래 총평과 겹치므로 넣지 않는다)
-      wrap.innerHTML = `<div class="flex items-center gap-3 md:gap-4">
-        <div class="shrink-0 w-16 h-16 flex items-center justify-center">${gradeEmblemSvg(letter, spec)}</div>
-        <div class="text-left">
-          <p class="text-lg md:text-2xl font-extrabold leading-none tracking-tight" style="color:${spec.point}">${spec.title}</p>
-          <p class="text-[11px] md:text-[13px] font-bold mt-1.5 leading-snug" style="color:${spec.sub}">${escapeHtml(spec.subtitle)}</p>
+      lastExamGradeLetter = letter;
+      // 히어로 카드 좌측 — 68×68 파스텔 배지 박스 + 등급 타이틀 + 재치 서브 문구
+      // (verdict 사유는 아래 총평과 겹치므로 넣지 않는다)
+      wrap.innerHTML = `<div class="w-[68px] h-[68px] rounded-2xl flex items-center justify-center shrink-0" style="background-color:${spec.box}">
+          ${gradeEmblemSvg(letter, spec, 48)}
         </div>
-      </div>`;
+        <div class="text-left min-w-0">
+          <p class="text-[24px] sm:text-[26px] font-extrabold leading-none tracking-tight" style="color:${spec.point}">${spec.title}</p>
+          <p class="text-[14px] sm:text-[15px] font-medium text-slate-700 mt-1.5 leading-snug">${escapeHtml(spec.subtitle)}</p>
+        </div>`;
       wrap.classList.remove('hidden');
       wrap.classList.add('flex');
-      if (scoreEl) scoreEl.style.color = EXAM_SCORE_COLORS[letter] || EXAM_SCORE_COLORS.D;
+      // 카드 틴트·1px 등급 테두리·구분선 톤을 등급에 맞춘다.
+      if (heroCard) {
+        heroCard.style.backgroundColor = spec.card;
+        heroCard.style.borderColor = spec.point;
+      }
+      if (feedbackWrap) feedbackWrap.style.borderColor = `${spec.point}33`;
+      if (scoreEl) scoreEl.style.color = spec.point;
     }
 
     function renderExamResult(data) {
@@ -3942,12 +3964,12 @@
       const scoreNum = coerceExamScore(data.score);
       if (fb.insufficientGrounding === true || !Number.isFinite(scoreNum)) {
         scoreEl.className =
-          'text-3xl md:text-5xl font-black text-amber-600 flex flex-col sm:flex-row items-center justify-center gap-1 sm:gap-2 leading-none';
+          'text-3xl md:text-4xl font-black text-amber-600 flex flex-col sm:flex-row items-start sm:items-baseline gap-1 leading-none';
         scoreEl.style.color = '';
         scoreEl.innerHTML = '<span>미확정</span><span class="text-xs md:text-sm font-bold text-slate-500">근거 확인 필요</span>';
       } else {
-        scoreEl.className = 'text-6xl md:text-7xl font-black leading-none flex items-end justify-center';
-        scoreEl.innerHTML = `${Math.round(scoreNum)}<span class="text-xl md:text-2xl text-gray-300 ml-1 font-bold leading-none pb-1">점</span>`;
+        scoreEl.className = 'text-[48px] sm:text-[52px] font-black leading-none tabular-nums flex items-baseline';
+        scoreEl.innerHTML = `${Math.round(scoreNum)}<span class="text-base sm:text-lg text-slate-400 ml-1.5 font-bold">/ 100</span>`;
       }
 
       applyExamGroundingBanner(fb, data.score);
@@ -3964,9 +3986,12 @@
       const trendSlot = document.getElementById('res-score-trend-slot');
       if (trendSlot) trendSlot.innerHTML = trendHtml;
 
-      document.getElementById('res-feedback').textContent = fb.insufficientGrounding === true
+      const feedbackWrap = document.getElementById('res-hero-feedback-wrap');
+      const feedbackText = fb.insufficientGrounding === true
         ? (fb.groundingReason || '저장된 학습 자료에서 채점에 필요한 유효 인용을 확보하지 못했습니다.')
         : (fb.feedback || fb.groundingReason || '');
+      document.getElementById('res-feedback').textContent = feedbackText;
+      if (feedbackWrap) feedbackWrap.classList.toggle('hidden', !String(feedbackText).trim());
       renderExamGradeGroundingRow(data);
       renderExamGroundingFollowUpActions(data);
 

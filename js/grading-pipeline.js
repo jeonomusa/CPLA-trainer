@@ -204,8 +204,9 @@
   };
 
   function statusBadge(status, noise) {
+    // 좌측 상태 배지는 고정 최소 폭(44px)으로 두어 우측 텍스트 시작선을 세로로 맞춘다.
     if (noise) {
-      return `<span class="inline-block px-2 py-0.5 rounded-full text-[11px] font-bold bg-slate-100 text-slate-500">참고</span>`;
+      return `<span class="inline-flex items-center justify-center min-w-[44px] text-center px-2 py-0.5 rounded-full text-[11px] font-bold bg-slate-100 text-slate-500">참고</span>`;
     }
     const map = {
       matched: ["충족", "bg-emerald-100 text-emerald-700"],
@@ -217,7 +218,7 @@
       error: ["틀림/미존재", "bg-rose-100 text-rose-700"],
     };
     const [label, cls] = map[status] || [status || "-", "bg-gray-100 text-gray-600"];
-    return `<span class="inline-block px-2 py-0.5 rounded-full text-[11px] font-bold ${cls}">${escapeHtml(label)}</span>`;
+    return `<span class="inline-flex items-center justify-center min-w-[44px] text-center px-2 py-0.5 rounded-full text-[11px] font-bold ${cls}">${escapeHtml(label)}</span>`;
   }
 
   /** 상단 메타 줄 — 캡션 한 줄 + `채점 상세 정보` 토글(모델·단계별 소요시간). */
@@ -227,17 +228,15 @@
     const detailsBody = document.getElementById("res-meta-details-body");
 
     const totalMs = typeof tm?.totalMs === "number" ? tm.totalMs : null;
-    const caption =
-      totalMs !== null
-        ? `AI 정밀 채점 완료 · ${secs(totalMs)}`
-        : fb?.usedModel
-          ? "AI 정밀 채점 완료"
-          : "";
+    // 헤더 우측 한 줄: `22.7초 · 채점 상세 정보 ▾` — 소요시간만 앞에 붙인다.
+    const caption = totalMs !== null ? secs(totalMs) : "";
 
     if (captionEl) {
       captionEl.textContent = caption;
       captionEl.classList.toggle("hidden", !caption);
     }
+    const sepEl = document.getElementById("res-meta-sep");
+    if (sepEl) sepEl.classList.toggle("hidden", !caption);
 
     const rows = [];
     if (fb?.usedModel) {
@@ -268,17 +267,9 @@
   }
 
   function renderPrecheckPanel(fb, subject) {
-    const feedbackEl = document.getElementById("res-feedback");
-    if (!feedbackEl || !feedbackEl.parentNode) return;
+    const panel = document.getElementById("res-precheck-panel");
+    if (!panel) return;
     const nonLawSubject = isNonLawSubject(subject);
-
-    let panel = document.getElementById("res-precheck-panel");
-    if (!panel) {
-      panel = document.createElement("div");
-      panel.id = "res-precheck-panel";
-      panel.className = "mt-4 space-y-3 text-left";
-      feedbackEl.parentNode.insertBefore(panel, feedbackEl.nextSibling);
-    }
 
     const rc = fb?.rubricCheck;
     const lv = fb?.lawVerification;
@@ -292,9 +283,9 @@
     const deductions = Array.isArray(fb?.deductions) ? fb.deductions : [];
     const deductionHtml =
       deductions.length > 0
-        ? `<div class="p-3.5 rounded-xl bg-rose-50/60 border border-rose-100">
-            <div class="text-xs font-extrabold text-rose-800">감점 포인트</div>
-            <ul class="mt-2 list-disc pl-4 text-xs text-slate-700 space-y-1">${deductions
+        ? `<div class="w-full rounded-2xl border border-rose-100 bg-rose-50/50 p-5 md:p-6 shadow-sm">
+            <div class="text-[15px] font-bold text-rose-800">감점 포인트</div>
+            <ul class="mt-3 list-disc pl-5 text-[12px] md:text-[13px] text-slate-700 space-y-2.5 leading-relaxed">${deductions
               .map((d) => `<li>${escapeHtml(String(d))}</li>`)
               .join("")}</ul>
           </div>`
@@ -304,20 +295,20 @@
     if (rc) {
       const itemsHtml =
         Array.isArray(rc.items) && rc.items.length > 0
-          ? `<ul class="mt-2 space-y-1.5 text-xs text-slate-700">
+          ? `<ul class="mt-3 space-y-2.5 text-[12px] md:text-[13px] text-slate-700 leading-relaxed">
               ${rc.items
                 .map(
                   (it) =>
-                    `<li class="flex items-start gap-2">
+                    `<li class="flex items-start gap-2.5">
                       <span class="shrink-0 mt-0.5">${statusBadge(it.status)}</span>
-                      <span><strong>${escapeHtml(it.title)}</strong> — ${escapeHtml(it.note)}</span>
+                      <span class="min-w-0"><strong>${escapeHtml(it.title)}</strong> — ${escapeHtml(it.note)}</span>
                     </li>`,
                 )
                 .join("")}
             </ul>`
-          : `<p class="mt-1 text-xs text-slate-500">${escapeHtml(rc.summary || "기준표 대조 생략")}</p>`;
-      rubricHtml = `<div class="p-3.5 rounded-xl bg-slate-50 border border-slate-200">
-        <div class="text-xs font-extrabold text-slate-700">${
+          : `<p class="mt-2 text-[12px] md:text-[13px] text-slate-500 leading-relaxed">${escapeHtml(rc.summary || "기준표 대조 생략")}</p>`;
+      rubricHtml = `<div class="w-full rounded-2xl border border-slate-200 bg-white p-5 md:p-6 shadow-sm">
+        <div class="text-[15px] font-bold text-slate-800">${
           nonLawSubject ? "쟁점 · 이론 핵심 체크" : "쟁점 · 판례 핵심 체크"
         }</div>
         ${itemsHtml}
@@ -329,33 +320,33 @@
       const nonLawSkip = lv.skipReason === "non_law_subject";
       let bodyHtml = "";
       if (lv.checked && Array.isArray(lv.items) && lv.items.length > 0) {
-        bodyHtml = `<ul class="mt-2 space-y-1.5 text-xs text-slate-700">
+        bodyHtml = `<ul class="mt-3 space-y-2.5 text-[12px] md:text-[13px] text-slate-700 leading-relaxed">
           ${lv.items
             .map(
               (it) =>
-                `<li class="flex items-start gap-2">
+                `<li class="flex items-start gap-2.5">
                   <span class="shrink-0 mt-0.5">${statusBadge(it.status, it.noise)}</span>
-                  <span><strong>${escapeHtml(it.citation)}</strong> — ${escapeHtml(it.detail)}</span>
+                  <span class="min-w-0"><strong>${escapeHtml(it.citation)}</strong> — ${escapeHtml(it.detail)}</span>
                 </li>`,
             )
             .join("")}
         </ul>`;
       } else if (lv.checked && lv.rawReport) {
-        bodyHtml = `<pre class="mt-2 text-xs text-slate-600 whitespace-pre-wrap font-sans">${escapeHtml(lv.rawReport)}</pre>`;
+        bodyHtml = `<pre class="mt-3 text-[12px] md:text-[13px] leading-relaxed text-slate-600 whitespace-pre-wrap font-sans">${escapeHtml(lv.rawReport)}</pre>`;
       } else if (nonLawSkip) {
-        bodyHtml = `<p class="mt-1 text-xs text-slate-500">인사노무관리 등 경영학 계열 과목은 법령 조문 대조를 하지 않습니다. 이론·학자·모형·인사제도와 사례 적용으로 채점합니다.</p>`;
+        bodyHtml = `<p class="mt-2 text-[12px] md:text-[13px] leading-relaxed text-slate-500">인사노무관리 등 경영학 계열 과목은 법령 조문 대조를 하지 않습니다. 이론·학자·모형·인사제도와 사례 적용으로 채점합니다.</p>`;
       } else {
         const msg =
           lv.skipReason === "no_law_citations_found"
             ? "답안에 법령 조문 인용이 감지되지 않아 원문 대조를 생략했습니다."
             : "법제처 원문 자동 대조가 일시 생략되었습니다.";
-        bodyHtml = `<p class="mt-1 text-xs text-slate-500">${escapeHtml(msg)}</p>`;
+        bodyHtml = `<p class="mt-2 text-[12px] md:text-[13px] leading-relaxed text-slate-500">${escapeHtml(msg)}</p>`;
       }
       // 인사노무관리 등 경영학 계열은 "법령 대조 생략" 박스 자체를 화면에서 감춘다.
       lawHtml = nonLawSkip
         ? ""
-        : `<div class="p-3.5 rounded-xl bg-indigo-50/60 border border-indigo-100">
-        <div class="text-xs font-extrabold text-indigo-800">인용 법령 정확도 검증</div>
+        : `<div class="w-full rounded-2xl border border-indigo-100 bg-indigo-50/40 p-5 md:p-6 shadow-sm">
+        <div class="text-[15px] font-bold text-indigo-800">인용 법령 정확도 검증</div>
         ${bodyHtml}
       </div>`;
     }

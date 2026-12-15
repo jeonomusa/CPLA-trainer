@@ -601,54 +601,65 @@
     </div>
 
     <div id="page-result" class="page-content">
-      <div class="max-w-4xl mx-auto space-y-4 md:space-y-6" id="result-container">
-        
-        <div class="neo-card p-6 md:p-10 text-center relative overflow-hidden bg-gradient-to-b from-white to-emerald-50/30">
-          <h2 class="text-lg md:text-xl font-extrabold text-slate-800 mb-2">AI 정밀 채점 결과</h2>
-          <div id="res-grounding-banner" class="hidden max-w-xl mx-auto mb-4 rounded-xl border px-4 py-3 text-left leading-relaxed"></div>
-          <p id="res-grounding-debug" class="hidden max-w-xl mx-auto mb-3 font-mono text-[10px] text-slate-500 text-left whitespace-pre-wrap"></p>
-          <div id="res-grounding-actions" class="hidden max-w-xl mx-auto mb-4 flex flex-wrap items-center justify-center gap-2"></div>
-          
-          <p id="res-meta-caption" class="hidden text-[11px] md:text-xs font-semibold text-slate-400 mb-1"></p>
-          <details id="res-meta-details" class="hidden mx-auto mb-3 md:mb-4 w-full max-w-sm">
-            <summary class="inline-flex items-center gap-1 cursor-pointer text-[10px] md:text-[11px] font-bold text-slate-400 hover:text-slate-600 [&::-webkit-details-marker]:hidden">채점 상세 정보<i class="ri-arrow-down-s-line text-xs"></i></summary>
-            <div id="res-meta-details-body" class="mt-2 rounded-xl border border-slate-100 bg-slate-50/70 px-3 py-2 text-left text-[10px] md:text-[11px] text-slate-500 leading-relaxed space-y-1"></div>
+      <div class="max-w-4xl mx-auto space-y-4 md:space-y-5" id="result-container">
+
+        <!-- 결과 헤더 — 제목(좌) · 소요시간/채점 상세 토글(우) 한 줄 -->
+        <div class="flex items-center justify-between gap-3 px-1">
+          <h2 class="text-lg md:text-xl font-extrabold text-slate-800 tracking-tight">AI 정밀 채점 결과</h2>
+          <details id="res-meta-details" class="hidden relative shrink-0">
+            <summary class="inline-flex items-center gap-1 cursor-pointer select-none text-[11px] md:text-xs font-bold text-slate-500 hover:text-slate-700 [&::-webkit-details-marker]:hidden">
+              <span id="res-meta-caption" class="hidden"></span>
+              <span id="res-meta-sep" class="hidden">·</span>
+              <span>채점 상세 정보</span>
+              <i class="ri-arrow-down-s-line text-sm"></i>
+            </summary>
+            <div id="res-meta-details-body" class="absolute right-0 top-full mt-2 z-30 w-64 rounded-xl border border-slate-200 bg-white px-3.5 py-3 text-left text-[11px] text-slate-500 leading-relaxed space-y-1 shadow-lg"></div>
           </details>
-
-          <div id="res-hero-card" class="mx-auto my-3 md:my-5 w-full max-w-2xl rounded-2xl md:rounded-3xl border border-slate-200/80 bg-white px-4 py-4 md:px-7 md:py-5 shadow-[0_2px_16px_rgba(15,23,42,0.06)]">
-            <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 sm:gap-6">
-              <div id="res-grade-badge" class="hidden justify-center sm:justify-start shrink-0 text-left"></div>
-              <div id="res-score-box" class="flex flex-col items-center sm:items-end justify-center gap-1.5 sm:ml-auto shrink-0">
-                <div id="res-score" class="text-6xl md:text-7xl font-black leading-none flex items-end justify-center text-slate-800">0<span class="text-xl md:text-2xl text-gray-300 ml-1 font-bold leading-none pb-1">점</span></div>
-                <div id="res-score-trend-slot" class="empty:hidden flex flex-wrap justify-center sm:justify-end gap-1"></div>
-              </div>
-            </div>
-          </div>
-          
-          <p class="text-xs md:text-sm font-bold text-slate-600 bg-white block mx-auto max-w-2xl px-4 py-3 md:px-6 md:py-4 rounded-2xl border border-slate-100 leading-relaxed empty:hidden" id="res-feedback"></p>
-
-          <div id="res-grade-grounding-row" class="hidden mt-4 text-left space-y-3 w-full"></div>
-
-          <div id="res-grounding-action-banner" class="hidden mt-4 w-full rounded-xl border border-slate-200 bg-slate-50/90 p-3 md:p-4 text-left"></div>
-          <div id="res-grounding-action-buttons" class="hidden mt-3 flex flex-wrap gap-2 justify-center md:justify-start w-full"></div>
         </div>
 
-        <div class="neo-card p-4 md:p-6 border-t-4 border-t-slate-700 bg-gradient-to-br from-white to-slate-50/80">
-          <h3 class="font-bold text-sm md:text-base text-slate-800 mb-3 flex items-center gap-2"><i class="ri-compass-discover-line text-slate-500"></i> 결과 한눈에 보기 · 복습 연결</h3>
-          <div class="grid grid-cols-2 md:grid-cols-4 gap-2 md:gap-3 mb-3">
-            <div class="bg-white rounded-xl border border-slate-200 p-2 md:p-3 text-center shadow-sm">
-              <p class="text-[9px] md:text-[10px] font-bold text-slate-400 uppercase tracking-wide">총점</p>
-              <p class="text-lg md:text-xl font-black text-emerald-600"><span id="res-sum-score">—</span><span class="text-slate-300 font-bold text-xs md:text-sm">/100</span></p>
+        <!-- 구(舊) 근거 자료 UI — 신규 채점에서는 숨김 -->
+        <div id="res-legacy-wrap" class="space-y-3">
+          <div id="res-grounding-banner" class="hidden w-full rounded-xl border px-4 py-3 text-left leading-relaxed"></div>
+          <p id="res-grounding-debug" class="hidden w-full font-mono text-[10px] text-slate-500 text-left whitespace-pre-wrap"></p>
+          <div id="res-grounding-actions" class="hidden w-full flex flex-wrap items-center justify-start gap-2"></div>
+          <div id="res-grade-grounding-row" class="hidden text-left space-y-3 w-full"></div>
+          <div id="res-grounding-action-banner" class="hidden w-full rounded-xl border border-slate-200 bg-slate-50/90 p-3 md:p-4 text-left"></div>
+          <div id="res-grounding-action-buttons" class="hidden flex flex-wrap gap-2 justify-start w-full"></div>
+        </div>
+
+        <!-- 통합 성적표 히어로 카드 (배지 + 점수 + 종합 총평) -->
+        <div id="res-hero-card" class="w-full rounded-2xl border border-slate-200 bg-white p-5 md:p-6 shadow-sm">
+          <div class="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-4 sm:gap-6">
+            <div id="res-grade-badge" class="hidden items-center gap-3.5 md:gap-4 text-left"></div>
+            <div id="res-score-box" class="flex flex-col items-start sm:items-end justify-center gap-1.5 shrink-0">
+              <div id="res-score" class="text-[48px] sm:text-[52px] font-black leading-none tabular-nums flex items-baseline text-slate-800">0<span class="text-base sm:text-lg text-slate-400 ml-1.5 font-bold">/ 100</span></div>
+              <div id="res-score-trend-slot" class="empty:hidden flex flex-wrap justify-start sm:justify-end gap-1"></div>
             </div>
-            <div class="bg-white rounded-xl border border-slate-200 p-2 md:p-3 text-center shadow-sm">
+          </div>
+          <div id="res-hero-feedback-wrap" class="hidden mt-5 border-t pt-4" style="border-color:#e2e8f0">
+            <p class="text-[13px] md:text-sm leading-relaxed text-slate-700 text-left" id="res-feedback"></p>
+          </div>
+        </div>
+
+        <!-- 감점 포인트 · 쟁점 핵심 체크 · 인용 법령 정확도 검증 -->
+        <div id="res-precheck-panel" class="space-y-4 md:space-y-5"></div>
+
+        <div class="w-full rounded-2xl border border-slate-200 bg-white p-5 md:p-6 shadow-sm">
+          <h3 class="text-[15px] font-bold text-slate-800 mb-3 flex items-center gap-2"><i class="ri-compass-discover-line text-slate-500"></i> 결과 한눈에 보기 · 복습 연결</h3>
+          <div class="grid grid-cols-2 md:grid-cols-4 gap-2 md:gap-3 mb-3">
+            <div class="bg-white rounded-xl border border-slate-200 p-2.5 md:p-3 text-center shadow-sm">
+              <p class="text-[9px] md:text-[10px] font-bold text-slate-400 uppercase tracking-wide">총점</p>
+              <p class="text-lg md:text-xl font-black text-slate-700"><span id="res-sum-score">—</span><span class="text-slate-300 font-bold text-xs md:text-sm">/100</span></p>
+            </div>
+            <div class="bg-white rounded-xl border border-slate-200 p-2.5 md:p-3 text-center shadow-sm">
               <p class="text-[9px] md:text-[10px] font-bold text-slate-400 uppercase tracking-wide">배점 항목 수</p>
               <p class="text-lg md:text-xl font-black text-slate-700"><span id="res-sum-dim-total">5</span></p>
             </div>
-            <div class="bg-white rounded-xl border border-emerald-100 p-2 md:p-3 text-center shadow-sm">
+            <div class="bg-white rounded-xl border border-emerald-100 p-2.5 md:p-3 text-center shadow-sm">
               <p class="text-[9px] md:text-[10px] font-bold text-emerald-600 uppercase tracking-wide">양호 영역</p>
               <p class="text-lg md:text-xl font-black text-emerald-600" id="res-sum-strong-count">—</p>
             </div>
-            <div class="bg-white rounded-xl border border-rose-100 p-2 md:p-3 text-center shadow-sm">
+            <div class="bg-white rounded-xl border border-rose-100 p-2.5 md:p-3 text-center shadow-sm">
               <p class="text-[9px] md:text-[10px] font-bold text-rose-500 uppercase tracking-wide">보완 권장</p>
               <p class="text-lg md:text-xl font-black text-rose-500" id="res-sum-weak-count">—</p>
             </div>
@@ -787,8 +798,8 @@
     <button class="nav-btn flex-1 min-w-[50px]" id="m-nav-settings" onclick="navigate('settings')"><i class="ri-settings-4-line text-lg"></i><span class="text-[9px] whitespace-nowrap">설정</span></button>
   </div>
 
-  <script src="js/app.js?v=20261215d"></script>
-  <script src="js/grading-pipeline.js?v=20261215d"></script>
+  <script src="js/app.js?v=20261215e"></script>
+  <script src="js/grading-pipeline.js?v=20261215e"></script>
 
   <script type="module" src="js/firebase.js?v=20261125i"></script>
 </body>
