@@ -312,7 +312,7 @@
    */
   function detectRepeatedLines(pages, options) {
     var opt = options || {};
-    var minCount = opt.minCount || Math.max(3, Math.ceil((pages || []).length * 0.15));
+    var minCount = opt.minCount || Math.max(3, Math.ceil((pages || []).length * 0.05));
     var bucket = { head: {}, tail: {} };
 
     (pages || []).forEach(function (p) {
@@ -385,6 +385,17 @@
   // ---------------------------------------------------------------- 4. 회차 감지(로컬 규칙)
 
   var ROUND_HEAD_RE = /(?:^|\s)\[?\s*제\s*(\d+)\s*회/;
+  // 회차 표지 문구: "GS 2기 (주말반) 제1회." 또는 "[제1회 모의고사 채점기준표]"
+  var COVER_RE = /주말반\s*\)?\s*제\s*(\d+)\s*회\s*[.)]/;
+  var TABLE_COVER_RE = /\[?\s*제\s*(\d+)\s*회\s*모의고사\s*채점기준표/;
+
+  function roundMarkerOf(line) {
+    var cover = String(line || "").match(COVER_RE);
+    if (cover) return { roundNo: parseInt(cover[1], 10), kind: "cover" };
+    var table = String(line || "").match(TABLE_COVER_RE);
+    if (table) return { roundNo: parseInt(table[1], 10), kind: "score_table" };
+    return null;
+  }
 
   /**
    * 페이지 머리 줄에서 "제N회" 표지를 찾아 회차 경계를 만든다.
@@ -393,6 +404,7 @@
    */
   function detectRounds(pages) {
     var markers = [];
+    var secondary = [];
     (pages || []).forEach(function (p) {
       var lines = String(p.text || p.head || "")
         .split("\n")
@@ -401,18 +413,22 @@
         });
       var scan = lines.slice(0, 6);
       for (var i = 0; i < scan.length; i++) {
-        var m = scan[i].match(ROUND_HEAD_RE);
-        if (!m) continue;
-        var isTable = /채점기준표|채점기준/.test(scan[i]) || /채점기준표/.test(lines.slice(0, 3).join(" "));
+        var mk = roundMarkerOf(scan[i]);
+        if (!mk) continue;
+        var isTable = mk.kind === "score_table" || /채점기준표/.test(scan.join(" "));
         markers.push({
           page: p.page,
-          roundNo: parseInt(m[1], 10),
+          roundNo: mk.roundNo,
+          kind: mk.kind,
           line: scan[i].trim(),
           title: extractRoundTitle(scan[i]),
           hasScoreTable: isTable,
         });
         break;
       }
+      // 표지가 아닌 "제N회" 언급(예: "GS 2기 제1회 모의고사 채점평", "제 2 회 (4월 18일 시행)")
+      var broad = lines.slice(0, 2).join(" ").match(ROUND_HEAD_RE);
+      if (broad) secondary.push({ page: p.page, roundNo: parseInt(broad[1], 10), line: lines[0].trim().slice(0, 120) });
     });
 
     if (!markers.length) {
@@ -426,31 +442,44 @@
     }
 
     var lastPage = pages && pages.length ? pages[pages.length - 1].page : markers[markers.length - 1].page;
-    var rounds = markers.map(function (mk, i) {
-      var next = markers[i + 1];
+    // 같은 회차 번호가 연달아 나오면(표지·배점표가 두 번 찍힌 경우) 한 회차로 묷는다.
+    var groups = [];
+    markers.forEach(function (mk) {
+      var g = groups[groups.length - 1];
+      if (g && g.roundNo === mk.roundNo) {
+        g.markers.push(mk.line);
+        g.hasScoreTable = g.hasScoreTable || mk.hasScoreTable;
+        return;
+      }
+      groups.push({ roundNo: mk.roundNo, startPage: mk.page, markers: [mk.line], hasScoreTable: mk.hasScoreTable, title: mk.title });
+    });
+
+    var rounds = groups.map(function (g, i) {
+      var next = groups[i + 1];
+      var endPage = next ? next.startPage - 1 : lastPage;
+      // 범위 안에 다른 회차 언급이 섞여 있으면 표시한다(자동 보정하지 않음)
+      var embedded = secondary.filter(function (s) {
+        return s.page >= g.startPage && s.page <= endPage && s.roundNo !== g.roundNo && markers.every(function (m) {
+          return m.page !== s.page;
+        });
+      });
       return {
         roundId: "r" + (i + 1),
-        roundNo: mk.roundNo,
-        title: mk.title,
-        startPage: mk.page,
-        endPage: next ? next.page - 1 : lastPage,
-        confidence: mk.hasScoreTable ? 0.9 : 0.6,
+        roundNo: g.roundNo,
+        title: g.title,
+        startPage: g.startPage,
+        endPage: endPage,
+        confidence: g.hasScoreTable ? 0.9 : 0.6,
         detectedBy: "local",
-        hasScoreTable: !!mk.hasScoreTable,
-        markers: [mk.line],
+        hasScoreTable: !!g.hasScoreTable,
+        markers: g.markers,
+        embeddedOtherRounds: embedded.map(function (s) {
+          return { page: s.page, roundNo: s.roundNo, line: s.line };
+        }),
       };
     });
 
-    // 같은 페이지에서 다시 잡힌 중복 표지는 버린다
-    var seen = {};
-    rounds = rounds.filter(function (r) {
-      var key = r.startPage + ":" + r.roundNo;
-      if (seen[key]) return false;
-      seen[key] = true;
-      return true;
-    });
-
-    return { rounds: rounds, needsManual: false };
+    return { rounds: rounds, secondaryMarkers: secondary, needsManual: false };
   }
 
   function extractRoundTitle(line) {

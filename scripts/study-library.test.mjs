@@ -157,6 +157,31 @@ test("회차: '제N회' 표지 페이지에서 경계를 만든다", () => {
   assert.match(rounds[0].title, /인사관리|모의고사|채점/);
 });
 
+test("회차: '채점평' 표지는 새 회차로 보지 않는다", () => {
+  const pages = pagesOf([
+    [1, "GS 2기 (주말반)\t제1회. 인사관리의 의의\n[제1회 모의고사 채점기준표]"],
+    [2, "제1문. 문제"],
+    [8, "GS 2기 제1회 모의고사 채점평\n경영학박사 최중락"],
+    [10, "수험생 답안"],
+    [22, "GS 2기 (주말반)\t제2회. 직무설계"],
+  ]);
+  const { rounds } = PX.detectRounds(pages);
+  assert.equal(rounds.length, 2);
+  assert.deepEqual([rounds[0].startPage, rounds[0].endPage], [1, 21]);
+  assert.equal(rounds[0].embeddedOtherRounds.some((m) => m.page === 8), false);
+});
+
+test("회차: 범위 안에 섞인 다른 회차 자료를 표시한다", () => {
+  const pages = pagesOf([
+    [1, "GS 2기 (주말반)\t제1회. 인사관리의 의의"],
+    [5, "- 제 2 회 (4월 18일 시행) -"],
+    [9, "GS 2기 (주말반)\t제2회. 직무설계"],
+  ]);
+  const { rounds } = PX.detectRounds(pages);
+  assert.equal(rounds[0].embeddedOtherRounds.length, 1);
+  assert.equal(rounds[0].embeddedOtherRounds[0].page, 5);
+});
+
 test("회차: 표지가 없으면 전체를 한 회차로 두고 수동 확인을 요청한다", () => {
   const pages = pagesOf([
     [1, "표지"],

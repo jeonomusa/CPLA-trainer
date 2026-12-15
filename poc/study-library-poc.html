@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>CPLA 학습자료실 Phase 1 POC 하네스</title>
+<style>
+  body { font-family: system-ui, -apple-system, "Apple SD Gothic Neo", sans-serif; margin: 24px; color: #0f172a; }
+  h1 { font-size: 18px; margin: 0 0 8px; }
+  p.note { font-size: 13px; color: #475569; margin: 0 0 16px; line-height: 1.5; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
+  button { padding: 8px 14px; border-radius: 8px; border: 1px solid #cbd5e1; background: #0f172a; color: #fff; font-weight: 600; cursor: pointer; }
+  button:disabled { background: #cbd5e1; border-color: #cbd5e1; cursor: default; }
+  #log { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 12px; font-size: 12px; line-height: 1.6; white-space: pre-wrap; max-height: 60vh; overflow: auto; }
+</style>
+</head>
+<body>
+<h1>CPLA 학습자료실 Phase 1 POC 하네스</h1>
+<p class="note">
+  Phase 1 추출 엔진 검증용 임시 페이지입니다(Phase 2에서 제거). 시험 자료는 포함하지 않으며,
+  사용자가 직접 고른 payload JSON만 읽습니다. 실행하면 이 브라우저 세션에서
+  <code>/api/process-ai-convert</code>의 <code>detect_rounds</code> · <code>extract_boundaries</code> ·
+  <code>extract_rubric_structure</code> · <code>analyze_visual_page</code> mode를 실제로 호출합니다.
+</p>
+<div class="row">
+  <input type="file" id="payload" accept="application/json">
+  <button id="run" disabled>AI 구조 추출 실행</button>
+  <button id="download" disabled>결과 JSON 내려받기</button>
+</div>
+<pre id="log"></pre>
+<script>
+  var logEl = document.getElementById('log');
+  var log = function () {
+    logEl.textContent += Array.prototype.slice.call(arguments).join(' ') + '\n';
+  };
+  var payload = null;
+  var result = { startedAt: null, finishedAt: null, calls: {} };
+
+  document.getElementById('payload').addEventListener('change', async function (e) {
+    var file = e.target.files && e.target.files[0];
+    if (!file) return;
+    try {
+      payload = JSON.parse(await file.text());
+      log('[payload]', file.name, (file.size / 1024).toFixed(0) + 'KB',
+          '| 전체', payload.pageCount, '쪽',
+          '| 회차 원문', payload.roundPages.length, '페이지', payload.roundPages.reduce(function (n, p) { return n + p.text.length; }, 0), '자',
+          '| 배점표', payload.rubricText.length, '자');
+      document.getElementById('run').disabled = false;
+    } catch (err) {
+      log('[payload] 읽기 실패', String(err));
+    }
+  });
+
+  async function call(name, body) {
+    var t0 = performance.now();
+    try {
+      var r = await fetch('/api/process-ai-convert', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      });
+      var txt = await r.text();
+      var json = null;
+      try { json = JSON.parse(txt); } catch (e) {}
+      var rec = { status: r.status, ms: Math.round(performance.now() - t0), json: json, raw: json ? undefined : txt.slice(0, 800), requestBytes: body && JSON.stringify(body).length };
+      result.calls[name] = rec;
+      log('[' + name + ']', r.status, rec.ms + 'ms', '요청', rec.requestBytes, 'B',
+          json ? '· ' + JSON.stringify(json).length + 'B 응답' : '· ' + txt.slice(0, 120));
+      return rec;
+    } catch (err) {
+      result.calls[name] = { error: String(err), ms: Math.round(performance.now() - t0) };
+      log('[' + name + '] 오류', String(err));
+      return result.calls[name];
+    }
+  }
+
+  document.getElementById('run').addEventListener('click', async function () {
+    if (!payload) return;
+    var subject = '인사노무관리';
+    var d = payload;
+    document.getElementById('run').disabled = true;
+    result.startedAt = new Date().toISOString();
+    log('=== 1단계: 회차 감지 · 배점표 구조 · 도식/표 페이지 판정');
+
+    await Promise.all([
+      call('detect_rounds', {
+        subject: subject, mode: 'detect_rounds', pageCount: d.pageCount,
+        pageIndex: d.pageIndex.map(function (p) { return { page: p.page, text: p.head }; })
+      }),
+      call('extract_rubric_structure', {
+        subject: subject, mode: 'extract_rubric_structure', roundLabel: d.round.label, rubricText: d.rubricText
+      }),
+      call('analyze_visual_page_3', {
+        subject: subject, mode: 'analyze_visual_page', page: 3, pageKind: 'text+image', images: [d.images['3']]
+      }),
+      call('analyze_visual_page_7', {
+        subject: subject, mode: 'analyze_visual_page', page: 7, pageKind: 'text+image', images: [d.images['7']]
+      })
+    ]);
+
+    log('=== 2단계: 제1회 자료 경계 추출');
+    await call('extract_boundaries', {
+      subject: subject, mode: 'extract_boundaries',
+      roundLabel: d.round.label, startPage: d.round.startPage, endPage: d.round.endPage,
+      pages: d.roundPages, pageKinds: d.pageKinds
+    });
+
+    result.finishedAt = new Date().toISOString();
+    log('=== 완료', result.startedAt, '~', result.finishedAt);
+    document.getElementById('download').disabled = false;
+  });
+
+  document.getElementById('download').addEventListener('click', function () {
+    var blob = new Blob([JSON.stringify(result, null, 1)], { type: 'application/json' });
+    var a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'poc-api-responses-' + new Date().toISOString().replace(/[:.]/g, '-') + '.json';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  });
+</script>
+</body>
+</html>
