@@ -579,6 +579,36 @@ test("API: extract_boundaries — AI 인용을 원문 오프셋으로 확정한�
   assert.equal(out.json.warnings.some((w) => w.code === "segment_anchor_failed"), true);
 });
 
+test("API: extract_boundaries — 경계 인용을 못 찾으면 한 번만 다시 요청해 복구한다", async () => {
+  const pages = [
+    { page: 1, text: "[제1회 모의고사 채점기준표]\n제1문 – 1) 7점\n2025 대비 인사노무관리론 GS 2기(최중락 박사)_1" },
+    { page: 2, text: "제1문. 문제 본문" },
+  ];
+  const calls = stubGemini((payload, n) =>
+    n === 1
+      ? {
+          segments: [
+            { type: "score_table", startAnchor: "[제1회 모의고사 채점기준표]", endAnchor: "원문에 없는 끝 인용" },
+            { type: "question", startAnchor: "제1문. 문제 본문" },
+          ],
+        }
+      : { segments: [{ type: "score_table", startAnchor: "[제1회 모의고사 채점기준표]", endAnchor: "2025 대비 인사노무관리론 GS 2기(최중락 박사)_1" }] }
+  );
+  const out = await callApi({
+    subject: "인사노무관리",
+    mode: "extract_boundaries",
+    roundLabel: "제1회 모의고사",
+    pages,
+  });
+  assert.equal(calls.length, 2);
+  assert.equal(out.json.repairAttempted, true);
+  const table = out.json.segments.find((s) => s.type === "score_table");
+  assert.ok(table, "보정 후 배점표 구간이 잡혀야 한다");
+  assert.equal(table.repaired, true);
+  assert.equal(table.end - table.start, pages[0].text.length);
+  assert.equal(out.json.warnings.filter((w) => w.code === "segment_anchor_failed").length, 1);
+});
+
 test("API: extract_boundaries — 한도를 넘으면 자르지 않고 413 으로 알린다", async () => {
   stubGemini(() => ({ segments: [] }));
   const out = await callApi({

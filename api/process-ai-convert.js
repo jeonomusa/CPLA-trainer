@@ -564,41 +564,69 @@ async function handleStructureMode(res, { mode, subject, body }) {
     const index = buildNormIndex(documentText);
     const segments = [];
     const warnings = [];
+    const failed = [];
 
-    for (const seg of Array.isArray(raw?.segments) ? raw.segments : []) {
-      const type = SEGMENT_TYPES.includes(seg?.type) ? seg.type : "other";
-      const startAnchor = stripPageMarkers(seg?.startAnchor);
-      const endAnchor = seg?.endAnchor ? stripPageMarkers(seg.endAnchor) : "";
-      const sliced = sliceByAnchors(documentText, startAnchor, endAnchor, index);
-      if (!sliced.ok) {
-        warnings.push({
-          code: "segment_anchor_failed",
+    const resolveSegments = (list, roundNo) => {
+      for (const seg of Array.isArray(list) ? list : []) {
+        const type = SEGMENT_TYPES.includes(seg?.type) ? seg.type : "other";
+        const startAnchor = stripPageMarkers(seg?.startAnchor);
+        const endAnchor = seg?.endAnchor ? stripPageMarkers(seg.endAnchor) : "";
+        const sliced = sliceByAnchors(documentText, startAnchor, endAnchor, index);
+        if (!sliced.ok) {
+          failed.push({ type, startAnchor, endAnchor, reason: sliced.reason });
+          warnings.push({
+            code: "segment_anchor_failed",
+            type,
+            message: `${SEGMENT_LABELS[type] || type} 구간의 경계 인용을 원문에서 찾지 못했습니다(${sliced.reason}).${roundNo ? "" : " 다시 인용을 요청하고, 그래도 실패하면 제외합니다."}`,
+            attempt: roundNo || 1,
+          });
+          continue;
+        }
+        if (!sliced.text.replace(/\s/g, "")) {
+          warnings.push({ code: "segment_empty", type, message: `${SEGMENT_LABELS[type] || type} 구간이 비어 있습니다.` });
+          continue;
+        }
+        if (roundNo) {
+          const dup = segments.some((s) => s.type === type && Math.abs(s.start - sliced.start) < 40);
+          if (dup) continue;
+        }
+        segments.push({
           type,
-          message: `${SEGMENT_LABELS[type] || type} 구간의 경계 인용을 원문에서 찾지 못했습니다(${sliced.reason}). 해당 구간은 제외했습니다.`,
+          label: SEGMENT_LABELS[type] || type,
+          questionNo: Number.isFinite(Number(seg?.questionNo)) ? Number(seg.questionNo) : null,
+          start: sliced.start,
+          end: sliced.end,
+          chars: sliced.text.length,
+          compactChars: sliced.text.replace(/\s/g, "").length,
+          preview: previewOf(sliced.text, 120),
+          page: pageAtOffset(pages, sliced.start),
+          startAnchor,
+          endAnchor: endAnchor || null,
+          anchorsVerified: true,
+          repaired: !!roundNo,
+          ambiguousStartAnchor: sliced.startCount > 1,
+          ambiguousEndAnchor: sliced.endCount > 1,
+          confidence: Math.min(1, Math.max(0, Number(seg?.confidence) || 0.6)),
         });
-        continue;
       }
-      if (!sliced.text.replace(/\s/g, "")) {
-        warnings.push({ code: "segment_empty", type, message: `${SEGMENT_LABELS[type] || type} 구간이 비어 있습니다.` });
-        continue;
-      }
-      segments.push({
-        type,
-        label: SEGMENT_LABELS[type] || type,
-        questionNo: Number.isFinite(Number(seg?.questionNo)) ? Number(seg.questionNo) : null,
-        start: sliced.start,
-        end: sliced.end,
-        chars: sliced.text.length,
-        compactChars: sliced.text.replace(/\s/g, "").length,
-        preview: previewOf(sliced.text, 120),
-        page: pageAtOffset(pages, sliced.start),
-        startAnchor,
-        endAnchor: endAnchor || null,
-        anchorsVerified: true,
-        ambiguousStartAnchor: sliced.startCount > 1,
-        ambiguousEndAnchor: sliced.endCount > 1,
-        confidence: Math.min(1, Math.max(0, Number(seg?.confidence) || 0.6)),
+    };
+
+    resolveSegments(raw?.segments, 0);
+
+    // 경계 인용을 원문에서 찾지 못한 구간은 한 번만 다시 요청한다(자동으로 지어내지 않는다).
+    let repairUsed = false;
+    if (failed.length && body?.repair !== false) {
+      repairUsed = true;
+      const repairList = failed
+        .map((f) => `- type=${f.type} / 실패한 시작 인용: "${String(f.startAnchor).slice(0, 60)}" / 실패한 끝 인용: "${String(f.endAnchor).slice(0, 60)}" (${f.reason})`)
+        .join("\n");
+      const repairRaw = await callGeminiServer({
+        prompt:
+          buildPromptBoundaries({ subject, round, pages, pageKinds }) +
+          `\n\n[보정 요청]\n아래 구간의 경계 인용을 위 원문에서 찾지 못했다. 원문에 실제로 있는 글자만 골라 startAnchor 와 endAnchor 를 다시 적어라. 구간의 의미(자료 유형)는 바꾸지 마라.\n${repairList}\n위 구간들만 다시 반환하세요.`,
+        schema: buildBoundariesSchema(),
       });
+      resolveSegments(repairRaw?.segments, 1);
     }
 
     segments.sort((a, b) => a.start - b.start);
@@ -633,6 +661,7 @@ async function handleStructureMode(res, { mode, subject, body }) {
         gapCount: gaps.length,
       },
       notes: Array.isArray(raw?.notes) ? raw.notes.map(String).slice(0, 10) : [],
+      repairAttempted: repairUsed,
       usedModel: DEFAULT_MODEL,
     });
   }
