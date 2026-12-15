@@ -125,14 +125,19 @@
   function putMany(uid, storeName, values, onProgress) {
     return openDB(uid).then(function (db) {
       return new Promise(function (resolve, reject) {
-        var store = tx(db, storeName, "readwrite");
+        // 트랜잭션의 complete 를 들어야 한다. (ObjectStore 의 complete 이벤트는 Chrome에서 오지 않는다)
+        var transaction = db.transaction(storeName, "readwrite");
+        var store = transaction.objectStore(storeName);
         var done = 0;
         var list = values || [];
-        store.oncomplete = function () {
+        transaction.oncomplete = function () {
           resolve({ count: done });
         };
-        store.onerror = function (ev) {
-          reject(ev.target.error || new Error("저장 중 오류"));
+        transaction.onerror = function (ev) {
+          reject((ev && ev.target && ev.target.error) || transaction.error || new Error("저장 중 오류"));
+        };
+        transaction.onabort = function () {
+          reject(transaction.error || new Error("저장이 중단되었습니다."));
         };
         for (var i = 0; i < list.length; i++) {
           var req = store.put(list[i]);
