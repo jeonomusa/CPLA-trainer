@@ -46,6 +46,8 @@
       <button class="desktop-nav-btn" id="d-nav-exam" onclick="navigate('exam')">모의고사</button>
       <button class="desktop-nav-btn" id="d-nav-settings" onclick="navigate('settings')">설정</button>
     </nav>
+    <!-- 클라우드 동기화 완료/실패/용량 초과 상태. 모든 화면의 헤더에서 보인다(2.13). 평소에는 숨김. -->
+    <div id="header-sync-status" class="shrink-0 text-[10px] font-bold px-3 py-1.5 rounded-full hidden transition-colors"></div>
     <div id="header-auth-status" class="shrink-0 text-[10px] font-bold text-slate-400 uppercase tracking-widest bg-slate-800 border border-slate-700 px-3 py-1.5 rounded-full hidden lg:block transition-colors">Mode: Local Storage</div>
   </header>
 
@@ -517,6 +519,15 @@
       <p class="text-sm text-gray-500 mb-6">강사님의 채점평을 바탕으로 가장 깐깐하게 채점받고, 부족한 점을 점검하세요!</p>
       
       <div id="exam-setup" class="neo-card p-6 md:p-8 max-w-2xl mx-auto">
+        <div id="exam-session-recover" class="hidden mb-4 md:mb-6 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-left">
+          <p class="text-[11px] md:text-xs font-bold text-amber-900 leading-relaxed" id="exam-session-recover-text"></p>
+          <div class="mt-2 flex gap-2">
+            <button type="button" id="exam-session-resume-btn" onclick="resumeExamSession()" class="px-3 py-2 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-extrabold active:scale-95">이어서 풀기</button>
+            <button type="button" onclick="discardExamSession()" class="px-3 py-2 rounded-lg bg-white border border-amber-300 text-amber-800 text-[11px] font-extrabold active:scale-95">삭제</button>
+          </div>
+        </div>
+        <!-- 채점은 끝났지만 기록에 저장하지 못한 결과(N1, 2.22). 내용은 app.js(renderExamPendingPanel)가 채운다. -->
+        <div id="exam-pending-panel" class="hidden mb-4 md:mb-6 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-left" aria-live="polite"></div>
         <div class="space-y-4 md:space-y-6">
           <div><label class="text-[11px] md:text-xs font-bold text-gray-500 block mb-2">과목</label>
             <select id="exam-subject" onchange="updateExamQList()" class="w-full p-3 md:p-4 bg-gray-50 rounded-xl font-bold border-none outline-none focus:ring-2 focus:ring-emerald-500">
@@ -612,7 +623,10 @@
               <button type="button" id="exam-passage-btn" onclick="toggleExamPassage()" title="문제 지문 열기/닫기" class="px-3 md:px-4 py-2 md:py-2.5 bg-white border border-slate-200 text-slate-600 font-bold text-[11px] md:text-xs rounded-lg hover:bg-slate-50 active:scale-95 whitespace-nowrap"><i class="ri-file-text-line"></i> 지문</button>
               <span class="text-base md:text-xl font-extrabold text-emerald-600 truncate hidden sm:inline" id="room-subject">과목명</span>
             </div>
-            <div id="timer" class="text-3xl md:text-4xl font-black text-slate-800 font-mono whitespace-nowrap">100:00</div>
+            <div class="flex flex-col items-end">
+              <div id="timer" class="text-3xl md:text-4xl font-black text-slate-800 font-mono whitespace-nowrap">100:00</div>
+              <span id="exam-save-status" class="text-[10px] font-bold mt-0.5" aria-live="polite"></span>
+            </div>
           </div>
           <div class="bg-white px-3 py-2 border border-gray-200 rounded-xl flex items-center justify-between gap-3 md:gap-5 shadow-sm">
             <div class="text-center"><p class="text-[9px] md:text-[10px] font-bold text-gray-400">총 글자수</p><p class="text-base md:text-lg font-extrabold text-emerald-500" id="char-count">0</p></div>
@@ -688,6 +702,9 @@
             <div id="res-meta-details-body" class="absolute right-0 top-full mt-2 z-30 w-64 rounded-xl border border-slate-200 bg-white px-3.5 py-3 text-left text-[11px] text-slate-500 leading-relaxed space-y-1 shadow-lg"></div>
           </details>
         </div>
+
+        <!-- 방금 저장한 결과의 "이 기기에 저장됨"과 "클라우드 동기화" 상태(2.22). 평소에는 숨김. -->
+        <div id="res-save-status" class="hidden flex flex-wrap gap-2 px-1" aria-live="polite"></div>
 
         <!-- 구(舊) 근거 자료 UI — 신규 채점에서는 숨김 -->
         <div id="res-legacy-wrap" class="space-y-3">
@@ -888,15 +905,16 @@
 
   <script src="js/sheet-layout.js?v=20261215f"></script>
   <script src="js/pdf-extract.js?v=20261215p2"></script>
-  <script src="js/rubric-verify.js?v=20261215p2"></script>
-  <script src="js/study-core.js?v=20261215q1"></script>
+  <script src="js/rubric-verify.js?v=20261216c"></script>
+  <script src="js/study-core.js?v=20261216d"></script>
   <script src="js/study-idb.js?v=20261215p2"></script>
-  <script src="js/study-adapter.js?v=20261215p2"></script>
-  <script src="js/app.js?v=20261215p2"></script>
+  <script src="js/study-adapter.js?v=20261216f"></script>
+  <script src="js/exam-session.js?v=20261216c"></script>
+  <script src="js/app.js?v=20261216f"></script>
   <script src="js/grading-pipeline.js?v=20261215f"></script>
-  <script src="js/study-library.js?v=20261215p2"></script>
+  <script src="js/study-library.js?v=20261216d"></script>
   <script src="js/redpen-matcher.js?v=20261215g"></script>
-  <script src="js/redpen.js?v=20261215g"></script>
+  <script src="js/redpen.js?v=20261217a"></script>
 
   <script type="module" src="js/firebase.js?v=20261125i"></script>
 </body>

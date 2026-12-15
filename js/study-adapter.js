@@ -55,6 +55,8 @@
     var feedback = String(q.instructorFeedback || "").trim() || roundText(round, "instructorFeedback");
     var scoreTable = String(q.gradingRubric || "").trim() || roundText(round, "gradingRubric");
     var sel = selection || defaultSelection(q);
+    // 문항 전용 배점표는 등록 때 사용자가 승인한 값이므로 회차 배점표가 없어도 '등록됨'이다(작업 2.25, 채점평과 같은 규칙).
+    var ownScoreTable = !!String(q.gradingRubric || "").trim();
     function row(key, label, text, approved) {
       var available = !!text && approved !== false;
       return {
@@ -69,7 +71,7 @@
     return [
       row("modelAnswer", "모범답안", modelAnswer, true),
       row("instructorFeedback", "강사 채점평", feedback, isApproved(round, "instructorFeedback") || !!String(q.instructorFeedback || "").trim()),
-      row("gradingRubric", "강사 배점표", scoreTable, isApproved(round, "gradingRubric")),
+      row("gradingRubric", "강사 배점표", scoreTable, isApproved(round, "gradingRubric") || ownScoreTable),
     ];
   }
 
@@ -153,6 +155,50 @@
         : "",
     };
 
+    // 작업 2.24(요구 7.11~7.14): 여러 문항 블록이 든 배점표는 현재 문항 블록이 하나로 확정될 때만 그 블록만 쓴다.
+    // 확정하지 못하면 사용자 확인과 무관하게 배점표를 제외한다.
+    var rubricExcluded = null;
+    var rubricBlock = null;
+    if (parts.scoreTable) {
+      var pickedBlock = selectScoreBlock(parts.scoreTable, q.sourceQuestionNo);
+      if (pickedBlock.excluded) {
+        rubricExcluded = {
+          reason: pickedBlock.reason,
+          source: String(q.gradingRubric || "").trim() ? "question" : "round",
+          blockCount: pickedBlock.blockNos.length,
+          blockNos: pickedBlock.blockNos,
+        };
+        parts.scoreTable = "";
+        appliedKeys = appliedKeys.filter(function (a) {
+          return a.key !== "gradingRubric";
+        });
+        attachments = attachments.map(function (a) {
+          return a.key === "gradingRubric" ? Object.assign({}, a, { applied: false, excluded: true }) : a;
+        });
+        if (!parts.modelAnswer && !parts.feedback) {
+          return {
+            legacy: false,
+            text: "",
+            length: 0,
+            limit: limit,
+            exceeded: false,
+            overBy: 0,
+            sections: [],
+            applied: [],
+            attachments: attachments,
+            notice: noticeText(),
+            message: "배점표 제외됨: " + pickedBlock.reason + " 모범답안과 강사 채점평도 없어 채점 자료가 비어 있으므로 응시를 시작할 수 없습니다.",
+            empty: true,
+            blocked: true,
+            rubricExcluded: rubricExcluded,
+          };
+        }
+      } else {
+        parts.scoreTable = pickedBlock.text;
+        if (pickedBlock.blockNos.length > 1) rubricBlock = { questionNo: pickedBlock.questionNo, blockCount: pickedBlock.blockNos.length };
+      }
+    }
+
     var built = v && v.buildGradingRubric ? v.buildGradingRubric(parts, limit) : buildFallback(parts, limit);
     var message = built.exceeded
       ? "채점 자료가 " +
@@ -177,7 +223,47 @@
       attachments: attachments,
       notice: noticeText(),
       message: message,
+      blocked: false,
+      rubricExcluded: rubricExcluded,
+      rubricBlock: rubricBlock,
     };
+  }
+
+  /**
+   * 배점표 텍스트에서 현재 문항 번호의 블록을 고른다(요구 7.11, 7.12).
+   * 블록이 1개 이하이면 원문을 그대로 돌려준다(기존 동작 유지).
+   * shortcut: 같은 번호의 블록(예: 제1문 (1), 제1문 (2) 행)은 합치지 않고 '중복'으로 제외한다. 합치는 규칙은 3단계에서 정한다.
+   */
+  function selectScoreBlock(text, questionNo) {
+    var v = verifyApi();
+    var blocks = v && v.questionBlocks ? v.questionBlocks(text) : [text];
+    var nos = blocks.map(function (b) {
+      var m = /^제\s*(\d+)\s*문/.exec(b);
+      return m ? parseInt(m[1], 10) : null;
+    });
+    if (blocks.length < 2) return { excluded: false, text: text, blockNos: nos.filter(function (n) { return n !== null; }), questionNo: null };
+
+    var n = typeof questionNo === "string" && /^\d+$/.test(questionNo.trim()) ? parseInt(questionNo, 10) : questionNo;
+    var known = typeof n === "number" && isFinite(n) && n > 0 && Math.floor(n) === n;
+    var list = nos
+      .map(function (x) {
+        return x === null ? "번호 없음" : "제" + x + "문";
+      })
+      .join(", ");
+    var head = "강사 배점표에 문항 블록이 " + blocks.length + "개(" + list + ") 있어 ";
+    var hits = known
+      ? nos.reduce(function (acc, x, i) {
+          if (x === n) acc.push(i);
+          return acc;
+        }, [])
+      : [];
+    if (hits.length === 1) return { excluded: false, text: blocks[hits[0]], blockNos: nos, questionNo: n };
+
+    var reason;
+    if (!known) reason = head + "이 문항의 번호를 알 수 없어 어느 블록인지 확정하지 못했습니다. 다른 문항의 배점이 섞이지 않도록 배점표를 채점 자료에서 제외했습니다.";
+    else if (!hits.length) reason = head + "제" + n + "문에 해당하는 블록이 없습니다. 다른 문항의 배점이 섞이지 않도록 배점표를 채점 자료에서 제외했습니다.";
+    else reason = head + "제" + n + "문 블록이 " + hits.length + "개 중복되어 하나로 확정하지 못했습니다. 다른 문항의 배점이 섞이지 않도록 배점표를 채점 자료에서 제외했습니다.";
+    return { excluded: true, reason: reason, blockNos: nos };
   }
 
   /** CPLARubricVerify 없이도 같은 형식을 만들 수 있게 하는 최소 구현(테스트·장애 대비) */
@@ -205,6 +291,87 @@
     };
   }
 
+  var COMMON_SEPARATOR = "\n\n────────────────\n\n";
+
+  function normalizeWs(s) {
+    return String(s == null ? "" : s).replace(/\s+/g, " ").trim();
+  }
+
+  /**
+   * 회차 공통 지문(round.commonText)이 이 문항의 것인지 하나로 확정할 수 있는가(요구 8.10).
+   * 근거는 '회차에 등록된 문항이 이 문항 하나뿐이고 원문 구간에도 문제가 둘 이상 없을 때'뿐이다.
+   * commonText 에는 소속 문항 표시가 없으므로 그 밖의 경우는 확정하지 않는다.
+   */
+  function commonTextBelongsToQuestion(question, round, questions) {
+    if (!Array.isArray(questions)) return false;
+    var same = questions.filter(function (x) {
+      return x && x.sourceRoundId === question.sourceRoundId;
+    });
+    if (same.length !== 1 || !(same[0] === question || (question.id != null && same[0].id === question.id))) return false;
+    var nos = {};
+    ((round && round.segments) || []).forEach(function (s) {
+      if (s && s.type === "question") nos[String(s.questionNo)] = true;
+    });
+    return Object.keys(nos).length <= 1;
+  }
+
+  /**
+   * 응시 화면(examState.question)과 채점 요청(question)이 함께 쓰는 문제 문자열을 한 곳에서 만든다(작업 2.25, 요구 8.8~8.13).
+   * 공통 지문 + 구분선 + 문제 본문. 공통 지문이 없거나 붙이지 않으면 baseText 를 그대로 돌려준다(기존과 같음).
+   * @param {object} question db.questions 레코드
+   * @param {object|null} round db.studyRounds 레코드
+   * @param {string} baseText 문제 본문(응시 준비 화면의 문제 입력값)
+   * @param {object} opts {questions: db.questions, confirmCommon: true|false|undefined(미확인)}
+   * @returns {{text,base,status,attached,needsConfirm,length,exceeded,redpenLimited,message,redpenMessage}}
+   *   status: none | duplicate | needs_confirm | declined | applied
+   */
+  function composeQuestionText(question, round, baseText, opts) {
+    var o = opts || {};
+    var base = String(baseText == null ? "" : baseText);
+    var c = core();
+    var lim = (c && c.LIMITS && c.LIMITS.server) || {};
+    var gradeMax = (lim.grade && lim.grade.questionChars) || 8000;
+    var redpenMax = (lim.redpenClient && lim.redpenClient.questionChars) || 6000;
+    var out = { text: base, base: base, status: "none", attached: false, needsConfirm: false, length: base.length, exceeded: false, redpenLimited: false, message: "", redpenMessage: "", limit: gradeMax, redpenLimit: redpenMax };
+    var common = String((round && round.commonText) || "").trim();
+    if (!question || !question.sourceMaterialId || !common) return out;
+    if (normalizeWs(base).indexOf(normalizeWs(common)) >= 0) {
+      out.status = "duplicate";
+      return out;
+    }
+    if (!commonTextBelongsToQuestion(question, round, o.questions)) {
+      if (o.confirmCommon === true) out.status = "applied";
+      else if (o.confirmCommon === false) {
+        out.status = "declined";
+        return out;
+      } else {
+        out.status = "needs_confirm";
+        out.needsConfirm = true;
+        return out;
+      }
+    } else out.status = "applied";
+
+    out.text = common + COMMON_SEPARATOR + base;
+    out.attached = true;
+    out.length = out.text.length;
+    if (out.length > gradeMax) {
+      out.exceeded = true;
+      out.message = "공통 지문을 붙인 문제가 " + out.length.toLocaleString() + "자로 한도(" + gradeMax.toLocaleString() + "자)를 넘습니다. 자동으로 자르지 않았습니다. 응시를 시작하지 않았으니 문제 본문을 줄이거나 직접 입력해 주세요.";
+    } else if (out.length > redpenMax) {
+      out.redpenLimited = true;
+      out.redpenMessage = "공통 지문을 붙인 문제가 " + out.length.toLocaleString() + "자로 빨간펜 첨삭 한도(" + redpenMax.toLocaleString() + "자)를 넘어 첨삭은 제공하지 않습니다. 채점은 정상 진행됩니다.";
+    }
+    return out;
+  }
+
+  /** 공통 지문 소속 확인창 문구(작업 2.28). 지문 전체는 넣지 않고 글자 수만 알린다. [취소]는 시험을 시작하지 않는다. */
+  function commonConfirmMessage(round) {
+    var n = String((round && round.commonText) || "").trim().length;
+    return "이 회차의 공통 지문(" + n.toLocaleString() + "자)을 이 문제에 포함해 시작할까요?\n\n" +
+      "[확인] 공통 지문을 포함해 시험을 시작합니다.\n" +
+      "[취소] 시험을 시작하지 않습니다. 설정 화면에 그대로 머뭅니다.";
+  }
+
   /** 회차 배점표 검증 경고가 등록 시점에 남았는지 */
   function scoreTableWarnings(round) {
     var g = round && round.gradingRubric;
@@ -223,6 +390,10 @@
     defaultSelection: defaultSelection,
     describeAttachments: describeAttachments,
     composeForQuestion: composeForQuestion,
+    composeQuestionText: composeQuestionText,
+    commonConfirmMessage: commonConfirmMessage,
+    COMMON_SEPARATOR: COMMON_SEPARATOR,
+    selectScoreBlock: selectScoreBlock,
     scoreTableWarnings: scoreTableWarnings,
     needsNotice: needsNotice,
     buildFallback: buildFallback,

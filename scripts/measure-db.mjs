@@ -2,6 +2,8 @@
  * 앱 DB 크기·중복 측정 (Phase 2.1 작업 1.6) — 읽기 전용 계산. 운영 DB 쓰기·네트워크·AI 호출 없음.
  * 실행: npm run measure:db   (난수·시각을 쓰지 않으므로 같은 입력이면 같은 출력)
  *
+ * 6절(작업 2.26)은 study-library.js 의 실제 registerRound 를 vm 으로 실행해 레코드를 만든다(입력 텍스트만 합성, Date 고정).
+ *
  * 근거 구분
  *   [실측] PO가 운영에서 잰 값(입력 상수)
  *   [합성] 실제 필드 모양(study-library.js buildRegistrationPayload, app.js performSubmitExam)을 따른 가짜 데이터
@@ -306,5 +308,159 @@ table(["구조", "본문서(KiB)", "쓰기/일", "읽기/일", "전송/일(MiB)"
 out.push("- 본문서가 1MiB를 넘는 구조는 실제로는 동기화가 중단된다. 그 행은 한도가 없다고 가정한 비교값이다.");
 out.push("- 전송량은 문서 크기(규칙 기준)를 그대로 곱한 값이다. 실제 전송은 압축·프로토콜 차이가 있어 미측정이다.", "- 자기 기기의 쓰기 확인이 읽기로 과금되는지는 확인하지 않았다(미검증). 위 표는 다른 기기 수신만 읽기로 셌다.", "");
 
-out.push("가정: 길이 배율 " + SCALE + ", 문자 길이 L=" + JSON.stringify(L) + ", 회차당 2문항(E의 법학 과목은 3문항), 응시 기록은 회차 문항을 순서대로 돌아가며 푼다.");
+out.push("가정: 길이 배율 " + SCALE + ", 문자 길이 L=" + JSON.stringify(L) + ", 회차당 2문항(E의 법학 과목은 3문항), 응시 기록은 회차 문항을 순서대로 돌아가며 푼다.", "");
+
+// ---------- 6. 2B 변경 전후 비교 (작업 2.26) ----------
+// 레코드는 study-library.js 의 실제 registerRound(→ buildRegistrationPayload·persistDrafts)를 vm 으로 돌려 만든다.
+// 입력(문제·모범답안·채점평·배점표·공통 지문 텍스트와 길이)만 합성이다. 컨텍스트의 Date 를 고정해 id·시각이 매번 같다.
+const CT_LEN = Math.round(500 * SCALE); // [합성 가정] 공통 지문 500자
+const FIXED_NOW = 1765780580000;
+
+function loadLibrary() {
+  const sb = { window: {}, console, setTimeout, document: { getElementById: () => null } };
+  sb.globalThis = sb;
+  vm.createContext(sb);
+  vm.runInContext("Date = class extends Date { constructor(...a) { super(...(a.length ? a : [" + FIXED_NOW + "])); } static now() { return " + FIXED_NOW + "; } };", sb);
+  for (const f of ["rubric-verify.js", "study-core.js", "study-adapter.js", "exam-session.js", "study-library.js"]) {
+    vm.runInContext(readFileSync(new URL("../js/" + f, import.meta.url), "utf8"), sb, { filename: f });
+  }
+  return { win: sb.window, LIB: sb.window.CPLAStudyLibrary };
+}
+const { win: LIBWIN, LIB } = loadLibrary();
+
+/** 검토 화면(S.review)과 같은 모양의 입력. 승인본 = 원문(수정 없음)이므로 원문 사본은 만들어지지 않아야 한다. */
+function reviewInput(mid, no, perRound) {
+  const questions = Array.from({ length: perRound }, (_, i) => {
+    const qno = i + 1, seed = no * 10 + qno;
+    const question = txt(L.q, seed), modelAnswer = txt(L.ma, seed + 5);
+    return { questionNo: qno, question, modelAnswer, originalQuestion: question, originalModelAnswer: modelAnswer, instructorFeedback: "", gradingRubric: txt(L.tb, seed + 2),
+      originalMaxScore: 25, questionPages: [3, 4], modelAnswerPages: [5, 6, 7] };
+  });
+  const fb = txt(L.fb, no), tb = txt(L.tb, no + 1), common = txt(CT_LEN, no + 3);
+  const segments = [{ type: "other", start: 0, end: common.length, page: 1, chars: common.length }];
+  for (let i = 0; i < 8; i++) segments.push({ type: "question", questionNo: (i % perRound) + 1, start: 1000 + i * 1000, end: 1900 + i * 1000, page: 3, chars: 900, anchorsVerified: true });
+  return {
+    roundId: mid + "_r" + no, materialId: mid, material: { subject: "인사노무관리론", title: mid, fileName: mid + ".pdf" },
+    roundMeta: { roundNo: no, title: txt(12, no), startPage: 1, endPage: 24 },
+    drafts: { shared: { instructorFeedback: fb, originalInstructorFeedback: fb, gradingRubric: tb, originalGradingRubric: tb }, questions },
+    scoreVerify: { ok: true, rows: Array.from({ length: 6 }, (_, i) => ({ label: txt(20, i), max: 7, items: [{ label: txt(30, i), points: 3 }] })), warnings: [] },
+    visuals: [], segments, documentText: common, otherAssignments: {},
+    warnings: Array.from({ length: 4 }, (_, i) => ({ code: "feedback_absent", message: txt(60, i) })),
+    aiUsage: { boundaries: 1, visual: 0, rubric: 0 },
+    step4: { include: questions.map(() => true), selection: { modelAnswer: true, instructorFeedback: true, gradingRubric: true } },
+    approved: false,
+  };
+}
+
+/** 문항 전용 배점표·공통 지문을 입력에서 뺀다(검증용: 아래 strip 규칙과 같은 결과여야 한다). */
+function reviewWithout(rv, o) {
+  if (o.qGR) rv.drafts.questions.forEach((q) => { q.gradingRubric = ""; });
+  if (o.common) { rv.segments = rv.segments.filter((s) => s.type !== "other"); rv.documentText = ""; }
+  return rv;
+}
+
+/** 실제 registerRound 로 rounds 회차(회차당 perRound문항)를 등록한 앱 DB. 기존 학습 기능은 위 합성 legacy() 그대로. */
+async function registerAll(rounds, perRound, strip) {
+  const db = { history: [], ...legacy(), studyMaterials: [material("mat_hr", "인사노무관리론", rounds, perRound)], studyRounds: [], questions: [] };
+  LIBWIN.getAppDB = () => db;
+  LIBWIN.saveAppDB = () => {};
+  LIBWIN.CPLAStudyStore = { saveSession: async () => {}, getPdf: async () => null };
+  for (let no = 1; no <= rounds; no++) {
+    LIB.render(); // 내부 모듈 참조를 연결한다(목록 DOM 이 없어 바로 돌아온다)
+    LIB._state.review = reviewWithout(reviewInput("mat_hr", no, perRound), strip || {});
+    LIB._state.wizard = { step: 4 };
+    await LIB.registerRound();
+  }
+  assert.equal(db.studyRounds.length, rounds, "등록 회차 수(등록이 용량 점검 등으로 막히지 않았는가)");
+  assert.equal(db.questions.length, rounds * perRound, "등록 문항 수");
+  return db;
+}
+
+// 변경 전 구조를 변경 후 레코드에서 규칙대로 만든다(구버전 파일·git 은 쓰지 않는다). 모두 원본을 바꾸지 않고 복사본을 돌려준다.
+const clone = (v) => JSON.parse(JSON.stringify(v));
+/** 원문 사본 추가: 변경 전에는 승인본이 원문과 같아도 사본을 저장했다(2B §4.3 이전). */
+function addCopies(db) {
+  const d = clone(db);
+  for (const r of d.studyRounds) { r.instructorFeedback.originalText = r.instructorFeedback.text; r.gradingRubric.originalText = r.gradingRubric.text; }
+  for (const q of d.questions) { q.sourceOriginalQuestion = q.question; q.sourceOriginalModelAnswer = q.rubric; }
+  return d;
+}
+/** 문항 전용 gradingRubric 제거: 필드와 그 검증 결과(scoreTableVerify)를 뺀다(등록 코드는 배점표가 없으면 null 로 둔다). */
+function stripQGR(db) {
+  const d = clone(db);
+  for (const q of d.questions) { delete q.gradingRubric; q.scoreTableVerify = null; }
+  return d;
+}
+/** 공통 지문 제거: 회차의 commonText 와 미배정(other) 구간 기록을 뺀다. */
+function stripCommon(db) {
+  const d = clone(db);
+  for (const r of d.studyRounds) { delete r.commonText; r.segments = r.segments.filter((s) => s.type !== "other"); }
+  return d;
+}
+
+const delta = (n) => (n >= 0 ? "+" : "") + n.toLocaleString("en-US");
+function deltaRow(label, basis, bef, aft) {
+  const jb = jsonBytes(bef), ja = jsonBytes(aft);
+  return [label, basis, jb.toLocaleString("en-US"), ja.toLocaleString("en-US"), delta(ja - jb), (ja >= jb ? "+" : "") + (((ja - jb) / jb) * 100).toFixed(1) + "%", delta(mainDoc(aft) - mainDoc(bef))];
+}
+const DELTA_HEAD = ["규모", "근거", "변경 전 JSON(B)", "변경 후 JSON(B)", "차이(B)", "차이율", "차이 Firestore 규칙(B)"];
+const libBytes = (db) => jsonBytes({ m: db.studyMaterials, r: db.studyRounds, q: db.questions });
+
+const after1 = await registerAll(1, 2), after9 = await registerAll(9, 2);
+
+// 자체 점검 (1) 같은 입력이면 같은 레코드가 나온다
+assert.equal(JSON.stringify(after1), JSON.stringify(await registerAll(1, 2)), "같은 입력 → 같은 결과");
+// (2) 현재 코드는 승인본=원문이면 사본을 만들지 않는다(변경 후 상태 확인)
+for (const db of [after1, after9]) {
+  assert.ok(db.questions.every((q) => q.sourceOriginalQuestion === undefined && q.sourceOriginalModelAnswer === undefined));
+  assert.ok(db.studyRounds.every((r) => r.instructorFeedback.originalText === undefined && r.gradingRubric.originalText === undefined));
+  assert.ok(db.questions.every((q) => typeof q.gradingRubric === "string" && q.gradingRubric.length > 0), "문항 전용 배점표가 저장된다");
+  assert.ok(db.studyRounds.every((r) => typeof r.commonText === "string" && r.commonText.length > 0), "공통 지문이 저장된다");
+}
+// (3) 제거 규칙이 실제 등록 코드의 '배점표·공통 지문 없음' 결과와 같다(변경 전 재현 방식이 맞는지 확인)
+assert.equal(JSON.stringify(stripQGR(after1)), JSON.stringify(await registerAll(1, 2, { qGR: true })), "stripQGR = 실제 등록(문항 배점표 없음)");
+assert.equal(JSON.stringify(stripCommon(after1)), JSON.stringify(await registerAll(1, 2, { common: true })), "stripCommon = 실제 등록(공통 지문 없음)");
+assert.equal(JSON.stringify(stripCommon(stripQGR(after9))), JSON.stringify(await registerAll(9, 2, { qGR: true, common: true })), "9회차 둘 다 없음");
+// (4) 방향 확인
+assert.ok(jsonBytes(addCopies(after1)) > jsonBytes(after1) && jsonBytes(after1) > jsonBytes(stripQGR(after1)) && jsonBytes(after1) > jsonBytes(stripCommon(after1)));
+
+out.push("## 6. 2B 변경 전후 저장 용량 비교 (작업 2.26)", "");
+out.push("**합성 데이터 결과이며 실제 PDF 측정값이 아님.** 모든 값은 [합성] 입력 또는 [계산]이다. [실측]은 없다.", "");
+out.push("- 레코드 생성: [합성] 텍스트를 넣어 study-library.js 의 실제 `registerRound`(buildRegistrationPayload·persistDrafts)를 vm 으로 실행했다. 문제·모범답안·채점평·배점표·공통 지문의 길이와 내용, 구간·경고·배점표 검증 값, 자료(material)와 기존 학습 기능은 [합성]이다.");
+out.push("- 변경 전 구조: 변경 후 레코드에 원문 사본 필드를 더하고(addCopies), 문항 전용 배점표와 공통 지문을 규칙대로 빼서(stripQGR·stripCommon) 만들었다. 그 뺀 결과는 같은 등록 코드에 배점표·공통 지문 없는 입력을 넣은 결과와 일치함을 스크립트 안에서 assert 로 확인한다.");
+out.push("- 가정 길이(자): 문제 " + L.q + ", 모범답안 " + L.ma + ", 채점평 " + L.fb + ", 배점표 " + L.tb + "(문항 전용 배점표도 같은 길이로 가정하고 회차 공통 배점표는 그대로 둔다 = 상한), 공통 지문 " + CT_LEN + ". 회차당 2문항. 크기 계산은 [계산].", "");
+
+out.push("### 6-1. 원문 사본 제거 효과 (변경 전: 승인본이 원문과 같아도 사본 저장 → 변경 후: 사본 없음, `CPLAStudyCore.originalCopyFor`)", "");
+table(DELTA_HEAD, [
+  deltaRow("1회차 (문항 2)", "[합성]·[계산]", addCopies(after1), after1),
+  deltaRow("9회차 (문항 18)", "[합성]·[계산]", addCopies(after9), after9),
+]);
+
+out.push("### 6-2. 문항 전용 배점표(gradingRubric) 추가 영향 (문항 레코드에 저장하기 전 → 후)", "");
+table(DELTA_HEAD, [
+  deltaRow("1회차 (문항 2)", "[합성]·[계산]", stripQGR(after1), after1),
+  deltaRow("9회차 (문항 18)", "[합성]·[계산]", stripQGR(after9), after9),
+]);
+
+out.push("### 6-3. 공통 지문(commonText) 추가 영향 (회차 레코드에 없는 경우 → 있는 경우, 미배정 구간 기록 1건 포함)", "");
+table(DELTA_HEAD, [
+  deltaRow("1회차 (문항 2)", "[합성]·[계산]", stripCommon(after1), after1),
+  deltaRow("9회차 (문항 18)", "[합성]·[계산]", stripCommon(after9), after9),
+]);
+
+out.push("### 6-4. 1회차·9회차 등록: 변경 전 vs 후 (사본 있음·배점표 없음·공통 지문 없음 → 사본 없음·배점표 있음·공통 지문 있음)", "");
+const before1 = addCopies(stripCommon(stripQGR(after1))), before9 = addCopies(stripCommon(stripQGR(after9)));
+const totalRow = (label, db) => {
+  const j = jsonBytes(db), e = est(db), f = mainDoc(db);
+  return [label, "[합성]·[계산]", libBytes(db).toLocaleString("en-US"), j.toLocaleString("en-US"), KiB(e), KiB(f), pct(e, SAFE), pct(f, HARD)];
+};
+table(["시나리오", "근거", "등록 자료 합계 JSON(B)", "앱 DB JSON(B)", "×1.08 추정(KiB)", "Firestore 규칙(KiB)", "안전 한도 900KiB 사용률(추정 기준)", "1MiB 사용률(규칙 기준)"], [
+  totalRow("1회차 변경 전", before1), totalRow("1회차 변경 후", after1),
+  totalRow("9회차 변경 전", before9), totalRow("9회차 변경 후", after9),
+]);
+table(DELTA_HEAD, [
+  deltaRow("1회차 변경 전 → 후", "[합성]·[계산]", before1, after1),
+  deltaRow("9회차 변경 전 → 후", "[합성]·[계산]", before9, after9),
+]);
+out.push("- 앱 DB JSON·추정·규칙 크기에는 기존 학습 기능([합성] 플래시카드 40장 등)과 자료(material) 1건이 포함된다. 등록 자료 합계는 자료·회차·문항만의 JSON 바이트다. 위 시나리오 C·D(현재 구조, 원문 사본 포함 합성)와는 모양이 달라 값이 같지 않다.");
 console.log(out.join("\n"));

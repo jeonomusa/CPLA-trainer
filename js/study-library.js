@@ -419,20 +419,29 @@
   }
 
   function deleteMaterial(materialId) {
-    if (!confirm("자료를 통째로 삭제할까요?\n원본·추출 텍스트가 지워지고, 목록에서 사라집니다. 이미 등록된 모의고사 문항은 남습니다.")) return;
+    if (!confirm("자료를 통째로 삭제할까요?\n원본과 추출 텍스트가 지워지고, 목록에서 사라집니다. 등록된 모의고사 문항과 채점 자료(강사 채점평·배점표)는 그대로 남습니다.")) return;
     STORE.deleteMaterial(uid(), materialId).then(function () {
       var d = db();
       d.studyMaterials = studyMaterials().filter(function (m) {
         return m.materialId !== materialId;
       });
-      d.studyRounds = studyRounds().filter(function (r) {
-        return r.materialId !== materialId;
+      // 등록 문항이 참조하는 회차는 지우지 않고 보존한다(H4, §28.1·28.2). 참조가 없는 회차만 정리한다.
+      var referencedRoundIds = {};
+      (d.questions || []).forEach(function (q) {
+        if (q.sourceMaterialId === materialId && q.sourceRoundId) referencedRoundIds[q.sourceRoundId] = true;
       });
+      d.studyRounds = studyRounds()
+        .map(function (r) {
+          if (r.materialId !== materialId) return r;
+          if (referencedRoundIds[r.roundId]) return Object.assign({}, r, { retainedForQuestions: true, figureNotes: [] });
+          return null; // 등록되지 않은 회차는 원본과 함께 정리한다
+        })
+        .filter(Boolean);
       (d.questions || []).forEach(function (q) {
         if (q.sourceMaterialId === materialId) q.sourceMaterialMissing = true;
       });
       saveDb();
-      toast("자료를 삭제했습니다. 등록된 모의고사 문항은 그대로 남아 있습니다.");
+      toast("자료를 삭제했습니다. 등록된 모의고사 문항과 채점 자료는 그대로 남아 있습니다.");
       closeMaterial();
       return refreshOriginals();
     }).then(render);
@@ -1135,8 +1144,16 @@
     var qs = (db().questions || []).filter(function (q) {
       return q.sourceRoundId === stored.roundId;
     });
+    // 복구(§7.3, H1): 과거 버전이 문항 전용 배점표를 저장하지 않았으면, 이 기기에 남은 구간(segments)에서 다시 계산해 복구를 제안한다.
+    var recoveredByNo = {};
+    if (Array.isArray(stored.segments) && stored.segments.length && CORE.buildQuestionDrafts) {
+      (CORE.buildQuestionDrafts(stored.segments, {}).questions || []).forEach(function (rq) {
+        if (rq.gradingRubric) recoveredByNo[rq.questionNo] = rq.gradingRubric;
+      });
+    }
     var questions = qs
       .map(function (q) {
+        var recovered = !q.gradingRubric && recoveredByNo[q.sourceQuestionNo];
         return {
           questionNo: q.sourceQuestionNo,
           question: q.question,
@@ -1144,11 +1161,12 @@
           modelAnswer: q.rubric || "",
           originalModelAnswer: q.sourceOriginalModelAnswer || q.rubric || "",
           instructorFeedback: q.instructorFeedback || "",
-          gradingRubric: q.gradingRubric || "",
+          gradingRubric: q.gradingRubric || recovered || "",
+          recoveredGradingRubric: !!recovered,
           originalMaxScore: q.originalMaxScore == null ? null : q.originalMaxScore,
           questionPages: q.sourcePages || [],
           modelAnswerPages: q.sourceModelAnswerPages || [],
-          warnings: [],
+          warnings: recovered ? [{ code: "grading_rubric_recovered", message: "이 문항의 배점표를 이 기기에 남은 검토 구간에서 복구했습니다. 확인 후 저장해 주세요." }] : [],
           edited: !!q.edited,
         };
       })
@@ -1159,9 +1177,10 @@
       questions: questions,
       shared: {
         instructorFeedback: (stored.instructorFeedback && stored.instructorFeedback.text) || "",
-        originalInstructorFeedback: (stored.instructorFeedback && stored.instructorFeedback.originalText) || "",
+        // 원문 사본이 없으면(=최초이거나 승인본=원문) 현재 값이 원문이다(§4.4, originalOf).
+        originalInstructorFeedback: CORE.originalOf((stored.instructorFeedback && stored.instructorFeedback.text) || "", stored.instructorFeedback && stored.instructorFeedback.originalText),
         gradingRubric: (stored.gradingRubric && stored.gradingRubric.text) || "",
-        originalGradingRubric: (stored.gradingRubric && stored.gradingRubric.originalText) || "",
+        originalGradingRubric: CORE.originalOf((stored.gradingRubric && stored.gradingRubric.text) || "", stored.gradingRubric && stored.gradingRubric.originalText),
       },
       studentAnswer: stored.studentAnswer || [],
       warnings: stored.warnings || [],
@@ -1206,6 +1225,8 @@
   async function runBoundaries() {
     var r = S.review;
     if (!r) return;
+    // 등록된 회차의 재추출은 사용자 확인 전에는 등록 자료를 바꾸지 않는다(§6.4).
+    if (r.approved && !confirm("이미 등록된 회차입니다. AI로 다시 자료를 분리하면 등록 자료가 바뀔 수 있습니다(직접 수정한 내용은 최대한 유지합니다). 계속할까요?")) return;
     clearError();
     setBusy("AI가 회차 안에서 문제·모범답안·채점평·배점표 경계를 찾는 중...");
     try {
@@ -1275,6 +1296,9 @@
       r.coverage = data.coverage || null;
       r.usedModel = data.usedModel;
       var built = buildDraftsFromSegments(r, segs, {});
+      // 재추출 병합(§6.4·6.5, Property 11): 이전 초안에서 사용자가 고친 필드는 그대로 유지한다.
+      var priorQuestions = (r.drafts && r.drafts.questions) || [];
+      built.drafts.questions = CORE.mergeReextraction(priorQuestions, built.drafts.questions);
       r.drafts = built.drafts;
       r.warnings = keptWarnings.concat(built.warnings);
       if (anchorMismatch) r.warnings.push({ code: "anchor_offset_mismatch", message: "경계 인용을 원문에서 다시 찾는 과정에서 위치가 어긋난 구간이 " + anchorMismatch + "개 있습니다. 경계를 확인해 주세요." });
@@ -1573,7 +1597,7 @@
       var isQuestionSpecific = q && (q[kind] || "").trim();
       if (isQuestionSpecific) {
         q[kind] = value;
-        q.edited = true;
+        markFieldEdited(q, kind);
       } else {
         r.drafts.shared[kind] = value;
       }
@@ -1582,8 +1606,15 @@
     }
     if (q) {
       q[kind] = value;
-      q.edited = true;
+      markFieldEdited(q, kind);
     }
+  }
+
+  /** 수정한 필드를 기록한다(§6.4·6.5 재추출 병합이 필드별로 보존할 수 있게). */
+  function markFieldEdited(q, field) {
+    q.edited = true;
+    q.editedFields = q.editedFields || [];
+    if (q.editedFields.indexOf(field) < 0) q.editedFields.push(field);
   }
 
   function onTextEdit(kind, no, textarea) {
@@ -1653,6 +1684,7 @@
       (r.sourceWarnings && r.sourceWarnings.length
         ? '<div class="p-3 rounded-xl bg-amber-50 border border-amber-100 text-[11px] text-amber-900 space-y-1">' + r.sourceWarnings.slice(0, 6).map(function (w) { return "<p>· " + esc(w.message) + "</p>"; }).join("") + "</div>"
         : "") +
+      otherSegmentsHtml(r) +
       '<div class="grid grid-cols-1 md:grid-cols-2 gap-4 items-start">' +
       '<div class="rank-1">' + leftPaneHtml() + viewerHtml() + "</div>" +
       '<div id="lib-review-right" class="min-w-0">' + rightPaneHtml() + "</div>" +
@@ -1875,6 +1907,92 @@
     renderStep3();
   }
 
+  // ---------------------------------------------------------------- 미배정(other) 구간 지정 (§8.6·8.7, H7)
+
+  /** 어느 자료 유형에도 배정되지 않은 원문 구간 목록 */
+  function otherSegmentsOf(r) {
+    return (r && r.segments || []).filter(function (s) { return s && s.type === "other"; });
+  }
+
+  /** 제외로 지정하지 않은 other 구간의 텍스트(기본값 = 공통 지문으로 유지, §8.6) */
+  function keptOtherText(r) {
+    var assign = (r && r.otherAssignments) || {};
+    return otherSegmentsOf(r)
+      .filter(function (s) { var a = assign[s.start]; return a !== "exclude" && !/^question:/.test(a || ""); })
+      .map(function (s) { return r.documentText.slice(s.start, s.end).trim(); })
+      .filter(Boolean)
+      .join("\n\n");
+  }
+
+  /** 회차 원문 중 등록 대상에서 빠지는 텍스트 비율(수험생 답안 구간 + 사용자가 제외로 지정한 구간), §8.7 */
+  function unregisteredRatio(r) {
+    var total = (r && r.documentText && r.documentText.length) || 0;
+    if (!total) return 0;
+    var assign = (r.otherAssignments) || {};
+    var dropped = 0;
+    (r.segments || []).forEach(function (s) {
+      if (!s) return;
+      if (s.type === "student_answer") dropped += Math.max(0, s.end - s.start);
+      else if (s.type === "other" && assign[s.start] === "exclude") dropped += Math.max(0, s.end - s.start);
+    });
+    return dropped / total;
+  }
+
+  function assignOtherSegment(start, end, target) {
+    var r = S.review;
+    if (!r) return;
+    r.otherAssignments = r.otherAssignments || {};
+    r.otherAssignments[start] = target;
+    if (/^question:/.test(target)) {
+      var no = Number(target.split(":")[1]);
+      var gap = r.documentText.slice(start, end).trim();
+      var q = (r.drafts.questions || []).filter(function (x) { return x.questionNo === no; })[0];
+      if (q && gap) {
+        q.question = (q.question + "\n" + gap).trim();
+        markFieldEdited(q, "question");
+      }
+    }
+    persistDrafts(r);
+    renderStep3();
+  }
+
+  function otherSegmentsHtml(r) {
+    var segs = otherSegmentsOf(r);
+    var ratio = unregisteredRatio(r);
+    var ratioLine = '<p class="text-[10px] text-slate-400">등록 대상에서 빠지는 텍스트 비율: ' + (ratio * 100).toFixed(1) + "%</p>";
+    if (!segs.length) return ratioLine ? '<div class="px-1">' + ratioLine + "</div>" : "";
+    var questions = r.drafts.questions || [];
+    var rows = segs
+      .map(function (s) {
+        var assign = (r.otherAssignments && r.otherAssignments[s.start]) || "";
+        var preview = esc(r.documentText.slice(s.start, s.end).trim().slice(0, 140));
+        var qButtons = questions
+          .map(function (q) {
+            return '<button onclick="CPLAStudyLibrary.assignOtherSegment(' + s.start + "," + s.end + ",'question:" + q.questionNo + "')\" class=\"px-2 py-1 rounded-lg text-[10px] font-bold border " + (assign === "question:" + q.questionNo ? "bg-emerald-600 text-white border-emerald-600" : "bg-white border-slate-200 text-slate-600 hover:bg-slate-50") + '">제' + q.questionNo + "문에 포함</button>";
+          })
+          .join("");
+        return (
+          '<li class="p-3 rounded-xl border border-slate-200 bg-white space-y-1.5">' +
+          '<p class="text-[10px] text-slate-400">' + s.page + "쪽 · " + (s.end - s.start) + "자 · 현재: " + (assign === "exclude" ? "제외" : /^question:/.test(assign) ? "문항에 포함" : "공통 지문 유지(기본)") + "</p>" +
+          '<p class="text-[11px] text-slate-600 whitespace-pre-wrap">' + preview + (s.end - s.start > 140 ? "…" : "") + "</p>" +
+          '<div class="flex flex-wrap gap-1.5">' +
+          '<button onclick="CPLAStudyLibrary.assignOtherSegment(' + s.start + "," + s.end + ",'passage')\" class=\"px-2 py-1 rounded-lg text-[10px] font-bold border " + (!assign || assign === "passage" ? "bg-emerald-600 text-white border-emerald-600" : "bg-white border-slate-200 text-slate-600 hover:bg-slate-50") + '">공통 지문으로 유지</button>' +
+          qButtons +
+          '<button onclick="CPLAStudyLibrary.assignOtherSegment(' + s.start + "," + s.end + ",'exclude')\" class=\"px-2 py-1 rounded-lg text-[10px] font-bold border " + (assign === "exclude" ? "bg-rose-600 text-white border-rose-600" : "bg-white border-slate-200 text-slate-600 hover:bg-slate-50") + '">제외</button>' +
+          "</div></li>"
+        );
+      })
+      .join("");
+    return (
+      '<div class="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2">' +
+      '<p class="text-[12px] font-extrabold text-slate-800">어느 자료에도 배정되지 않은 구간 ' + segs.length + "개</p>" +
+      '<p class="text-[11px] text-slate-500">기본값은 "공통 지문으로 유지"입니다. 등록 시 함께 저장됩니다. 필요하면 특정 문항에 포함하거나 제외할 수 있습니다.</p>' +
+      '<ul class="space-y-2">' + rows + "</ul>" +
+      ratioLine +
+      "</div>"
+    );
+  }
+
   async function persistDrafts(r) {
     try {
       var d = db();
@@ -1891,24 +2009,30 @@
         createdAt: nowIso(),
       };
       rec.status = r.approved ? "approved" : "extracted";
+      var fbText = (r.drafts.shared.instructorFeedback || "").trim();
+      var fbOrig = (r.drafts.shared.originalInstructorFeedback || "").trim();
+      var tbText = (r.drafts.shared.gradingRubric || "").trim();
+      var tbOrig = (r.drafts.shared.originalGradingRubric || "").trim();
+      // 원문 사본 규칙(§4.3): 승인본이 원문과 같으면 사본을 저장하지 않는다.
       rec.instructorFeedback = {
-        text: (r.drafts.shared.instructorFeedback || "").trim(),
-        originalText: (r.drafts.shared.originalInstructorFeedback || "").trim(),
-        edited: (r.drafts.shared.instructorFeedback || "").trim() !== (r.drafts.shared.originalInstructorFeedback || "").trim(),
+        text: fbText,
+        originalText: CORE.originalCopyFor(fbText, fbOrig),
+        edited: fbText !== fbOrig,
         approved: true,
-        chars: (r.drafts.shared.instructorFeedback || "").trim().length,
+        chars: fbText.length,
       };
       rec.gradingRubric = {
-        text: (r.drafts.shared.gradingRubric || "").trim(),
-        originalText: (r.drafts.shared.originalGradingRubric || "").trim(),
-        edited: (r.drafts.shared.gradingRubric || "").trim() !== (r.drafts.shared.originalGradingRubric || "").trim(),
+        text: tbText,
+        originalText: CORE.originalCopyFor(tbText, tbOrig),
+        edited: tbText !== tbOrig,
         approved: true,
-        chars: (r.drafts.shared.gradingRubric || "").trim().length,
+        chars: tbText.length,
         verify: r.scoreVerify || null,
         warnings: (r.scoreVerify && r.scoreVerify.warnings) || [],
       };
       rec.figureNotes = (r.visuals || []).filter(function (v) { return v.accepted; });
       rec.warnings = (r.warnings || []).slice(0, 20);
+      rec.commonText = keptOtherText(r) || undefined; // 공통 지문으로 유지한 미배정 구간(H7, §8.6)
       rec.segments = (r.segments || []).map(function (s) {
         return { type: s.type, questionNo: s.questionNo, start: s.start, end: s.end, page: s.page, chars: s.chars, anchorsVerified: s.anchorsVerified !== false, repaired: !!s.repaired };
       });
@@ -1966,12 +2090,14 @@
       endPage: r.roundMeta.endPage,
       status: "approved",
       approvedAt: nowIso(),
-      instructorFeedback: { text: String(shared.instructorFeedback || "").trim(), originalText: String(shared.originalInstructorFeedback || "").trim(), approved: true, edited: String(shared.instructorFeedback || "").trim() !== String(shared.originalInstructorFeedback || "").trim() },
-      gradingRubric: { text: String(shared.gradingRubric || "").trim(), originalText: String(shared.originalGradingRubric || "").trim(), approved: true, edited: String(shared.gradingRubric || "").trim() !== String(shared.originalGradingRubric || "").trim(), verify: r.scoreVerify || null, warnings: (r.scoreVerify && r.scoreVerify.warnings) || [] },
+      // 원문 사본 규칙(§4.3): 승인본이 원문과 같으면 사본을 저장하지 않는다.
+      instructorFeedback: { text: String(shared.instructorFeedback || "").trim(), originalText: CORE.originalCopyFor(String(shared.instructorFeedback || "").trim(), String(shared.originalInstructorFeedback || "").trim()), approved: true, edited: String(shared.instructorFeedback || "").trim() !== String(shared.originalInstructorFeedback || "").trim() },
+      gradingRubric: { text: String(shared.gradingRubric || "").trim(), originalText: CORE.originalCopyFor(String(shared.gradingRubric || "").trim(), String(shared.originalGradingRubric || "").trim()), approved: true, edited: String(shared.gradingRubric || "").trim() !== String(shared.originalGradingRubric || "").trim(), verify: r.scoreVerify || null, warnings: (r.scoreVerify && r.scoreVerify.warnings) || [] },
       figureNotes: (r.visuals || []).filter(function (v) { return v.accepted; }),
       segments: (r.segments || []).map(function (s) { return { type: s.type, questionNo: s.questionNo, start: s.start, end: s.end, page: s.page, chars: s.chars, anchorsVerified: s.anchorsVerified !== false }; }),
       warnings: (r.warnings || []).slice(0, 20),
       aiUsage: r.aiUsage,
+      commonText: keptOtherText(r) || undefined, // 공통 지문으로 유지한 미배정 구간(H7, §8.6)
     };
     var questions = (r.drafts.questions || [])
       .map(function (q, i) {
@@ -1990,6 +2116,7 @@
           sourceQuestionNo: q.questionNo,
           originalMaxScore: q.originalMaxScore == null ? null : q.originalMaxScore,
           instructorFeedback: qFeedback,
+          gradingRubric: qScore || undefined, // 문항 전용 강사 배점표(H1) — 비어 있으면 저장하지 않는다
           materialLink: {
             modelAnswer: !!(r.step4 && r.step4.selection.modelAnswer) && !!q.modelAnswer,
             instructorFeedback: !!(r.step4 && r.step4.selection.instructorFeedback) && (hasSharedFeedback || !!qFeedback),
@@ -2002,8 +2129,9 @@
           roundLabel: CORE.roundLabel(r.roundMeta),
           sourcePages: q.questionPages || [],
           sourceModelAnswerPages: q.modelAnswerPages || [],
-          sourceOriginalQuestion: q.originalQuestion || q.question,
-          sourceOriginalModelAnswer: q.originalModelAnswer || q.modelAnswer,
+          // 원문 사본 규칙(§4.3): 승인본이 원문과 같으면 사본을 저장하지 않는다.
+          sourceOriginalQuestion: CORE.originalCopyFor(q.question, q.originalQuestion),
+          sourceOriginalModelAnswer: CORE.originalCopyFor(q.modelAnswer, q.originalModelAnswer),
           edited: !!q.edited,
           createdAt: nowIso(),
         };
@@ -2015,7 +2143,8 @@
   function renderStep4() {
     var r = S.review;
     var payload = buildRegistrationPayload();
-    var cap = CORE.checkCapacity({ questions: db().questions || [], history: db().history || [], studyMaterials: studyMaterials(), studyRounds: studyRounds().filter(function (x) { return x.roundId !== r.roundId; }) }, [payload.roundRecord].concat(payload.questions));
+    // 용량 점검은 앱 DB 전체를 기준으로 한다(H8). 등록 중인 회차는 새 버전(pending)으로 대신하므로 뺀다.
+    var cap = CORE.checkCapacityFull(Object.assign({}, db(), { studyRounds: studyRounds().filter(function (x) { return x.roundId !== r.roundId; }) }), [payload.roundRecord].concat(payload.questions));
     var sel = r.step4.selection;
     var rows = (r.drafts.questions || [])
       .map(function (q, i) {
@@ -2036,6 +2165,12 @@
     if (payload.roundRecord.gradingRubric.warnings && payload.roundRecord.gradingRubric.warnings.length)
       notices.push("배점표 확인 필요 " + payload.roundRecord.gradingRubric.warnings.length + "건 — 숫자는 자동 보정하지 않았습니다. 필요하면 해당 기준의 적용을 끌 수 있습니다.");
     if (payload.roundRecord.figureNotes.length) notices.push("도식·표 AI 해석 " + payload.roundRecord.figureNotes.length + "건을 'AI 해석'으로 표시해 함께 저장합니다.");
+    // 사라진 번호는 자동으로 삭제하지 않고 화면에 보여 준다(§6.3 완료 기준).
+    var priorNos = (db().questions || []).filter(function (q) { return q.sourceRoundId === r.roundId; }).map(function (q) { return q.sourceQuestionNo; });
+    var newNos = payload.questions.map(function (q) { return q.sourceQuestionNo; });
+    var missingNos = priorNos.filter(function (n) { return newNos.indexOf(n) < 0; });
+    if (missingNos.length)
+      notices.push("이전에 등록했던 제" + missingNos.join(", 제") + "문이 이번 등록에 빠집니다. 기존 문항 레코드는 자동으로 삭제하지 않고 그대로 둡니다.");
     var body =
       '<div class="neo-card p-4 md:p-6">' +
       '<h3 class="text-[13px] font-extrabold text-slate-800 mb-2">등록할 문항</h3>' +
@@ -2087,7 +2222,7 @@
     clearError();
     var payload = buildRegistrationPayload();
     if (!payload.questions.length) return showError("등록할 문항을 하나 이상 선택해 주세요.");
-    var cap = CORE.checkCapacity({ questions: db().questions || [], history: db().history || [], studyMaterials: studyMaterials(), studyRounds: studyRounds().filter(function (x) { return x.roundId !== r.roundId; }) }, [payload.roundRecord].concat(payload.questions));
+    var cap = CORE.checkCapacityFull(Object.assign({}, db(), { studyRounds: studyRounds().filter(function (x) { return x.roundId !== r.roundId; }) }), [payload.roundRecord].concat(payload.questions));
     if (!cap.ok) {
       showError(cap.message);
       return;
@@ -2100,8 +2235,11 @@
       if (existing) rounds[rounds.indexOf(existing)] = payload.roundRecord;
       else rounds.push(payload.roundRecord);
       d.studyRounds = rounds;
-      d.questions = (d.questions || []).concat(payload.questions);
       var m = findMaterial(r.materialId);
+      // 중복 판정(§6.1·6.2): 파일 해시+회차 번호+문항 번호가 같은 기존 문항은 id를 유지해 갱신하고, 없으면 새로 만든다.
+      // 사용자가 직접 고친 문제·모범답안은 유지하고, 새 추출본과 다른 건수(conflicts)만 알린다(2.27).
+      var merged = CORE.mergeRegisteredQuestionsDetailed(d.questions || [], payload.questions, studyMaterials(), rounds, payload.roundRecord.roundNo, m && m.fileHash);
+      d.questions = merged.questions;
       if (m) {
         m.rounds = (m.rounds || []).map(function (x) {
           if (x.roundId !== r.roundId) return x;
@@ -2116,7 +2254,10 @@
       closeWizardSilently();
       await refreshOriginals();
       render();
-      toast("모의고사 " + payload.questions.length + "문항을 등록했습니다. 모의고사 메뉴에서 응시할 수 있습니다.");
+      toast(
+        "모의고사 " + payload.questions.length + "문항을 등록했습니다. 모의고사 메뉴에서 응시할 수 있습니다." +
+          (merged.conflicts.length ? " 직접 수정한 내용 " + merged.conflicts.length + "건은 유지했고 새 추출본과 다릅니다." : "")
+      );
       var box = el("lib-detail");
       if (box) openMaterial(r.materialId);
       if (cap.level === "warn") {
@@ -2180,6 +2321,7 @@
     setReviewTab: setReviewTab,
     onTextEdit: onTextEdit,
     appendGapTo: appendGapTo,
+    assignOtherSegment: assignOtherSegment,
     viewerStep: viewerStep,
     viewerZoom: viewerZoom,
     jumpToPage: jumpToPage,

@@ -477,6 +477,7 @@
     normalizeScoreText: normalizeScoreText,
     parseScoreTable: parseScoreTable,
     parseQuestionTotals: parseQuestionTotals,
+    questionBlocks: questionBlocks,
     verifyScores: verifyScores,
     verifyRubric: verifyRubric,
     buildGradingRubric: buildGradingRubric,

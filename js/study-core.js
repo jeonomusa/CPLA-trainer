@@ -22,6 +22,8 @@
     /** Firestore 문서 한도 1MiB — 직렬화 오버헤드를 고려한 보수적 안전 한도 */
     safeDocBytes: 900 * 1024,
     hardDocBytes: 1024 * 1024,
+    /** 사전 경고 한도(§4.20) — 넘으면 저장은 계속하되 경고만 한다 */
+    warnDocBytes: 750 * 1024,
     /** api/grade-answer.js MAX_RUBRIC — 원문 길이(공백 포함) 기준 */
     gradingChars: 28000,
     /** 회차 1개에서 자동으로 AI 도식 해석을 돌릴 최대 페이지 수 */
@@ -173,6 +175,38 @@
     };
   }
 
+  /** checkCapacity의 별칭(§2.11, H8). 호출부가 일부 키만 넣은 부분 집합이 아니라 앱 DB 전체를 넘기도록 이름으로 알린다. */
+  var checkCapacityFull = checkCapacity;
+
+  /**
+   * 여러 문서를 함께 저장하기 전의 용량 점검(§4.19, §4.20, C3 저장 구조 준비).
+   * 문서마다 독립적으로 추정하고, 하나라도 안전 한도를 넘으면 저장 계획 전체를 막는다.
+   * 지정한 본문서(mainDocName)가 경고 한도를 넘으면 막지는 않고 경고만 한다.
+   * @param {{name:string, value:*}[]} docs 이번에 쓸 문서 목록
+   * @param {object} [opts] {safeDocBytes, hardDocBytes, warnDocBytes, mainDocName}
+   */
+  function checkDocsCapacity(docs, opts) {
+    var o = opts || {};
+    var safe = toNum(o.safeDocBytes) || LIMITS.safeDocBytes;
+    var hard = toNum(o.hardDocBytes) || LIMITS.hardDocBytes;
+    var warnBytes = toNum(o.warnDocBytes) || LIMITS.warnDocBytes;
+    var list = Array.isArray(docs) ? docs : [];
+    var results = list.map(function (d) {
+      var bytes = estimateDocBytes(d && d.value);
+      return { name: d && d.name, bytes: bytes, level: bytes > hard ? "blocked" : bytes > safe ? "warn" : "ok" };
+    });
+    var blocked = results.filter(function (r) { return r.level === "blocked"; }).map(function (r) { return r.name; });
+    var main = o.mainDocName ? results.filter(function (r) { return r.name === o.mainDocName; })[0] : null;
+    var warn = !!(main && main.bytes >= warnBytes);
+    var msg = "";
+    if (blocked.length) {
+      msg = "저장 공간이 부족해 저장을 중단했습니다(" + blocked.join(", ") + "). 데이터는 자르거나 지우지 않았습니다. 자료를 정리하거나 백업으로 내보낸 뒤 다시 시도해 주세요.";
+    } else if (warn) {
+      msg = "저장 공간이 얼마 남지 않았습니다(" + o.mainDocName + " " + formatBytes(main.bytes) + "). 오래된 자료를 정리하거나 백업을 받아 두세요.";
+    }
+    return { ok: !blocked.length, blocked: blocked, docs: results, warn: warn, message: msg };
+  }
+
   /** localStorage 저장 실패(QuotaExceededError 등)를 사용자에게 보여줄 문구로 바꾼다 */
   function describeLocalSaveError(err) {
     var name = (err && (err.name || err.code)) || "";
@@ -180,6 +214,36 @@
       return "브라우저 저장 공간이 가득 찼습니다. 기존 데이터는 그대로 두었습니다. 백업으로 내보낸 뒤 오래된 기록을 정리해 주세요.";
     }
     return "이 기기에 저장하지 못했습니다(" + (err && err.message ? err.message : name || "알 수 없는 오류") + "). 기존 데이터는 그대로 두었습니다.";
+  }
+
+  // ---------------------------------------------------------------- 1B. 원문 사본 규칙 (2B §2.2, Requirements 4.3·4.4)
+
+  /**
+   * 원문 사본으로 저장할 값을 정한다. 승인본이 원문과 같으면 사본을 만들지 않는다(§4.3).
+   * @returns {string|undefined} originalValue 가 currentValue 와 다르면 그 값, 같으면 undefined(저장 안 함)
+   */
+  function originalCopyFor(currentValue, originalValue) {
+    var cur = currentValue == null ? "" : currentValue;
+    var orig = originalValue == null ? cur : originalValue;
+    return orig !== cur ? orig : undefined;
+  }
+
+  /** 저장된 "원문" 값을 읽는다. 사본이 없으면(최초이거나 승인본=원문) 현재 값이 원문이다. */
+  function originalOf(value, originalValue) {
+    return originalValue != null ? originalValue : value;
+  }
+
+  /**
+   * 레코드의 한 필드를 수정한다. 사본이 아직 없으면 수정 전 값을 원문 필드에 먼저 보존한다(§4.4).
+   * 값이 바뀌지 않으면 아무것도 하지 않는다. 원본 객체는 바꾸지 않고 사본을 돌려준다.
+   */
+  function markEdited(record, field, originalField, nextValue) {
+    var r = Object.assign({}, record);
+    if (nextValue === r[field]) return r;
+    if (r[originalField] == null) r[originalField] = r[field];
+    r[field] = nextValue;
+    r.edited = true;
+    return r;
   }
 
   // ---------------------------------------------------------------- 2. 원본 해시 중복
@@ -194,6 +258,109 @@
    * 같은 PDF(같은 SHA-256)를 이미 등록했는지 찾는다.
    * @returns {object|null} 중복 자료(있으면)
    */
+  /**
+   * 파일 해시 + 회차 번호 + 문항 번호가 같은 기존 문항을 찾는다(§6.1·6.2).
+   * 같은 PDF를 삭제 후 다시 등록하거나 같은 회차를 다시 저장할 때 새 레코드를 만들지 않게 돕는다.
+   * @param {object[]} questions 현재 문항 목록
+   * @param {object[]} materials 현재 자료 목록(fileHash 조회용)
+   * @param {object[]} rounds 현재 회차 목록(roundNo 조회용)
+   * @param {{fileHash:string, roundNo:number|string, questionNo:number|string}} key
+   */
+  function findDuplicateQuestion(questions, materials, rounds, key) {
+    var hash = normalizeHash(key && key.fileHash);
+    if (!hash) return null;
+    var roundNo = key.roundNo;
+    var questionNo = key.questionNo;
+    var matByHash = {};
+    (materials || []).forEach(function (m) {
+      if (m && normalizeHash(m.fileHash) === hash) matByHash[m.materialId] = true;
+    });
+    var roundNoById = {};
+    (rounds || []).forEach(function (rd) {
+      if (rd) roundNoById[rd.roundId] = rd.roundNo;
+    });
+    var list = Array.isArray(questions) ? questions : [];
+    for (var i = 0; i < list.length; i++) {
+      var q = list[i];
+      if (!q || q.sourceQuestionNo !== questionNo) continue;
+      if (!matByHash[q.sourceMaterialId]) continue;
+      if (roundNoById[q.sourceRoundId] !== roundNo) continue;
+      return q;
+    }
+    return null;
+  }
+
+  /**
+   * 새로 등록하는 문항들을 기존 문항 배열에 병합한다(§6.1·6.2, Property 10).
+   * 같은 파일 해시·회차 번호·문항 번호의 기존 문항을 찾으면 그 식별자(id)를 유지한 채 내용만 갱신하고,
+   * 없으면 새로 추가한다. 이번 등록에 없는 번호의 기존 문항은 지우지 않는다.
+   */
+  function mergeRegisteredQuestions(existingQuestions, newQuestions, materials, rounds, roundNo, fileHash) {
+    return mergeRegisteredQuestionsDetailed(existingQuestions, newQuestions, materials, rounds, roundNo, fileHash).questions;
+  }
+
+  // 사용자가 직접 고친 필드의 판별 근거: 원문 사본(markEdited·검토 단계 수정이 남김)이 있으면 그 필드는 고친 것이다(§4.3·4.4).
+  var USER_EDIT_FIELDS = [
+    ["question", "sourceOriginalQuestion"],
+    ["rubric", "sourceOriginalModelAnswer"],
+  ];
+
+  /**
+   * mergeRegisteredQuestions 와 같되, 사용자 수정 보존 결과(conflicts)도 함께 돌려준다(작업 2.27).
+   * 기존 문항에서 고친 필드(문제·모범답안)는 수정본과 최초 원문 사본을 유지하고, 고치지 않은 필드는 새 추출본을 받는다.
+   * 새 추출본이 수정본과 다르면 덮어쓰지 않고 conflicts 에 {id, questionNo, field} 로 알린다.
+   * @returns {{questions: object[], conflicts: {id:string, questionNo:number|string, field:string}[]}}
+   */
+  function mergeRegisteredQuestionsDetailed(existingQuestions, newQuestions, materials, rounds, roundNo, fileHash) {
+    var next = (existingQuestions || []).slice();
+    var conflicts = [];
+    (newQuestions || []).forEach(function (nq) {
+      var dup = fileHash ? findDuplicateQuestion(next, materials, rounds, { fileHash: fileHash, roundNo: roundNo, questionNo: nq.sourceQuestionNo }) : null;
+      if (dup) {
+        var idx = next.indexOf(dup);
+        var merged = Object.assign({}, nq, { id: dup.id, createdAt: dup.createdAt });
+        USER_EDIT_FIELDS.forEach(function (pair) {
+          var f = pair[0];
+          var orig = pair[1];
+          if (dup[orig] == null) return;
+          merged[f] = dup[f];
+          merged[orig] = dup[orig];
+          merged.edited = true;
+          if (nq[f] !== dup[f]) conflicts.push({ id: dup.id, questionNo: dup.sourceQuestionNo, field: f });
+        });
+        next[idx] = merged;
+      } else {
+        next.push(nq);
+      }
+    });
+    return { questions: next, conflicts: conflicts };
+  }
+
+  /**
+   * 재추출 결과를 사용자가 고친 초안에 합친다(§6.4·6.5, Property 11).
+   * 고친 필드(prior.editedFields)는 고친 값을 유지하고, 고치지 않은 필드만 새 추출값을 받는다.
+   * 병합 전 입력(priorQuestions, freshQuestions)은 바꾸지 않는다.
+   */
+  function mergeReextraction(priorQuestions, freshQuestions) {
+    var byNo = {};
+    (priorQuestions || []).forEach(function (q) {
+      if (q) byNo[q.questionNo] = q;
+    });
+    var fields = ["question", "modelAnswer", "instructorFeedback", "gradingRubric"];
+    return (freshQuestions || []).map(function (fq) {
+      var prior = byNo[fq.questionNo];
+      if (!prior) return fq;
+      var out = Object.assign({}, fq);
+      var editedFields = prior.editedFields || [];
+      fields.forEach(function (f) {
+        if (editedFields.indexOf(f) >= 0) out[f] = prior[f];
+      });
+      out.edited = !!(prior.edited || editedFields.length);
+      out.editedFields = editedFields.slice();
+      return out;
+    });
+  }
+
   function findDuplicateMaterial(materials, hash, excludeMaterialId) {
     var h = normalizeHash(hash);
     if (!h) return null;
@@ -718,9 +885,18 @@
     formatDuration: formatDuration,
     estimateDocBytes: estimateDocBytes,
     checkCapacity: checkCapacity,
+    checkCapacityFull: checkCapacityFull,
+    checkDocsCapacity: checkDocsCapacity,
     describeLocalSaveError: describeLocalSaveError,
+    originalCopyFor: originalCopyFor,
+    originalOf: originalOf,
+    markEdited: markEdited,
     normalizeHash: normalizeHash,
     findDuplicateMaterial: findDuplicateMaterial,
+    findDuplicateQuestion: findDuplicateQuestion,
+    mergeRegisteredQuestions: mergeRegisteredQuestions,
+    mergeRegisteredQuestionsDetailed: mergeRegisteredQuestionsDetailed,
+    mergeReextraction: mergeReextraction,
     validatePdfFile: validatePdfFile,
     validateRoundEdit: validateRoundEdit,
     normalizeRoundList: normalizeRoundList,

@@ -3,6 +3,7 @@
  * 실행: npm run check:release  (하나라도 실패하면 종료 코드 1)
  */
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
 import { join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -27,6 +28,9 @@ const PROTECTED = [
   "api/exam-grounded-explain.js",
   "js/grading-pipeline.js",
 ];
+
+// 작업 2.32: js/redpen.js 한 파일만 승인된 diff와 정확히 같을 때 통과한다. sha256은 `git diff -U0 7dd4c9a -- js/redpen.js`의 첫 @@ 이후 본문(\r 제거)이다.
+const REDPEN_EXCEPTION = { file: "js/redpen.js", sha256: "a1789f354265d97c3e3319feecd5a5d4a18da0017126ff4d56856d998bd9ed3b" };
 
 const FUNCTIONS = [
   "ai-tutor", "analyze-study-history", "annotate-answer", "compare-concepts",
@@ -67,12 +71,17 @@ function check(name, fn) {
   }
 }
 
-check("보호 대상 파일 " + PROTECTED.length + "개가 " + BASE + "와 같다", () => {
-  const r = git(["diff", "--name-only", BASE, "--", ...PROTECTED]);
+check("보호 대상 파일 " + PROTECTED.length + "개가 " + BASE + "와 같다(" + REDPEN_EXCEPTION.file + "은 승인된 변경만 허용)", () => {
+  const r = git(["diff", "--name-only", BASE, "--", ...PROTECTED.filter((f) => f !== REDPEN_EXCEPTION.file)]);
   const changed = lines(r.out).map((f) => "변경됨: " + f);
   const tracked = new Set(lines(git(["ls-files", "--", ...PROTECTED]).out));
   const missing = PROTECTED.filter((f) => !tracked.has(f)).map((f) => "추적되지 않음: " + f);
-  return [...changed, ...missing];
+  // js/redpen.js: 기준 커밋 대비 diff 본문(첫 @@ 이후)이 승인된 것과 정확히 같을 때만 통과한다. 변경이 없어도 실패한다.
+  const d = git(["diff", "-U0", "--no-color", "--no-ext-diff", BASE, "--", REDPEN_EXCEPTION.file]).out.replace(/\r/g, "");
+  const body = d.slice(Math.max(0, d.indexOf("\n@@") + 1));
+  const got = createHash("sha256").update(body, "utf8").digest("hex");
+  const redpen = got === REDPEN_EXCEPTION.sha256 ? [] : ["승인되지 않은 " + REDPEN_EXCEPTION.file + " 변경(해시 " + got.slice(0, 12) + ")"];
+  return [...changed, ...missing, ...redpen];
 });
 
 check("서버리스 함수가 " + FUNCTIONS.length + "개이고 이름이 같다", () => {

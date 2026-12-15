@@ -98,6 +98,16 @@
     );
   }
 
+  /** 문제가 첨삭 한도를 넘으면 안내 문구를, 아니면 ""를 돌려준다(요구 30). 한도는 study-core LIMITS와 같은 값. */
+  function limitNotice(record) {
+    var c = window.CPLAStudyCore;
+    var lim = c && c.LIMITS && c.LIMITS.server && c.LIMITS.server.redpenClient;
+    var max = (lim && lim.questionChars) || 6000;
+    var len = String((record && record.question) || "").length;
+    if (len <= max) return "";
+    return "문제(공통 지문과 본문을 합친 길이)가 " + len.toLocaleString() + "자로 빨간펜 첨삭 한도(" + max.toLocaleString() + "자)를 넘어 이 답안은 첨삭을 제공하지 않습니다. 채점에는 전체 문제가 사용되었으며 채점과 결과는 정상입니다.";
+  }
+
   function buildPayload(record, pages) {
     var fb = gradingOf(record);
     var rc = fb.rubricCheck && typeof fb.rubricCheck === "object" ? fb.rubricCheck : {};
@@ -354,6 +364,8 @@
         "<span>빨간펜 선생님이 답안을 읽고 있습니다… (탭을 처음 열 때 한 번만 호출합니다)</span></div>"
       );
     }
+    var notice = limitNotice(state.record);
+    if (notice) return '<div class="rp-status rp-status-info"><span>' + esc(notice) + "</span></div>";
     if (state.error) {
       return (
         '<div class="rp-status rp-status-error"><span>' +
@@ -454,6 +466,7 @@
     var record = state.record;
     var pages = state.pages;
     if (!record || !pages) return;
+    if (limitNotice(record)) { render(); return; } // 요청 직전 단일 지점. 안내는 statusHtml()이 그린다.
     var token = ++state.token;
     state.inFlightKey = key;
     state.loading = true;

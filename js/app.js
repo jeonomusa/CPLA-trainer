@@ -1,4 +1,22 @@
     let db = { history: [], questions: [], flashcards: [], outlines: [], lastStudyDate: null, streak: 0, maxStreak: 0, studyLog: {} };
+
+    // 동기화 완료·실패·용량 초과 상태를 모든 화면의 헤더에 표시한다(§5.8, H8). '대기' 상태는 보안 트랙(9.4)에서 추가한다.
+    const SYNC_BADGE_STYLES = {
+      synced: ['bg-emerald-50 text-emerald-700 border border-emerald-200', '클라우드 동기화 완료'],
+      failed: ['bg-rose-50 text-rose-700 border border-rose-200', '클라우드 동기화 실패'],
+      too_large: ['bg-rose-50 text-rose-700 border border-rose-200', '저장 용량 초과 · 동기화 중단'],
+    };
+    function renderSyncStatusBadge(detail) {
+      const el = document.getElementById('header-sync-status');
+      if (!el) return;
+      const d = detail || (window.CPLACloudStatus || {});
+      const entry = SYNC_BADGE_STYLES[d.state];
+      if (!entry) { el.classList.add('hidden'); el.textContent = ''; return; }
+      el.className = 'shrink-0 text-[10px] font-bold px-3 py-1.5 rounded-full transition-colors ' + entry[0];
+      el.textContent = entry[1];
+      el.title = d.lastError ? String(d.lastError) : '';
+    }
+    window.addEventListener('cpla-cloud-status', (e) => renderSyncStatusBadge(e && e.detail));
     let editingFcId = null; let editingOutlineId = null; let editingExamId = null; let chartInstances = {};
 
     window.onload = () => {
@@ -18,8 +36,10 @@
       } catch(e) {}
       updateStreak(); renderDashboard();
       updateConvertInputUi();
+      startExamSessionRecoveryWatch();
     };
 
+    /** 저장 성공 여부를 반환한다(2B §2.1). 기존 호출부는 반환값을 무시해도 동작이 같다. */
     function saveDB() { 
       try { localStorage.setItem('nomusa_db_v4', JSON.stringify(db)); } catch(e) {
         // 저장 실패(용량 초과 등)를 조용히 넘기면 사용자가 데이터를 잃은 줄 모른다.
@@ -27,8 +47,10 @@
           ? window.CPLAStudyCore.describeLocalSaveError(e)
           : '이 기기에 저장하지 못했습니다. 기존 데이터는 그대로 두었습니다.';
         showMsg(msg);
+        return false;
       } 
       if (window.triggerCloudSave) window.triggerCloudSave(); 
+      return true;
     }
 
     /* 답안지 규격은 js/sheet-layout.js 한 곳에서만 관리한다(작성 화면 · 빨간펜 첨삭 답안지 공용). */
@@ -2489,7 +2511,11 @@
         </label>`).join('');
       const compose = adapter.composeForQuestion(q, round, examMaterialSelection(q));
       if (noteEl) {
-        noteEl.innerHTML = `${escapeHtml(adapter.noticeText())}<br><span class="${compose.exceeded ? 'text-rose-600 font-bold' : 'text-slate-400 font-bold'}">채점 자료 ${compose.length.toLocaleString()}자 / 한도 ${compose.limit.toLocaleString()}자${compose.exceeded ? ' — 초과: 자료를 끄거나 직접 줄여 주세요(자동 절단 안 함)' : ''}</span>`;
+        // 작업 2.24: 여러 문항 블록이 든 배점표를 현재 문항으로 확정하지 못하면 제외되고, 그 사유를 준비 화면에 보여 준다.
+        const multiWarn = compose.rubricExcluded
+          ? `<br><span class="text-rose-600 font-bold">⚠ ${escapeHtml(compose.blocked ? compose.message : '배점표 제외됨: ' + compose.rubricExcluded.reason)}</span>`
+          : (compose.rubricBlock ? `<br><span class="text-slate-500 font-bold">강사 배점표 ${compose.rubricBlock.blockCount}개 문항 블록 중 제${escapeHtml(String(compose.rubricBlock.questionNo))}문 블록만 적용됩니다.</span>` : '');
+        noteEl.innerHTML = `${escapeHtml(adapter.noticeText())}<br><span class="${compose.exceeded ? 'text-rose-600 font-bold' : 'text-slate-400 font-bold'}">채점 자료 ${compose.length.toLocaleString()}자 / 한도 ${compose.limit.toLocaleString()}자${compose.exceeded ? ' — 초과: 자료를 끄거나 직접 줄여 주세요(자동 절단 안 함)' : ''}</span>${multiWarn}`;
       }
       panel.classList.remove('hidden');
     }
@@ -2557,7 +2583,23 @@
     function saveExamEdit() {
       if(!editingExamId) return;
       const idx = db.questions.findIndex(x => String(x.id) === String(editingExamId));
-      if(idx > -1) { db.questions[idx].subject = document.getElementById('edit-exam-subject').value; db.questions[idx].question = document.getElementById('edit-exam-q').value.trim(); db.questions[idx].rubric = document.getElementById('edit-exam-rubric').value.trim(); saveDB(); }
+      if(idx > -1) {
+        let q = db.questions[idx];
+        q.subject = document.getElementById('edit-exam-subject').value;
+        const nextQuestion = document.getElementById('edit-exam-q').value.trim();
+        const nextRubric = document.getElementById('edit-exam-rubric').value.trim();
+        const CORE = window.CPLAStudyCore;
+        if (q.sourceMaterialId && CORE && CORE.markEdited) {
+          // 학습자료실에서 등록한 문항: 수정 내용을 문항에 반영하고(H5) 처음 수정할 때만 원문을 보존한다(§4.4).
+          q = CORE.markEdited(q, 'question', 'sourceOriginalQuestion', nextQuestion);
+          q = CORE.markEdited(q, 'rubric', 'sourceOriginalModelAnswer', nextRubric);
+          db.questions[idx] = q;
+        } else {
+          q.question = nextQuestion;
+          q.rubric = nextRubric;
+        }
+        saveDB();
+      }
       editingExamId = null; document.getElementById('exam-edit-form').classList.add('hidden'); renderExamList(); updateExamQList(); showMsg('문제가 성공적으로 수정되었습니다.');
     }
 
@@ -2628,6 +2670,16 @@
     }
 
     function startExam() {
+      // 보존된 임시 답안을 새 시험이 덮어쓰지 않게 한다(27.10). 복구 확인이 끝나고 처리(이어 풀기·삭제)된 뒤에만 시작한다.
+      if (!examRecoveryChecked) { showMsg('임시 답안을 확인하는 중입니다. 잠시 후 다시 시작해 주세요.'); return; }
+      if (examRecovery) { showMsg('이어서 풀 수 있는 임시 답안이 있습니다. 이어 풀거나 삭제한 뒤 새로 시작해 주세요.'); return; }
+      // 새로고침 뒤 복구한 저장 못한 결과가 남아 있으면 새 시험이 그 세션을 덮지 않게 한다(27.10).
+      if (pendingExamSave && pendingExamSave.recovered) { showMsg('저장하지 못한 채점 결과가 있습니다. 먼저 다시 저장하거나 내보내 주세요.'); renderExamPendingPanel(); return; }
+      if (examSession) {
+        showMsg('작성 중인 시험이 있어 시험 화면으로 돌아갑니다.');
+        document.getElementById('exam-setup').style.display = 'none'; document.getElementById('exam-room').style.display = 'block';
+        return;
+      }
       const sub = document.getElementById('exam-subject').value;
       const qText = document.getElementById('exam-direct-q').value.trim();
       const time = parseInt(document.getElementById('exam-time').value);
@@ -2679,11 +2731,34 @@
 
       if (!qText) { showMsg("문제를 입력해주세요."); return; }
 
-      if (examState.timer) clearInterval(examState.timer);
-      examState = { subject: sub, question: qText, rubric: combinedRubric, time: time, seconds: time * 60, totalPage: Math.floor(time / 5), currPage: 1, answers: {}, timer: null, uploadedRubricText: examState.uploadedRubricText, isSubmitting: false, sourceMaterialId: selQ && selQ.sourceMaterialId ? selQ.sourceMaterialId : null, sourceRoundId: selQ && selQ.sourceRoundId ? selQ.sourceRoundId : null, sourceQuestionId: id || null };
+      // 회차 공통 지문(작업 2.25): 응시 화면과 채점 요청이 같은 문자열을 쓰도록 여기서 한 번만 합성한다.
+      // 적용 문항을 확정할 수 없으면 확인을 받고, 확인 결과는 이번 응시에만 쓴다(회차 레코드에 저장하지 않음).
+      let finalQuestion = qText;
+      if (selQ && selQ.sourceMaterialId && window.CPLAStudyAdapter && window.CPLAStudyAdapter.composeQuestionText) {
+        const qRound = examRoundForQuestion(selQ);
+        let qc = window.CPLAStudyAdapter.composeQuestionText(selQ, qRound, qText, { questions: db.questions });
+        if (qc.needsConfirm) {
+          // [취소]는 시험을 시작하지 않는다. 아래 examState·세션·타이머 생성 전에 끝내므로 아무 상태도 바뀌지 않는다.
+          if (!window.confirm(window.CPLAStudyAdapter.commonConfirmMessage(qRound))) { showMsg('공통 지문 확인이 취소되어 시험을 시작하지 않았습니다.'); return; }
+          qc = window.CPLAStudyAdapter.composeQuestionText(selQ, qRound, qText, { questions: db.questions, confirmCommon: true });
+        }
+        if (qc.exceeded) { showMsg(qc.message); return; }
+        finalQuestion = qc.text;
+      }
 
-      document.getElementById('room-subject').textContent = sub;
-      document.getElementById('room-q-full').textContent = qText; document.getElementById('room-total-page').textContent = examState.totalPage;
+      if (examState.timer) clearInterval(examState.timer);
+      examState = { subject: sub, question: finalQuestion, rubric: combinedRubric, time: time, seconds: time * 60, totalPage: Math.floor(time / 5), currPage: 1, answers: {}, timer: null, uploadedRubricText: examState.uploadedRubricText, isSubmitting: false, sourceMaterialId: selQ && selQ.sourceMaterialId ? selQ.sourceMaterialId : null, sourceRoundId: selQ && selQ.sourceRoundId ? selQ.sourceRoundId : null, sourceQuestionId: id || null };
+
+      beginExamSession(selQ);
+      enterExamRoom(false);
+      // 배점표가 제외된 채 시작하면(모범답안·채점평만 사용) 시작 화면에서도 사유를 알린다.
+      if (libraryCompose && libraryCompose.rubricExcluded) showMsg('배점표 제외됨: ' + libraryCompose.rubricExcluded.reason);
+    }
+
+    /** 시험 화면을 열고 타이머를 돌린다. 새 시작과 임시 답안 복구가 함께 쓴다(expired: 복구 시 남은 시간이 0이면 자동 제출하지 않는다). */
+    function enterExamRoom(expired) {
+      document.getElementById('room-subject').textContent = examState.subject;
+      document.getElementById('room-q-full').textContent = examState.question; document.getElementById('room-total-page').textContent = examState.totalPage;
       document.getElementById('char-count').textContent = '0';
       document.getElementById('exam-setup').style.display = 'none'; document.getElementById('exam-room').style.display = 'block';
       document.getElementById('page-exam').classList.add('exam-running');
@@ -2693,6 +2768,7 @@
       try { toggleExamPassage(true); } catch (e) {}
       updateTimerDisplay();
       syncExamFullscreenButton();
+      if (expired) { showMsg('시험 시간이 이미 지났습니다. 작성한 답안은 그대로이며, 확인한 뒤 직접 제출해 주세요.'); return; }
       examState.timer = setInterval(() => {
         examState.seconds--; updateTimerDisplay();
         if (examState.seconds <= 0) { clearInterval(examState.timer); showMsg("⏰ 시간이 종료되었습니다! 자동 제출합니다."); performSubmitExam(); }
@@ -2733,6 +2809,7 @@
     function syncAnswerRowMeta(input) {
       const val = input.value;
       examState.answers[input.dataset.key] = val;
+      scheduleExamSessionSave();
       const ind = input.closest('.answer-row')?.querySelector('.char-indicator');
       if (ind) {
         ind.textContent = `${val.length}/${MAX_CHARS_PER_LINE}`;
@@ -2975,7 +3052,7 @@
 
     function changePage(dir) {
       const next = examState.currPage + dir;
-      if (next >= 1 && next <= examState.totalPage) { examState.currPage = next; renderAnswerSheet(); } else if (dir > 0) showMsg("마지막 페이지입니다."); else showMsg("첫 번째 페이지입니다.");
+      if (next >= 1 && next <= examState.totalPage) { examState.currPage = next; renderAnswerSheet(); saveExamSessionNow(); } else if (dir > 0) showMsg("마지막 페이지입니다."); else showMsg("첫 번째 페이지입니다.");
     }
 
     function submitExam(auto = false) {
@@ -2986,10 +3063,494 @@
       }
     }
 
-    const EXAM_DRAFT_KEY = 'cpla_draft_exam_answer';
+    /* ===== 응시 중 답안 자동 저장 (2B 보완, 작업 2.14) =====
+       규칙(세션 모양·복원 판단)은 js/exam-session.js 한 곳에 있고, 여기서는 저장소와 화면만 다룬다.
+       저장 키는 cpla_exam_session_v1:{uid|local} 하나이고, 공용 키 nomusa_db_v4와 cpla_draft_exam_answer는 건드리지 않는다.
+       저장은 localStorage(1차) → IndexedDB sessions 저장소의 예약 키(2차)이며, 둘 다 실패하면 '저장 실패'를 표시한다. */
+    const EXAM_SESSION = window.CPLAExamSession;
+    const EXAM_AUTOSAVE_DELAY_MS = 1000;
+    const EXAM_AUTOSAVE_PERIOD_MS = 30000;
+    let examSession = null;             // 진행 중인 세션(exam-session.js 형식). 기록 저장이 확인되면 null이 된다.
+    let examSessionUidPending = false;  // 시작 때 인증 확인 전이었으면 첫 저장 전에 uid를 확정한다.
+    let examSessionIdbMayExist = false; // IndexedDB에 이 세션의 사본이 있을 수 있는지(정리 대상 판단)
+    let examSaveTimer = null;
+    let examSavePeriodic = null;
+    let examSaveSeq = 0;                // 늦게 끝난 오래된 저장이 최신 표시를 덮지 않게 한다.
+    let examSaveState = 'idle';
+    let examRecovery = null;            // 이어 풀기·삭제를 기다리는 보존 세션 { session, notices, hashChecked, idbMayExist } 또는 { error }
+    let examRecoveryChecked = false;    // 복구 확인이 끝나기 전에는 새 시험을 시작하지 않는다.
 
-    /** 제출 직전 답안·문제·루브릭을 localStorage에 임시 저장(채점 성공 시 삭제) */
-    function saveExamDraft(fullAnswer) {
+    const examAuthChecked = () => window.currentUser !== undefined; // onAuthStateChanged 첫 결과가 나오면 null 또는 사용자
+    const examCurrentUid = () => (window.currentUser && window.currentUser.uid) || null;
+
+    /** 시작 시점 자료의 지문. 응시 때 쓰는 문제·모범답안·강사 자료가 바뀌었는지 비교하는 용도다. */
+    function examSourceFingerprint(q) {
+      if (!q) return null;
+      const round = examRoundForQuestion(q);
+      const rt = (v) => (v && typeof v === 'object' ? String(v.text || '') : String(v || ''));
+      return EXAM_SESSION.materialHash([
+        q.question, q.rubric, q.modelAnswer, q.instructorFeedback, q.gradingRubric,
+        round ? rt(round.instructorFeedback) : '', round ? rt(round.gradingRubric) : '', round ? round.commonText : '',
+      ]);
+    }
+
+    function setExamSaveStatus(state, detail) {
+      const el = document.getElementById('exam-save-status');
+      const labels = { saving: '임시 저장 중…', saved: '임시 저장됨', failed: '⚠ 임시 저장 실패' };
+      if (el) {
+        el.textContent = state === 'idle' ? '' : labels[state];
+        el.title = detail || '';
+        el.className = 'text-[10px] font-bold mt-0.5 ' + (state === 'failed' ? 'text-rose-600' : state === 'saving' ? 'text-slate-400' : 'text-emerald-600');
+      }
+      if (state === 'failed' && examSaveState !== 'failed') {
+        showMsg('답안을 임시 저장하지 못했습니다. 작성 내용은 화면에 그대로 있습니다. 저장 공간을 확인해 주세요.');
+      }
+      examSaveState = state;
+    }
+
+    /** 1차 localStorage, 실패하면 2차 IndexedDB. 실패 사유는 반환값에 담아 호출부가 표시한다. */
+    function writeExamSessionLayers(uid, raw, savedAt, verify) {
+      // 쓰기·확인 규칙은 exam-session.js(writeSessionLayers)에 있다. verify: 채점 결과(pendingResult)를 쓸 때는 쓴 값을 다시 읽어 확인한다.
+      return EXAM_SESSION.writeSessionLayers({ localStorage, store: window.CPLAStudyStore }, uid, raw, savedAt, verify);
+    }
+
+    /** 시작 때 인증 확인 전이었던 세션의 uid를 확정한다. 아직 확인 전이면 false. */
+    function resolveExamSessionUid() {
+      if (!examSession) return false;
+      if (!examSessionUidPending) return true;
+      if (!examAuthChecked()) return false;
+      examSession.uid = examCurrentUid();
+      examSessionUidPending = false;
+      return true;
+    }
+
+    async function saveExamSessionNow() {
+      clearTimeout(examSaveTimer); examSaveTimer = null;
+      if (!examSession) return;
+      if (!resolveExamSessionUid()) {
+        // 로그인 확인 전에는 어느 계정의 키에 쓸지 알 수 없다. 확인되면 쓰고, 오래 걸리면 실패로 표시한다.
+        if (Date.now() - examSession.startedAt > 10000) {
+          setExamSaveStatus('failed', '로그인 상태를 확인하지 못해 임시 저장하지 않았습니다.');
+          notePendingPersist({ ok: false, errors: [new Error('로그인 상태를 확인하지 못했습니다.')] });
+        } else setExamSaveStatus('saving', '로그인 상태 확인 중');
+        examSaveTimer = setTimeout(saveExamSessionNow, 500);
+        return;
+      }
+      const seq = ++examSaveSeq;
+      const item = examSession.items[0];
+      // 채점이 끝난 뒤에는 답안이 확정돼 있다. 화면 상태(복구 직후엔 비어 있음)로 덮어쓰지 않는다.
+      if (!examSession.pendingResult) {
+        item.answers = { ...examState.answers };
+        item.currPage = examState.currPage;
+      }
+      const uid = examSession.uid;
+      const savedAt = Date.now();
+      let raw;
+      try { raw = EXAM_SESSION.serializeSession(examSession, savedAt); } catch (e) {
+        setExamSaveStatus('failed', String(e && e.message || e));
+        notePendingPersist({ ok: false, errors: [e] });
+        return;
+      }
+      setExamSaveStatus('saving');
+      const res = await writeExamSessionLayers(uid, raw, savedAt, !!examSession.pendingResult);
+      if (seq !== examSaveSeq || !examSession) return;
+      notePendingPersist(res);
+      if (res.ok) {
+        if (res.layer === 'indexedDB') examSessionIdbMayExist = true;
+        const t = new Date(savedAt);
+        setExamSaveStatus('saved', (res.layer === 'indexedDB' ? '보조 저장소(IndexedDB)에 저장 · ' : '') + t.toLocaleTimeString('ko-KR'));
+      } else {
+        setExamSaveStatus('failed', res.errors.filter(Boolean).map(e => (e && (e.name ? e.name + ': ' : '') + (e.message || ''))).join(' / '));
+      }
+    }
+
+    function scheduleExamSessionSave() {
+      if (!examSession) return;
+      clearTimeout(examSaveTimer);
+      examSaveTimer = setTimeout(saveExamSessionNow, EXAM_AUTOSAVE_DELAY_MS);
+    }
+
+    function startExamSessionAutosave() {
+      clearInterval(examSavePeriodic);
+      examSavePeriodic = setInterval(() => { if (examSession) saveExamSessionNow(); }, EXAM_AUTOSAVE_PERIOD_MS);
+    }
+
+    function stopExamSessionAutosave() {
+      clearTimeout(examSaveTimer); examSaveTimer = null;
+      clearInterval(examSavePeriodic); examSavePeriodic = null;
+    }
+
+    // 화면이 숨겨지거나 페이지를 떠날 때: localStorage 쓰기는 동기라 이 시점에도 끝난다.
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') saveExamSessionNow(); });
+    window.addEventListener('pagehide', () => { saveExamSessionNow(); });
+
+    /** 시험 시작 시점의 문제·채점 자료·자료 지문·시험 시간을 세션으로 보존하고 자동 저장을 시작한다. */
+    function beginExamSession(selQ) {
+      stopExamSessionAutosave();
+      const authKnown = examAuthChecked();
+      examSession = EXAM_SESSION.createSession({
+        uid: authKnown ? examCurrentUid() : null,
+        startedAt: Date.now(),
+        totalSeconds: examState.seconds,
+        items: [{
+          subject: examState.subject,
+          question: examState.question,
+          rubric: examState.rubric,
+          time: examState.time,
+          scope: { sourceMaterialId: examState.sourceMaterialId, sourceRoundId: examState.sourceRoundId, sourceQuestionId: examState.sourceQuestionId },
+          materialHash: selQ ? examSourceFingerprint(selQ) : null,
+          answers: {},
+          currPage: 1,
+          totalPage: examState.totalPage,
+        }],
+      });
+      examSessionUidPending = !authKnown;
+      examSessionIdbMayExist = false;
+      startExamSessionAutosave();
+      saveExamSessionNow();
+    }
+
+    async function removeExamSessionLayers(uid, tryIdb) {
+      const errors = [];
+      try { localStorage.removeItem(EXAM_SESSION.draftKey(uid)); } catch (e) { errors.push(e); }
+      if (tryIdb && window.CPLAStudyStore) {
+        try { await window.CPLAStudyStore.clearSession(uid || 'local', EXAM_SESSION.IDB_KEY); } catch (e) { errors.push(e); }
+      }
+      return errors;
+    }
+
+    /** 기록 저장이 saveDB() === true 로 확인된 뒤에만 호출한다(27.8). 정리하지 못하면 알린다. */
+    async function clearExamSessionAfterRecorded() {
+      if (!examSession) return;
+      const uid = examSession.uid;
+      const wrote = !examSessionUidPending;
+      const tryIdb = examSessionIdbMayExist;
+      stopExamSessionAutosave();
+      examSession = null; examSessionUidPending = false; examSessionIdbMayExist = false; examSaveSeq++;
+      setExamSaveStatus('idle');
+      if (!wrote) return; // 인증 확인 전이라 한 번도 쓰지 못했다.
+      const errors = await removeExamSessionLayers(uid, tryIdb);
+      if (errors.length) showMsg('결과는 저장됐지만 임시 답안을 정리하지 못했습니다. 다음에 열면 이어 풀기 안내가 나올 수 있습니다.');
+    }
+
+    // ---- 복구 ----
+
+    /** 인증 첫 결과(와 로그인 계정이면 첫 동기화)를 기다린 뒤 보존 세션을 확인한다. 그 전에는 어떤 키도 읽지 않는다. */
+    function startExamSessionRecoveryWatch() {
+      const t0 = Date.now();
+      const iv = setInterval(() => {
+        const authed = examAuthChecked();
+        const synced = authed && (!window.currentUser || window.isFirstSyncDone === true);
+        const waited = Date.now() - t0;
+        if (synced || (authed && waited > 6000) || waited > 10000) {
+          clearInterval(iv);
+          offerExamSessionRecovery(authed, synced);
+        }
+      }, 250);
+    }
+
+    async function readExamSessionCandidates(uid) {
+      const candidates = [];
+      try { candidates.push({ layer: 'localStorage', raw: localStorage.getItem(EXAM_SESSION.draftKey(uid)) }); } catch (e) { console.warn('임시 답안(localStorage)을 읽지 못했습니다:', e); }
+      if (window.CPLAStudyStore) {
+        try {
+          const rec = await window.CPLAStudyStore.getSession(uid || 'local', EXAM_SESSION.IDB_KEY);
+          if (rec && rec.raw) candidates.push({ layer: 'indexedDB', raw: rec.raw });
+        } catch (e) { console.warn('임시 답안(IndexedDB)을 읽지 못했습니다:', e); }
+      }
+      return candidates;
+    }
+
+    async function offerExamSessionRecovery(authed, synced) {
+      try {
+        if (!authed) {
+          showMsg('로그인 상태를 확인하지 못해 임시 답안 복구를 보류했습니다. 이 상태에서는 새 답안도 임시 저장되지 않을 수 있습니다.');
+          return;
+        }
+        if (examSession) return;
+        const uid = examCurrentUid();
+        const candidates = await readExamSessionCandidates(uid);
+        // 로그인 계정이 첫 동기화 전이면 db.questions가 다른 계정의 것일 수 있어 자료 비교를 하지 않는다(알림에 표시).
+        const hashCheckable = !window.currentUser || synced;
+        const res = EXAM_SESSION.restoreBest(candidates, {
+          uid,
+          authChecked: true,
+          now: Date.now(),
+          currentHashOf: hashCheckable
+            ? (item) => examSourceFingerprint((db.questions || []).find(x => String(x.id) === String(item.scope.sourceQuestionId)))
+            : undefined,
+        });
+        const idbMayExist = candidates.some(c => c.layer === 'indexedDB');
+        if (res.ok) {
+          examRecovery = { session: res.session, notices: res.notices, hashChecked: hashCheckable, idbMayExist, remainingSeconds: res.remainingSeconds, layer: res.layer };
+        } else if (res.reason !== 'empty' && res.reason !== 'auth_unchecked') {
+          // 읽을 수 없는 세션도 자동으로 지우지 않는다. 사용자가 삭제하기 전까지 새 시험 시작을 막는다.
+          examRecovery = { error: res.reason, uid, idbMayExist };
+        }
+        if (examRecovery) {
+          renderExamSessionBanner();
+          if (examRecovery.session) {
+            const pend = EXAM_SESSION.planRecoveryScreen(examRecovery.session) === 'pending_result';
+            customConfirm(examSessionRecoveryMessage(examRecovery) + (pend ? '\n\n보존된 채점 결과를 열까요? (나중에 모의고사 화면에서도 열 수 있습니다.)' : '\n\n이어서 풀까요? (나중에 모의고사 화면에서도 이어 풀 수 있습니다.)'), () => { navigate('exam'); resumeExamSession(); });
+          }
+        }
+      } catch (e) {
+        console.error('임시 답안 복구 확인 실패:', e);
+        showMsg('임시 답안을 확인하지 못했습니다. 저장된 답안은 지우지 않았습니다.');
+      } finally {
+        examRecoveryChecked = true;
+      }
+    }
+
+    function examSessionRecoveryMessage(rec) {
+      if (rec.error) {
+        return '이 기기에 저장된 임시 답안을 읽을 수 없습니다(' + escapeHtml(rec.error) + '). 자동으로 지우지 않았습니다. 삭제하면 새 시험을 시작할 수 있습니다.';
+      }
+      if (EXAM_SESSION.planRecoveryScreen(rec.session) === 'pending_result') {
+        const r = rec.session.pendingResult.record;
+        return [
+          '채점은 끝났지만 기록에 저장하지 못한 결과가 있습니다.',
+          `${escapeHtml(r.subject || '')} · ${typeof r.score === 'number' ? r.score + '점' : '점수 미확정'} · 보존 ${new Date(rec.session.savedAt).toLocaleString('ko-KR')}`,
+          'AI 채점은 다시 하지 않고, 보존된 결과(시험 시작 당시의 문제·채점 자료 포함)를 그대로 저장할 수 있습니다.',
+        ].join('\n');
+      }
+      const it = rec.session.items[0];
+      const chars = Object.values(it.answers).join('').length;
+      const left = rec.remainingSeconds;
+      const lines = [
+        '작성 중이던 답안이 있습니다.',
+        `${escapeHtml(it.subject)} · ${chars.toLocaleString()}자 · 저장 ${new Date(rec.session.savedAt).toLocaleString('ko-KR')}`,
+        left > 0 ? `남은 시험 시간 ${Math.floor(left / 60)}분 ${left % 60}초` : '시험 시간이 이미 지났습니다.',
+        '문제와 채점 자료는 시험을 시작할 때 저장해 둔 내용을 씁니다.',
+      ];
+      if (rec.notices.some(n => n.code === 'material_changed')) lines.push('⚠ 시작 이후 학습자료실의 이 문항 자료가 바뀌었습니다. 이어 풀어도 시작 당시 자료로 채점합니다.');
+      if (rec.notices.some(n => n.code === 'material_missing')) lines.push('⚠ 원본 문항이 삭제되었습니다. 보존된 문제와 채점 자료로 이어 풀 수 있습니다.');
+      if (rec.notices.some(n => n.code === 'pending_result_invalid')) lines.push('⚠ 보존된 채점 결과를 읽을 수 없습니다. 자동으로 지우지 않았습니다. 답안은 이어 풀 수 있지만, 이어 풀면 이 보존본이 새 임시 저장으로 바뀝니다.');
+      if (!rec.hashChecked && it.scope.sourceQuestionId) lines.push('자료 버전은 클라우드 동기화 전이라 비교하지 못했습니다.');
+      return lines.join('\n');
+    }
+
+    function renderExamSessionBanner() {
+      const box = document.getElementById('exam-session-recover');
+      const textEl = document.getElementById('exam-session-recover-text');
+      const resumeBtn = document.getElementById('exam-session-resume-btn');
+      if (!box || !textEl) return;
+      if (!examRecovery) { box.classList.add('hidden'); textEl.textContent = ''; return; }
+      textEl.innerHTML = examSessionRecoveryMessage(examRecovery).replace(/\n/g, '<br>');
+      if (resumeBtn) {
+        resumeBtn.classList.toggle('hidden', !examRecovery.session);
+        resumeBtn.textContent = examRecovery.session && EXAM_SESSION.planRecoveryScreen(examRecovery.session) === 'pending_result' ? '저장 못한 결과 열기' : '이어서 풀기';
+      }
+      box.classList.remove('hidden');
+    }
+
+    /** 보존된 스냅샷(문제·채점 자료·시험 시간)으로 시험을 다시 연다. 현재 db.questions의 다른 버전은 쓰지 않는다. */
+    function resumeExamSession() {
+      const rec = examRecovery;
+      if (!rec || !rec.session) return;
+      const s = rec.session;
+      if (EXAM_SESSION.planRecoveryScreen(s) === 'pending_result') { showExamPendingResult(rec); return; }
+      const it = s.items[0];
+      const seconds = EXAM_SESSION.secondsLeft(s.timer, Date.now());
+      if (examState.timer) clearInterval(examState.timer);
+      examState = {
+        subject: it.subject, question: it.question, rubric: it.rubric, time: it.time, seconds,
+        totalPage: it.totalPage, currPage: Math.min(it.currPage, it.totalPage), answers: { ...it.answers }, timer: null,
+        uploadedRubricText: '', isSubmitting: false,
+        sourceMaterialId: it.scope.sourceMaterialId, sourceRoundId: it.scope.sourceRoundId, sourceQuestionId: it.scope.sourceQuestionId,
+      };
+      examSession = s;
+      examSessionUidPending = false;
+      examSessionIdbMayExist = rec.idbMayExist;
+      examRecovery = null;
+      renderExamSessionBanner();
+      startExamSessionAutosave();
+      enterExamRoom(seconds <= 0);
+      setExamSaveStatus('saved', '이어 풀기로 복구됨');
+    }
+    window.resumeExamSession = resumeExamSession;
+
+    /** 채점은 끝났지만 기록에 저장되지 않은 결과를 연다. 답안 입력 화면이 아니라 보존된 결과와 '다시 저장'을 보여 준다. */
+    function showExamPendingResult(rec) {
+      const s = rec.session;
+      const record = s.pendingResult.record;
+      pendingExamSave = { record, fullAnswer: String(record.fullAnswer || ''), persist: { state: 'ok', layer: rec.layer }, recovered: true };
+      examSession = s; // 저장이 확인되면 clearExamSessionAfterRecorded가 이 세션을 정리한다. 자동 저장은 켜지 않는다.
+      examSessionUidPending = false;
+      examSessionIdbMayExist = rec.idbMayExist;
+      examRecovery = null;
+      renderExamSessionBanner();
+      document.getElementById('exam-room').style.display = 'none';
+      document.getElementById('exam-setup').style.display = 'block';
+      renderExamPendingPanel();
+    }
+
+    function discardExamSession() {
+      const rec = examRecovery;
+      if (!rec) return;
+      const pend = rec.session && EXAM_SESSION.planRecoveryScreen(rec.session) === 'pending_result';
+      customConfirm(pend
+        ? '채점은 끝났지만 기록에 저장되지 않은 결과를 삭제합니다. 되돌릴 수 없고 AI 채점을 다시 받아야 합니다. 먼저 「저장 못한 결과 열기」에서 내보내기를 권장합니다. 삭제할까요?'
+        : '저장된 임시 답안을 삭제합니다. 되돌릴 수 없습니다. 삭제할까요?', async () => {
+        const errors = await removeExamSessionLayers(rec.session ? rec.session.uid : rec.uid, rec.idbMayExist);
+        if (errors.length) { showMsg('임시 답안을 삭제하지 못했습니다. 저장 공간 접근을 확인해 주세요.'); return; }
+        examRecovery = null;
+        renderExamSessionBanner();
+        showMsg('임시 답안을 삭제했습니다.');
+      });
+    }
+    window.discardExamSession = discardExamSession;
+
+    const EXAM_DRAFT_KEY = 'cpla_draft_exam_answer';
+    // 채점은 성공했으나 기기 저장이 실패해 다시 저장을 기다리는 결과(14.9, 27.9). 해소 전에는 재제출을 막는다.
+    // { record, fullAnswer, persist:{state:'writing'|'ok'|'failed', layer?, errors?}, recovered? }. record는 시험 시작 시점의 문제·rubric을 그대로 담는다.
+    // 같은 내용이 세션(pendingResult)에도 쓰이며, 새로고침 뒤에는 세션에서 이 변수가 다시 채워진다(recovered: true).
+    let pendingExamSave = null;
+    // 방금 저장한 결과의 클라우드 동기화 표시용. cloud는 saveDB() 직전에 'pending'으로 시작해 cpla-cloud-status 이벤트로만 바뀐다.
+    let examSaveIndicator = null; // { recordId, cloud }
+
+    function trackExamCloudStart(record) { examSaveIndicator = { recordId: record.id, cloud: 'pending' }; }
+
+    /** 결과 화면의 "이 기기에 저장됨"과 "클라우드 동기화" 표시. 방금 저장한 그 기록을 보고 있을 때만 보인다. */
+    function renderExamResultSaveStatus() {
+      const el = document.getElementById('res-save-status');
+      if (!el) return;
+      const show = examSaveIndicator && lastExamResultRecord && String(lastExamResultRecord.id) === String(examSaveIndicator.recordId);
+      if (!show) { el.classList.add('hidden'); el.innerHTML = ''; return; }
+      const st = EXAM_SESSION.describeSaveStatus({ deviceSaved: true, loggedIn: !!window.currentUser, cloudState: examSaveIndicator.cloud });
+      const tone = (s) => s === 'synced' ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : s === 'failed' ? 'bg-rose-50 text-rose-700 border-rose-200' : 'bg-slate-50 text-slate-600 border-slate-200';
+      el.innerHTML =
+        `<span class="inline-flex items-center px-2.5 py-1 rounded-full border text-[11px] font-bold bg-emerald-50 text-emerald-700 border-emerald-200">${escapeHtml(st.device.text)}</span>` +
+        `<span class="inline-flex items-center px-2.5 py-1 rounded-full border text-[11px] font-bold ${tone(st.cloud.state)}">${escapeHtml(st.cloud.text)}</span>`;
+      el.classList.remove('hidden');
+    }
+    window.addEventListener('cpla-cloud-status', (e) => {
+      const state = e && e.detail && e.detail.state;
+      if (examSaveIndicator && (state === 'synced' || state === 'failed' || state === 'too_large')) {
+        examSaveIndicator.cloud = state;
+        renderExamResultSaveStatus();
+      }
+    });
+
+    // firebase.js는 계정이 바뀌어도 isFirstSyncDone을 되돌리지 않는다(2C 전). 이 페이지에서 계정이 바뀐 적이 있으면
+    // 그 값을 믿을 수 없으므로 새로고침 전에는 보존 결과를 db.history에 저장하지 않는다.
+    let examLastSeenUid; // undefined: 인증 첫 결과 전
+    let examAccountChanged = false;
+    function noteExamAccount() {
+      if (!examAuthChecked()) return;
+      const uid = examCurrentUid();
+      if (examLastSeenUid !== undefined && uid !== examLastSeenUid) examAccountChanged = true;
+      examLastSeenUid = uid;
+    }
+    window.addEventListener('cpla-cloud-status', noteExamAccount);
+
+    /** 보존된 결과를 지금 db.history에 저장해도 되는지(계정·동기화·중복) 판단하는 입력. 판단 규칙은 exam-session.js 한 곳에 있다. */
+    function examResaveCtx() {
+      resolveExamSessionUid();
+      noteExamAccount();
+      return {
+        uid: examCurrentUid(),
+        authChecked: examAuthChecked() && !examSessionUidPending,
+        sessionUid: examSession ? examSession.uid : undefined,
+        isFirstSyncDone: window.isFirstSyncDone === true,
+        accountChanged: examAccountChanged,
+      };
+    }
+    function examResavePlan() {
+      return EXAM_SESSION.planResave({ ...examResaveCtx(), history: db.history, recordId: pendingExamSave ? pendingExamSave.record.id : null });
+    }
+
+    function examPersistText() {
+      const p = pendingExamSave && pendingExamSave.persist;
+      if (!p || p.state === 'writing') return '채점 결과를 임시 보존하는 중입니다…';
+      if (p.state === 'ok') return '채점 결과를 ' + (p.layer === 'indexedDB' ? '보조 저장소(IndexedDB)' : '임시 저장소(localStorage)') + '에 보존했습니다. 새로고침해도 다시 열 수 있습니다.';
+      return '⚠ 임시 보존에 실패했습니다(저장 공간 부족 등). 이 화면을 닫으면 결과를 잃을 수 있으니 먼저 「결과 내보내기」로 파일에 보관하세요.';
+    }
+
+    const EXAM_EXPORT_BTN_BASE = 'inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-[11px] font-extrabold active:scale-95 ';
+    const examExportBtnClass = () => EXAM_EXPORT_BTN_BASE + (pendingExamSave && pendingExamSave.persist && pendingExamSave.persist.state === 'failed'
+      ? 'bg-slate-900 hover:bg-slate-800 text-white'
+      : 'bg-white border border-slate-300 text-slate-700');
+
+    /** 저장하지 못한 결과 화면의 "이 기기에 저장되지 않음 · 클라우드 동기화 …" 한 줄(기기 저장과 클라우드를 따로 보여 준다). */
+    function examSaveStatusLine() {
+      const st = EXAM_SESSION.describeSaveStatus({ deviceSaved: false, loggedIn: !!window.currentUser });
+      return st.device.text + ' · ' + st.cloud.text;
+    }
+
+    /** 임시 보존 상태가 바뀌면 화면의 문구·내보내기 버튼 강조를 갱신한다. */
+    function refreshExamPendingUi() {
+      const txt = examPersistText();
+      document.querySelectorAll('[data-exam-persist]').forEach((el) => { el.textContent = txt; });
+      document.querySelectorAll('[data-exam-export]').forEach((el) => { el.className = examExportBtnClass(); });
+      renderExamPendingPanel();
+    }
+
+    /** 두 저장 계층 쓰기 결과를 pendingExamSave에 반영한다(saveExamSessionNow가 호출). pendingResult가 든 쓰기만 해당한다. */
+    function notePendingPersist(res) {
+      if (!pendingExamSave || !examSession || !examSession.pendingResult) return;
+      pendingExamSave.persist = res.ok ? { state: 'ok', layer: res.layer } : { state: 'failed', errors: res.errors };
+      refreshExamPendingUi();
+    }
+
+    /** 채점 결과를 세션의 pendingResult로 넣어 localStorage → IndexedDB 순으로 쓴다. 결과는 notePendingPersist로 반영된다. */
+    function persistExamPendingResult() {
+      const pe = pendingExamSave;
+      if (!pe) return;
+      if (!examSession) { pe.persist = { state: 'failed', errors: [new Error('응시 세션이 없습니다.')] }; refreshExamPendingUi(); return; }
+      try {
+        // 채점한 시점의 답안으로 맞춘다(인증 확인 대기로 마지막 자동 저장이 늦어졌어도 세션의 답안이 오래된 값이 되지 않게).
+        if (pe.record.answerLines && examSession.items[0]) examSession.items[0].answers = { ...pe.record.answerLines };
+        examSession.pendingResult = EXAM_SESSION.makePendingResult(pe.record, Date.now());
+      } catch (e) { pe.persist = { state: 'failed', errors: [e] }; refreshExamPendingUi(); return; }
+      return saveExamSessionNow();
+    }
+
+    /** 내보내기: 메모리의 결과를 JSON 파일로 내려받는다. 저장소 쓰기 성공 여부와 무관하게 항상 동작한다. */
+    function exportExamPendingResult() {
+      if (!pendingExamSave) { showMsg('내보낼 결과가 없습니다.'); return; }
+      try {
+        const payload = EXAM_SESSION.buildExportPayload({
+          uid: examSession ? examSession.uid : examCurrentUid(), savedAt: Date.now(), record: pendingExamSave.record, answers: examState.answers,
+        });
+        const url = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' }));
+        const a = document.createElement('a');
+        a.href = url; a.download = EXAM_SESSION.exportFileName(payload);
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        showMsg('결과를 파일로 내보냈습니다. 파일을 안전한 곳에 보관해 주세요.');
+      } catch (e) { showMsg('내보내기에 실패했습니다: ' + String((e && e.message) || e)); }
+    }
+    window.exportExamPendingResult = exportExamPendingResult;
+
+    /** 새로고침 뒤 복구한 보존 결과 화면(시험 설정 화면 안). 저장 조건이 안 맞으면 이유와 내보내기만 보여 준다. */
+    function renderExamPendingPanel() {
+      const box = document.getElementById('exam-pending-panel');
+      if (!box) return;
+      if (!pendingExamSave || !pendingExamSave.recovered) { box.classList.add('hidden'); box.innerHTML = ''; return; }
+      const r = pendingExamSave.record;
+      const plan = examResavePlan();
+      const score = typeof r.score === 'number' ? r.score + '점' : '점수 미확정';
+      const q = String(r.question || '').replace(/\s+/g, ' ').slice(0, 60);
+      const note = plan.action === 'blocked' ? plan.message
+        : plan.action === 'already_saved' ? '이 결과는 이미 기록에 있습니다. 「다시 저장」을 누르면 기기 저장을 확인하고 임시 보존을 정리합니다.'
+        : 'AI 채점은 다시 하지 않고, 보존된 결과만 기록에 저장합니다.';
+      box.innerHTML =
+        `<p class="text-[12px] md:text-[13px] font-extrabold text-rose-800">채점은 끝났지만 기록에 저장되지 않은 결과가 있습니다.</p>` +
+        `<p class="text-[11px] md:text-xs text-slate-700 mt-1">${escapeHtml(r.subject || '')} · ${escapeHtml(score)} · ${escapeHtml(q)}</p>` +
+        `<p class="text-[11px] text-slate-600 mt-1">${escapeHtml(examSaveStatusLine())}</p>` +
+        `<p class="text-[11px] ${plan.action === 'blocked' ? 'text-rose-700 font-bold' : 'text-slate-600'} mt-1">${escapeHtml(note)}</p>` +
+        `<p data-exam-persist class="text-[11px] text-slate-600 mt-1">${escapeHtml(examPersistText())}</p>` +
+        `<div class="mt-2 flex flex-wrap gap-2">` +
+        // 저장 조건이 안 맞으면 누를 때 이유를 다시 알리고, 조건(동기화 완료 등)이 충족되면 저장한다.
+        `<button type="button" onclick="retryExamSubmitSave()" class="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-extrabold active:scale-95"><i class="ri-refresh-line"></i>다시 저장</button>` +
+        `<button type="button" data-exam-export onclick="exportExamPendingResult()" class="${examExportBtnClass()}"><i class="ri-download-2-line"></i>결과 내보내기(JSON)</button>` +
+        `</div>`;
+      box.classList.remove('hidden');
+    }
+
+    /** 제출 직전 답안·문제·루브릭을 localStorage에 임시 저장(채점 성공 시 삭제). pendingResult는 저장 실패 시 함께 보존한다. */
+    function saveExamDraft(fullAnswer, pendingResult) {
       try {
         localStorage.setItem(EXAM_DRAFT_KEY, JSON.stringify({
           savedAt: Date.now(),
@@ -2998,6 +3559,7 @@
           rubric: examState.rubric,
           answers: examState.answers || {},
           fullAnswer: String(fullAnswer || ''),
+          pendingResult: pendingResult || null,
         }));
       } catch (e) {}
     }
@@ -3006,13 +3568,42 @@
       try { localStorage.removeItem(EXAM_DRAFT_KEY); } catch (e) {}
     }
 
+    /** 저장 실패로 보존된 채점 결과를 다시 저장한다. 성공하면 결과 화면으로, 실패하면 그대로 둔다(27.9, 27.10). */
+    function retryExamSubmitSave() {
+      if (!pendingExamSave) { performSubmitExam(); return; }
+      // 이 경로는 gradeAnswerViaServer를 부르지 않는다. 보존된 record를 history에 넣고 saveDB()만 한다.
+      const { record } = pendingExamSave;
+      // 계정·동기화·중복 판단과 push·롤백은 EXAM_SESSION.resavePending 한 곳에 있다. already_saved: 같은 id가 있으면 다시 넣지 않는다.
+      const res = EXAM_SESSION.resavePending({
+        ctx: examResaveCtx(),
+        history: db.history,
+        record,
+        saveDB: () => { trackExamCloudStart(record); return saveDB(); }, // saveDB()가 클라우드 저장을 시작하기 전에 '대기'로 맞춘다.
+      });
+      if (res.status === 'blocked') { showMsg(res.message); refreshExamPendingUi(); return; }
+      if (res.status === 'failed') {
+        examSaveIndicator = null;
+        showMsg('여전히 저장하지 못했습니다. 기존 데이터와 보존된 결과는 그대로입니다.');
+        return;
+      }
+      pendingExamSave = null;
+      clearExamDraft();
+      clearExamSessionAfterRecorded(); // 위에서 saveDB() === true 를 확인했다.
+      removeExamSubmitError();
+      renderExamPendingPanel();
+      document.getElementById('exam-room').style.display = 'none';
+      document.getElementById('exam-setup').style.display = 'block';
+      renderExamResult(record);
+    }
+    window.retryExamSubmitSave = retryExamSubmitSave;
+
     function removeExamSubmitError() {
       const el = document.getElementById('exam-submit-error');
       if (el) el.remove();
     }
 
-    /** 채점 실패 시 시험 화면 안에 남는 안내(사라지지 않고 바로 재제출 가능) */
-    function showExamSubmitError(msg) {
+    /** 채점·저장 실패 시 시험 화면 안에 남는 안내(사라지지 않고 바로 재시도 가능). retryLabel이 있으면 저장만 재시도한다. */
+    function showExamSubmitError(msg, retryLabel) {
       const room = document.getElementById('exam-room');
       if (!room) return;
       removeExamSubmitError();
@@ -3020,12 +3611,34 @@
       box.id = 'exam-submit-error';
       box.className = 'mx-3 md:mx-auto mt-3 max-w-3xl rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-left';
       box.innerHTML = `<p class="text-[12px] md:text-[13px] font-bold text-rose-800 whitespace-pre-wrap">${escapeHtml(msg)}</p>` +
-        `<p class="text-[11px] text-rose-700 mt-1">작성하신 답안은 그대로 남아 있습니다. 위 메시지를 확인한 뒤 바로 다시 제출할 수 있습니다.</p>` +
-        `<button type="button" onclick="performSubmitExam()" class="mt-2 inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-extrabold active:scale-95"><i class="ri-refresh-line"></i>다시 제출</button>`;
+        `<p class="text-[11px] text-rose-700 mt-1">작성하신 답안${retryLabel ? '과 채점 결과는' : '은'} 그대로 남아 있습니다. 위 메시지를 확인한 뒤 바로 다시 ${retryLabel ? '저장' : '제출'}할 수 있습니다.</p>` +
+        (retryLabel ? `<p class="text-[11px] text-slate-600 mt-1">${escapeHtml(examSaveStatusLine())}</p>` : '') +
+        (retryLabel ? `<p data-exam-persist class="text-[11px] text-slate-700 mt-1">${escapeHtml(examPersistText())}</p>` : '') +
+        `<div class="mt-2 flex flex-wrap gap-2">` +
+        `<button type="button" onclick="retryExamSubmitSave()" class="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-extrabold active:scale-95"><i class="ri-refresh-line"></i>${retryLabel || '다시 제출'}</button>` +
+        // 두 저장 계층이 실패해도 메모리에 결과가 있는 동안은 항상 내보낼 수 있다.
+        (retryLabel ? `<button type="button" data-exam-export onclick="exportExamPendingResult()" class="${examExportBtnClass()}"><i class="ri-download-2-line"></i>결과 내보내기(JSON)</button>` : '') +
+        `</div>`;
       room.insertBefore(box, room.firstChild);
     }
 
     async function performSubmitExam() {
+      // 저장하지 못한 채점 결과가 남아 있으면 먼저 그것부터 해소한다(새 채점이 이전 결과를 덮지 않게).
+      if (pendingExamSave) {
+        showMsg('저장하지 못한 채점 결과가 있습니다. 먼저 다시 저장해 주세요.');
+        if (pendingExamSave.recovered) { renderExamPendingPanel(); return; } // 새로고침 뒤 복구한 결과는 설정 화면의 복구 영역에 있다.
+        document.getElementById('exam-setup').style.display = 'none';
+        document.getElementById('exam-room').style.display = 'block';
+        showExamSubmitError('채점은 완료됐지만 이 기기에 결과를 저장하지 못했습니다.', '다시 저장');
+        return;
+      }
+      // 저장 전 용량 점검(§4.2, §5.12): 이미 한도를 넘었으면 채점 요청 전에 막는다(비용 낭비 방지).
+      // 응시 시작 화면까지 막지는 않는다 — 정답을 이미 작성한 상태에서 결과를 막으면 작성 내용을 잃을 위험이 더 크다.
+      const capCheck = window.CPLAStudyCore && window.CPLAStudyCore.checkCapacityFull ? window.CPLAStudyCore.checkCapacityFull(db, []) : null;
+      if (capCheck && !capCheck.ok) {
+        showMsg(capCheck.message);
+        return;
+      }
       const submitBtn = document.getElementById('exam-submit-btn');
 
       await runAiButtonAction({
@@ -3049,6 +3662,7 @@
                 const [ap, al] = a.split('-').map(Number); const [bp, bl] = b.split('-').map(Number); return ap !== bp ? ap - bp : al - bl;
               }).map(k => String(examState.answers[k] || '').replace(/\r/g, '')).filter(v => v.trim()).join('\n');
           saveExamDraft(fullAnswer);
+          saveExamSessionNow(); // 채점 중에 페이지를 닫아도 마지막 답안이 남게 한다.
           const submitGroundingPack = gatherExamGroundingMaterials(examState.subject, examState.question, {
             userAnswer: fullAnswer,
             maxItems: 14,
@@ -3101,7 +3715,21 @@
           };
           db.history.push(record);
           markStudiedToday('exam');
-          saveDB();
+          trackExamCloudStart(record); // saveDB()가 클라우드 저장을 시작하기 전에 '대기'로 맞춘다.
+          if (!saveDB()) {
+            // 채점 성공, 저장 실패: 기록을 보존하고 다시 저장하게 한다(14.9, 27.9, 27.10). 데이터를 지우지 않는다.
+            db.history.pop();
+            examSaveIndicator = null;
+            pendingExamSave = { record, fullAnswer, persist: { state: 'writing' } };
+            saveExamDraft(fullAnswer, record);
+            document.getElementById('exam-setup').style.display = 'none';
+            document.getElementById('exam-room').style.display = 'block';
+            showMsg('채점은 완료됐지만 이 기기에 결과를 저장하지 못했습니다. 답안과 채점 결과는 그대로 보존됩니다.');
+            showExamSubmitError('채점은 완료됐지만 이 기기에 결과를 저장하지 못했습니다.', '다시 저장');
+            // 세션(pendingResult)에 채점 결과·답안을 넣어 localStorage → IndexedDB 순으로 쓰고 쓰기 결과를 확인한다(N1).
+            persistExamPendingResult();
+            return;
+          }
 
           examState.uploadedRubricText = '';
           document.getElementById('exam-rubric-file').value = '';
@@ -3111,8 +3739,12 @@
           document.getElementById('exam-room').style.display = 'none';
           document.getElementById('exam-setup').style.display = 'block';
           clearExamDraft();
+          clearExamSessionAfterRecorded(); // 위에서 saveDB() === true 를 확인한 경로에서만 정리한다.
           removeExamSubmitError();
           renderExamResult(record);
+          if (capCheck && capCheck.level === 'warn') {
+            setTimeout(() => showMsg(capCheck.message), 400);
+          }
         },
         onError: (msg) => {
           // 채점이 실패해도 시험 화면과 작성 답안을 유지한다(바로 재제출 가능).
@@ -4016,6 +4648,7 @@
     function renderExamResult(data) {
       __examResultContextRecord = data;
       lastExamResultRecord = data;
+      renderExamResultSaveStatus();
 
       const explainOut = document.getElementById('res-ai-explain-out');
       if (explainOut) {
