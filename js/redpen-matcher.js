@@ -233,7 +233,7 @@
   function segmentsForLine(matched, page, line) {
     var out = [];
     (matched && matched.inline ? matched.inline : []).forEach(function (item) {
-      item.segments.forEach(function (seg) {
+      item.segments.forEach(function (seg, segIdx) {
         if (seg.page !== page || seg.line !== line) return;
         out.push({
           id: item.id,
@@ -243,6 +243,8 @@
           label: item.label,
           start: seg.startCh,
           end: seg.endCh,
+          // 번호 배지는 여러 줄에 걸친 첨삭에서도 첫 줄 조각에만 한 번 붙인다.
+          isFirst: segIdx === 0,
         });
       });
     });
@@ -254,6 +256,7 @@
   /**
    * 답안 한 줄을 첨삭 표시가 들어간 HTML로 만든다. (원문 글자·공백·순서는 그대로)
    * 번호 배지는 절대 위치라서 40자 줄 폭을 밀지 않는다.
+   * 여러 줄에 걸친 첨삭은 첫 줄 조각에만 배지를 붙인다(isFirst === false 인 조각은 배지 없음).
    */
   function renderAnnotatedLine(text, segments) {
     var src = String(text == null ? "" : text);
@@ -274,6 +277,7 @@
       if (end <= start) continue;
       if (start > pos) html += escapeHtml(src.slice(pos, start));
       var inner = escapeHtml(src.slice(start, end));
+      var badge = seg.isFirst === false ? "" : '<span class="rp-badge" aria-hidden="true">' + escapeHtml(seg.badge) + "</span>";
       html +=
         '<mark class="rp-mark rp-type-' +
         escapeHtml(seg.type) +
@@ -281,9 +285,8 @@
         escapeHtml(seg.id) +
         '" data-rp-n="' +
         escapeHtml(String(seg.number)) +
-        '"><span class="rp-badge" aria-hidden="true">' +
-        escapeHtml(seg.badge) +
-        "</span>" +
+        '">' +
+        badge +
         inner +
         "</mark>";
       pos = end;

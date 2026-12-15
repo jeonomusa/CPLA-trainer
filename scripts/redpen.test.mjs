@@ -200,6 +200,124 @@ test("렌더 — 첨삭 번호 배지는 줄 폭을 밀지 않도록 mark 안에
   assert.ok(html.includes("①"));
 });
 
+test("렌더 — 여러 줄에 걸친 첨삭의 번호 배지는 첫 줄 조각에만 한 번 붙는다", () => {
+  const pages = pagesOf(["민사소송법 제151조에 따라", "이의권을 행사한다", "한편 그 상대방은"]);
+  const out = M.matchAnnotations(pages, [
+    { quote: "제151조에 따라 이의권을", type: "error", label: "조문 오기", comment: "제152조입니다.", sourceId: "deductions-0" },
+  ]);
+  assert.equal(out.inline.length, 1);
+  const first = M.segmentsForLine(out, 1, 1);
+  const second = M.segmentsForLine(out, 1, 2);
+  assert.equal(first.length, 1);
+  assert.equal(second.length, 1);
+  assert.equal(first[0].isFirst, true);
+  assert.equal(second[0].isFirst, false);
+
+  const htmlFirst = M.renderAnnotatedLine(pages[0].lines[0].text, first);
+  const htmlSecond = M.renderAnnotatedLine(pages[0].lines[1].text, second);
+  assert.equal((htmlFirst.match(/class="rp-badge"/g) || []).length, 1);
+  assert.equal((htmlSecond.match(/class="rp-badge"/g) || []).length, 0);
+  assert.ok(htmlFirst.includes("①"));
+  assert.ok(!htmlSecond.includes("①"));
+  // 두 번째 줄 조각도 밑줄 표시 자체는 남아 있어야 한다.
+  assert.ok(htmlSecond.includes("<mark"));
+  // 배지를 빼도 원문 글자는 그대로다.
+  const plainSecond = htmlSecond.replace(/<[^>]+>/g, "");
+  assert.equal(plainSecond, pages[0].lines[1].text);
+});
+
+test("렌더 — 페이지를 넘어간 첨삭도 새 쪽 첫 조각에는 배지를 다시 붙이지 않는다", () => {
+  const page1 = Array.from({ length: 22 }, (_, i) => ({ text: `1쪽 ${i + 1}번째 줄` }));
+  const page2 = [{ text: "2쪽 첫 줄" }];
+  const pages = SL.linesToPages([...page1, ...page2]);
+  const out = M.matchAnnotations(pages, [
+    { quote: "1쪽 22번째 줄2쪽 첫 줄", type: "good", label: "핵심 적중", comment: "좋습니다.", sourceId: "strengths-0" },
+  ]);
+  const onPage1 = M.segmentsForLine(out, 1, 22);
+  const onPage2 = M.segmentsForLine(out, 2, 1);
+  assert.equal((onPage1[0] || {}).isFirst, true);
+  assert.equal((onPage2[0] || {}).isFirst, false);
+  const html2 = M.renderAnnotatedLine("2쪽 첫 줄", onPage2);
+  assert.equal((html2.match(/class="rp-badge"/g) || []).length, 0);
+});
+
+// ---------------------------------------------------------------- 결과 화면 렌더(가짜 DOM)
+
+/** js/redpen.js 를 최소 DOM 스텁과 함께 vm에서 읽어, 실제 화면 HTML을 검사할 수 있게 한다. */
+function loadRedPenView() {
+  const elements = new Map();
+  function makeEl(id) {
+    return {
+      id,
+      innerHTML: "",
+      textContent: "",
+      dataset: {},
+      style: {},
+      disabled: false,
+      classList: { toggle() {}, add() {}, remove() {} },
+      setAttribute() {},
+      getAttribute() { return null; },
+      addEventListener() {},
+      querySelectorAll() { return []; },
+      querySelector() { return null; },
+      closest() { return null; },
+      getBoundingClientRect() { return { height: 0, width: 0, top: 0, right: 0 }; },
+    };
+  }
+  function getEl(id) {
+    if (!elements.has(id)) elements.set(id, makeEl(id));
+    return elements.get(id);
+  }
+  const document = {
+    getElementById: (id) => getEl(id),
+    querySelectorAll: () => [],
+    querySelector: () => null,
+    addEventListener() {},
+  };
+  const sandbox = {
+    window: { CPLASheetLayout: SL, CPLARedPenMatcher: M, addEventListener() {}, print() {}, innerWidth: 390 },
+    document,
+    console,
+  };
+  sandbox.globalThis = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(readFileSync(new URL("../js/redpen.js", import.meta.url), "utf8"), sandbox);
+  const api = sandbox.window.CPLARedPen;
+  if (!api) throw new Error("CPLARedPen not exposed by js/redpen.js");
+  return { api, root: getEl("result-redpen-view"), printBtn: getEl("rp-print-btn") };
+}
+
+test("화면 — 다음 답안 개선 포인트에 내부 sourceId(근거 deductions-…)를 표시하지 않는다", () => {
+  const { api, root } = loadRedPenView();
+  const record = {
+    subject: "민사소송법",
+    score: 75,
+    fullAnswer: ["민사소송법 제151조에 따라 이의권을 행사한다.", "한편 상대방은 그 하자를 주장할 수 있다."].join("\n"),
+    feedback: {},
+  };
+  api.onResultRendered(record);
+  const pages = api._state.pages;
+  api._state.result = {
+    inlineAnnotations: [],
+    missingNotes: [],
+    generalNotes: [],
+    nextActions: [
+      { title: "서술 순서 정리", action: "쟁점을 첫 문단에 배치한다.", sourceId: "deductions-0" },
+      { title: "조문 번호 확인", action: "제151조를 근거로 단다.", sourceId: "trackA-0" },
+    ],
+  };
+  api._state.matched = M.matchAnnotations(pages, []);
+  api.setTab("redpen");
+
+  const html = root.innerHTML;
+  assert.ok(html.includes("다음 답안에서 개선할 포인트"), "개선 포인트 섹션이 있어야 한다");
+  assert.ok(html.includes("서술 순서 정리"), "개선 포인트 내용은 남아 있어야 한다");
+  assert.ok(!html.includes("deductions-0"), "내부 sourceId가 화면 HTML에 나오면 안 된다");
+  assert.ok(!html.includes("trackA-0"), "내부 sourceId가 화면 HTML에 나오면 안 된다");
+  assert.ok(!html.includes("rp-source-chip"), "근거 칩 마크업이 남으면 안 된다");
+  assert.ok(!/근거\s*deductions/.test(html));
+});
+
 // ---------------------------------------------------------------- 서버 검증
 
 const SAMPLE_GRADING = {

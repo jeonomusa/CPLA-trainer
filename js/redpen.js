@@ -15,6 +15,8 @@
   var GRADE_TITLES = { S: "수석각", A: "합격각", B: "턱걸이각", C: "장수각", D: "과락각" };
   var TYPE_LABEL = { error: "오류·오기", weak: "보완 필요", good: "우수 서술" };
   var MAX_FULL_ANSWER = 16000;
+  // 좁은 화면에서만 보이는 안내 — 답안지가 40자 폭이라 화면을 넘으면 좌우로 밀어 볼 수 있다.
+  var HINT_HTML = '<p class="rp-sheet-hint"><i class="ri-drag-move-2-line"></i>답안지는 한 줄 40자 규격입니다. 좁은 화면에서는 답안지를 좌우로 밀어서 볼 수 있습니다.</p>';
 
   var state = {
     record: null,
@@ -170,8 +172,7 @@
     );
   }
 
-  function linesHtml(page) {
-    var html = "";
+  function linesHtml(page) {    var html = "";
     for (var i = 0; i < page.lines.length; i++) {
       var line = page.lines[i];
       var segs = M.segmentsForLine(state.matched, page.page, line.line);
@@ -254,6 +255,7 @@
           page.page +
           '">' +
           head +
+          (page.page === 1 ? HINT_HTML : "") +
           '<div class="rp-body"><div class="rp-sheet"><div class="rp-lines">' +
           linesHtml(page) +
           "</div></div>" +
@@ -282,13 +284,12 @@
     return list
       .map(function (item, idx) {
         return (
+          // 근거 sourceId(deductions-0 등)는 서버 검증용 내부 값이라 화면·인쇄에 노출하지 않는다.
           '<div class="rp-next-item"><span class="rp-next-num">' +
           (idx + 1) +
           "</span><div><p class=\"rp-next-title\">" +
           esc(item.title) +
-          '<span class="rp-source-chip">근거 ' +
-          esc(item.sourceId || "-") +
-          '</span></p><p class="rp-next-action">' +
+          '</p><p class="rp-next-action">' +
           esc(item.action) +
           "</p></div></div>"
         );

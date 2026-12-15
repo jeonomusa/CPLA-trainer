@@ -144,24 +144,34 @@
     @media (min-width: 900px) { .rp-body { grid-template-columns: minmax(0, 1fr) 248px; } }
 
     .rp-sheet { min-width: 0; border: 1px solid #e2e8f0; border-radius: 10px; overflow: hidden; }
-    .rp-lines { background: #fff; }
-    .rp-line { display: flex; align-items: center; height: 27px; border-bottom: 1px solid #f1f5f9; }
+    /* 좁은 화면에서만 보이는 "좌우로 밀어 보기" 안내 */
+    .rp-sheet-hint { display: none; align-items: center; gap: 4px; margin: 0 0 6px; font-size: 10px; line-height: 1.4; font-weight: 700; color: #94a3b8; }
+    .rp-sheet-hint i { font-size: 12px; }
+    .rp-lines { background: #fff; padding-top: 4px; } /* 1번째 줄 번호 배지가 시트 위쪽에서 잘리지 않게 여백 */
+    /* 화면 줄 높이는 배지가 윗줄 글자와 겹치지 않을 만큼만 띄운다(인쇄는 @media print 규격) */
+    .rp-line { display: flex; align-items: center; height: 30px; border-bottom: 1px solid #f1f5f9; }
     .rp-line:last-child { border-bottom: none; }
     .rp-lineno { width: 22px; flex-shrink: 0; text-align: center; font-size: 9px; font-weight: 700; color: #cbd5e1; background: #f8fafc; border-right: 1px solid #f1f5f9; align-self: stretch; display: flex; align-items: center; justify-content: center; }
-    .rp-text { flex: 1 1 auto; min-width: 0; padding: 0 8px; font-family: 'Nanum Gothic Coding', 'D2Coding', 'Courier New', monospace; font-size: 14px; line-height: 27px; white-space: pre; overflow: hidden; color: #334155; }
+    .rp-text { flex: 1 1 auto; min-width: 0; padding: 0 8px; font-family: 'Nanum Gothic Coding', 'D2Coding', 'Courier New', monospace; font-size: 14px; line-height: 30px; white-space: pre; overflow: hidden; color: #334155; }
 
+    /*
+     * 모바일(좁은 화면): 40자 한 줄이 화면 폭보다 넓어도 글자를 자르지 않는다.
+     * 답안지 박스 안에서 좌우로 밀어 볼 수 있게 하고(overflow-x), 줄번호는 왼쪽에 고정한다.
+     * 22줄 × 40자 규격 자체는 그대로다.
+     */
     @media (max-width: 640px) {
-        .rp-text { font-size: 11.5px; padding: 0 6px; }
-        .rp-lineno { width: 18px; font-size: 8px; }
-    }
-    @media (max-width: 420px) {
-        .rp-text { font-size: 11px; }
+        .rp-sheet-hint { display: flex; }
+        .rp-sheet { overflow-x: auto; overflow-y: hidden; -webkit-overflow-scrolling: touch; }
+        .rp-lines { width: max-content; min-width: 100%; }
+        .rp-line { width: 100%; height: 28px; }
+        .rp-text { font-size: 11.5px; line-height: 28px; padding: 0 8px 0 6px; overflow: visible; }
+        .rp-lineno { position: sticky; left: 0; z-index: 2; width: 18px; font-size: 8px; }
     }
 
     .rp-mark { position: relative; color: inherit; background: rgba(220,38,38,0.09); text-decoration: underline; text-decoration-thickness: 2px; text-underline-offset: 2px; text-decoration-color: #dc2626; border-radius: 2px; cursor: pointer; }
     .rp-mark.rp-type-weak { background: rgba(217,119,6,0.10); text-decoration-color: #d97706; }
     .rp-mark.rp-type-good { background: rgba(5,150,105,0.10); text-decoration-color: #059669; }
-    .rp-badge { position: absolute; top: -10px; left: -1px; font-size: 9px; line-height: 1; font-weight: 800; color: #dc2626; background: #fff; border-radius: 999px; padding: 0 1px; text-decoration: none; pointer-events: none; }
+    .rp-badge { position: absolute; top: -9px; left: -1px; font-size: 8.5px; line-height: 1; font-weight: 800; color: #dc2626; background: #fff; border-radius: 999px; padding: 0 1px; text-decoration: none; pointer-events: none; }
     .rp-mark.rp-type-weak .rp-badge { color: #b45309; }
     .rp-mark.rp-type-good .rp-badge { color: #047857; }
 
@@ -201,7 +211,6 @@
     .rp-next-num { flex-shrink: 0; width: 18px; height: 18px; border-radius: 999px; background: #1d4ed8; color: #fff; font-size: 10px; font-weight: 900; display: flex; align-items: center; justify-content: center; }
     .rp-next-title { font-size: 11.5px; font-weight: 900; color: #1e3a8a; }
     .rp-next-action { font-size: 11px; line-height: 1.6; color: #334155; font-weight: 600; }
-    .rp-source-chip { font-size: 9px; font-weight: 800; color: #64748b; background: #f1f5f9; border-radius: 999px; padding: 1px 5px; margin-left: 4px; }
     .rp-empty { font-size: 11px; font-weight: 700; color: #94a3b8; }
 
     .rp-sheet-backdrop { display: none; position: fixed; inset: 0; background: rgba(15,23,42,0.45); z-index: 85; }
@@ -224,13 +233,13 @@
         @page { size: A4 portrait; margin: 12mm; }
         * { -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
         header, .no-print, #result-tabbar, #result-container, #loading-overlay, #message-box,
-        #confirm-modal, #result-redpen-view .rp-status, body > div.fixed { display: none !important; }
-        main { padding: 0 !important; margin: 0 !important; max-width: none !important; }
+        #confirm-modal, #result-redpen-view .rp-status, body > div.fixed { display: none !important; }        main { padding: 0 !important; margin: 0 !important; max-width: none !important; }
         body { background: #fff !important; padding-bottom: 0 !important; }
         #page-result { padding: 0 !important; }
         #result-redpen-view { max-width: none !important; display: block !important; }
 
         .rp-page { border: none !important; border-radius: 0 !important; box-shadow: none !important; padding: 0 !important; margin: 0 !important; break-after: page; page-break-after: always; }
+        .rp-sheet-hint { display: none !important; }
         .rp-page.rp-page-last { break-after: auto; page-break-after: auto; }
         .rp-page-head { border-bottom: 1px solid #cbd5e1 !important; margin-bottom: 6px !important; padding-bottom: 4px !important; }
         .rp-page-head--with-stamp { min-height: 22mm !important; }
@@ -238,11 +247,12 @@
         .rp-page-head-title { font-size: 9pt !important; }
         .rp-page-head-meta { font-size: 8pt !important; }
         .rp-body { display: block !important; }
-        .rp-sheet { border: 1px solid #cbd5e1 !important; border-radius: 0 !important; }
-        .rp-line { height: 4.6mm !important; border-bottom: 1px solid #eef2f7 !important; }
+        .rp-sheet { border: 1px solid #cbd5e1 !important; border-radius: 0 !important; overflow: visible !important; }
+        .rp-lines { padding-top: 2mm !important; }
+        .rp-line { height: 5.4mm !important; border-bottom: 1px solid #eef2f7 !important; }
         .rp-lineno { width: 7mm !important; font-size: 6.5pt !important; background: #f8fafc !important; }
-        .rp-text { font-size: 8.4pt !important; line-height: 4.6mm !important; padding: 0 2mm !important; }
-        .rp-badge { top: -1.6mm !important; font-size: 6.5pt !important; }
+        .rp-text { font-size: 8.4pt !important; line-height: 5.4mm !important; padding: 0 2mm !important; }
+        .rp-badge { top: -2.3mm !important; font-size: 6.5pt !important; }
         .rp-stamp { top: 0 !important; right: 0 !important; width: 20mm !important; height: 20mm !important; }
         .rp-stamp-score { font-size: 15pt !important; }
         .rp-stamp-label { font-size: 7pt !important; }
