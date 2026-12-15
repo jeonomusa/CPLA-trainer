@@ -405,6 +405,18 @@ test("배점표: 문제 원문의 (총 25점)을 읽어 시험 배점을 스스�
   assert.equal(res.totals.rowScoreSum, 48);
 });
 
+
+test("배점표: 제2문처럼 '(25점)'으로 끝나는 문항 배점도 시험 총점에 포함한다", () => {
+  const questionText = [
+    "제1문. 기업 내부 환경을 이해하기 위한 대표적인 관점으로 자원기반관점이 있다. (총 25점) [2024년 5급공채 변형] 1) 자원기반관점의 의의를 설명하시오. (7점) 2) VRIO 모형을 설명하시오. (18점)",
+    "제2문. 직무평가의 네 기법을 비교유형, 요소의 유무, 표준척도의 유무와 내용, 타 기법과의 유사성 등의 측면에서 비교하시오. (25점)",
+  ].join("\n\n");
+  const totals = RV.parseQuestionTotals(questionText);
+  assert.deepEqual(plain(totals.map((t) => t.points)), [25, 25]);
+  const res = RV.verifyRubric(SCORE_TABLE, { questionText });
+  assert.equal(res.totals.statedTotal, 50);
+});
+
 test("배점표: 맞는 표에는 경고를 내지 않는다", () => {
   const okTable = ["제1문 – 1)\t- 의의 서술 (2점)", "7점", "- 개념 설명 (3점), 예시 (2점)", "제2문 (1)\t- 정의 (3점)", "3점"].join("\n");
   const res = RV.verifyRubric(okTable, { statedTotal: 10 });
@@ -618,6 +630,18 @@ test("API: extract_boundaries — 한도를 넘으면 자르지 않고 413 으�
   });
   assert.equal(out.status, 413);
   assert.match(out.json.message, /자동으로 자르지 않았습니다/);
+});
+
+test("API: extract_boundaries — 구간 밖에 남은 배점 표기를 잘린 경계 후보로 경고한다", async () => {
+  const pages = [
+    { page: 1, text: "[제1회 모의고사 채점기준표]\n제1문 – 1) 7점" },
+    { page: 2, text: "제2문 (3)\t- 비교 서술\n8점\n2025 대비 인사노무관리론 GS 2기(최중락 박사)_2" },
+  ];
+  stubGemini(() => ({ segments: [{ type: "score_table", startAnchor: "[제1회 모의고사 채점기준표]", endAnchor: "제1문 – 1) 7점" }] }));
+  const out = await callApi({ subject: "인사노무관리", mode: "extract_boundaries", pages, repair: false });
+  const suspect = out.json.warnings.find((w) => w.code === "segment_tail_suspect");
+  assert.ok(suspect, "잘린 경계 후보 경고가 있어야 한다");
+  assert.match(suspect.message, /8점/);
 });
 
 test("API: extract_rubric_structure — 항목 인용을 원문 줄로 되돌린다", async () => {

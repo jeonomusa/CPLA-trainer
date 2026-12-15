@@ -649,6 +649,19 @@ async function handleStructureMode(res, { mode, subject, body }) {
       gaps.push({ start: cursor, end: documentText.length, chars: documentText.length - cursor });
     }
 
+    // 구간에 잡히지 않은 부분에 배점으로 보이는 숫자가 남아 있으면 "잘린 경계" 후보로 알린다(자동 확장 없음)
+    for (const g of gaps) {
+      const rest = documentText.slice(g.start, g.end);
+      const scoreLike = rest.match(/[^\n]{0,30}\d+(?:\.\d+)?\s*점[^\n]{0,20}/);
+      if (scoreLike) {
+        warnings.push({
+          code: "segment_tail_suspect",
+          gap: { start: g.start, end: g.end, chars: g.chars },
+          message: `구간에 포함되지 않은 ${g.chars}자 안에 배점으로 보이는 표기가 남아 있습니다: "${scoreLike[0].trim().slice(0, 60)}". 구간 끝(경계)을 원문과 대조해 주세요.`,
+        });
+      }
+    }
+
     return sendJson(res, 200, {
       round,
       segments,

@@ -187,16 +187,40 @@
     };
   }
 
-  /** 문제 원문에서 "총 N점" 형태의 문항 배점을 뽑는다 */
+  /**
+   * 문제 원문에서 문항 배점을 뽑는다.
+   *  - "(총 25점)", "총 25점"은 항상 읽는다.
+   *  - 문항 블록이 "... (25점)"처럼 괄호 배점으로 끝나는 경우도 읽는다(문항 끝의 총점 표기).
+   *    (문항 중간의 소문항 배점은 읽지 않는다 — 합계가 부풀려지기 때문)
+   */
   function parseQuestionTotals(text) {
     var src = normalizeScoreText(text);
     var out = [];
     var re = /\(\s*총\s*(\d+(?:\.\d+)?)\s*점\s*\)|총\s*(\d+(?:\.\d+)?)\s*점/g;
     var m;
     while ((m = re.exec(src)) !== null) {
-      out.push({ points: toNum(m[1] || m[2]), index: m.index, line: m[0] });
+      out.push({ points: toNum(m[1] || m[2]), index: m.index, line: m[0], source: "total" });
     }
-    return out;
+
+    var cursor = 0;
+    src.split(/\n{2,}/).forEach(function (block) {
+      var trimmed = block.replace(/\s+$/, "");
+      // 이미 "총 N점"이 있는 문항은 괄호 배점을 총점으로 보지 않는다(소문항 배점일 수 있음)
+      var hasTotal = /총\s*\d+(?:\.\d+)?\s*점/.test(block);
+      var tail = hasTotal ? null : trimmed.match(/\((\d+(?:\.\d+)?)\s*점\)$/);
+      if (tail) {
+        var at = cursor + trimmed.length - tail[0].length;
+        var dup = out.some(function (o) {
+          return Math.abs(o.index - at) < 3;
+        });
+        if (!dup) out.push({ points: toNum(tail[1]), index: at, line: tail[0], source: "question_end" });
+      }
+      cursor += block.length + 2;
+    });
+
+    return out.sort(function (a, b) {
+      return a.index - b.index;
+    });
   }
 
   // ---------------------------------------------------------------- 2. 검증
