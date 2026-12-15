@@ -203,23 +203,39 @@
     }
 
     var cursor = 0;
-    src.split(/\n{2,}/).forEach(function (block) {
+    var blocks = questionBlocks(src);
+    blocks.forEach(function (block) {
       var trimmed = block.replace(/\s+$/, "");
       // 이미 "총 N점"이 있는 문항은 괄호 배점을 총점으로 보지 않는다(소문항 배점일 수 있음)
       var hasTotal = /총\s*\d+(?:\.\d+)?\s*점/.test(block);
       var tail = hasTotal ? null : trimmed.match(/\((\d+(?:\.\d+)?)\s*점\)$/);
+      var at = src.indexOf(block, cursor);
+      if (at < 0) at = cursor;
       if (tail) {
-        var at = cursor + trimmed.length - tail[0].length;
+        var tailAt = at + trimmed.length - tail[0].length;
         var dup = out.some(function (o) {
-          return Math.abs(o.index - at) < 3;
+          return Math.abs(o.index - tailAt) < 3;
         });
-        if (!dup) out.push({ points: toNum(tail[1]), index: at, line: tail[0], source: "question_end" });
+        if (!dup) out.push({ points: toNum(tail[1]), index: tailAt, line: tail[0], source: "question_end" });
       }
-      cursor += block.length + 2;
+      cursor = at + block.length;
     });
 
     return out.sort(function (a, b) {
       return a.index - b.index;
+    });
+  }
+
+  /** 문제 텍스트를 문항("제N문") 단위 블록으로 나눈다. 문항 표지가 없으면 전체를 한 블록으로 본다 */
+  function questionBlocks(text) {
+    var src = String(text || "");
+    var starts = [];
+    var re = /^제\s*\d+\s*문[.\s]/gm;
+    var m;
+    while ((m = re.exec(src)) !== null) starts.push(m.index);
+    if (!starts.length) return [src];
+    return starts.map(function (start, i) {
+      return src.slice(start, i + 1 < starts.length ? starts[i + 1] : src.length);
     });
   }
 

@@ -410,7 +410,7 @@ test("배점표: 제2문처럼 '(25점)'으로 끝나는 문항 배점도 시험
   const questionText = [
     "제1문. 기업 내부 환경을 이해하기 위한 대표적인 관점으로 자원기반관점이 있다. (총 25점) [2024년 5급공채 변형] 1) 자원기반관점의 의의를 설명하시오. (7점) 2) VRIO 모형을 설명하시오. (18점)",
     "제2문. 직무평가의 네 기법을 비교유형, 요소의 유무, 표준척도의 유무와 내용, 타 기법과의 유사성 등의 측면에서 비교하시오. (25점)",
-  ].join("\n\n");
+  ].join("\n");
   const totals = RV.parseQuestionTotals(questionText);
   assert.deepEqual(plain(totals.map((t) => t.points)), [25, 25]);
   const res = RV.verifyRubric(SCORE_TABLE, { questionText });
