@@ -1256,12 +1256,27 @@
         return String(s.text || "").replace(/\s/g, "").length < 4;
       });
       r.segments = segs;
-      r.sourceWarnings = data.warnings || [];
+      // 1차 시도에서 놓쳤지만 보정 요청으로 복구된 구간의 경고는 숨기고, 복구 사실만 알린다.
+      var repairedTypes = {};
+      segs.forEach(function (s) {
+        if (s.repaired) repairedTypes[s.type] = true;
+      });
+      var keptWarnings = (data.warnings || []).filter(function (w) {
+        if (w.code === "segment_anchor_failed" && repairedTypes[w.type] && (w.attempt === 0 || w.attempt == null)) return false;
+        return true;
+      });
+      if (Object.keys(repairedTypes).length) {
+        keptWarnings.unshift({
+          code: "anchor_repaired",
+          message: "경계 인용을 원문에서 찾지 못해 한 번 다시 요청했고, " + Object.keys(repairedTypes).length + "종 구간을 복구했습니다(자동 보정이 아니라 같은 원문에서 다시 찾은 결과입니다).",
+        });
+      }
+      r.sourceWarnings = keptWarnings;
       r.coverage = data.coverage || null;
       r.usedModel = data.usedModel;
       var built = buildDraftsFromSegments(r, segs, {});
       r.drafts = built.drafts;
-      r.warnings = (data.warnings || []).concat(built.warnings);
+      r.warnings = keptWarnings.concat(built.warnings);
       if (anchorMismatch) r.warnings.push({ code: "anchor_offset_mismatch", message: "경계 인용을 원문에서 다시 찾는 과정에서 위치가 어긋난 구간이 " + anchorMismatch + "개 있습니다. 경계를 확인해 주세요." });
       r.scoreVerify = verifyScoreTable(r);
       if (mismatched.length) r.warnings.push({ code: "segment_short", message: "구간 " + mismatched.length + "개가 너무 짧습니다. 경계를 확인해 주세요." });
@@ -1276,17 +1291,30 @@
   }
 
   /** 배점표 결정론 검증(기본 경로) — AI 호출 없음 */
+  function verifyText(tableText, statedTotal) {
+    if (!RV || !String(tableText || "").trim()) return null;
+    var stated = (statedTotal || [])
+      .filter(function (n) { return typeof n === "number" && n > 0; });
+    var total = stated.length ? stated.reduce(function (a, b) { return a + b; }, 0) : 0;
+    var res = RV.verifyRubric(String(tableText), { statedTotal: total || undefined });
+    res.statedTotal = total || null;
+    return res;
+  }
+
   function verifyScoreTable(r) {
-    if (!RV) return null;
     var tableText = (r.drafts && r.drafts.shared && r.drafts.shared.gradingRubric) || "";
     if (!tableText.trim()) return null;
-    var stated = (r.drafts.questions || [])
-      .map(function (q) { return q.originalMaxScore; })
-      .filter(function (n) { return typeof n === "number" && n > 0; });
-    var statedTotal = stated.length ? stated.reduce(function (a, b) { return a + b; }, 0) : 0;
-    var res = RV.verifyRubric(tableText, { statedTotal: statedTotal || undefined });
-    res.statedTotal = statedTotal || null;
-    return res;
+    var stated = (r.drafts.questions || []).map(function (q) { return q.originalMaxScore; });
+    return verifyText(tableText, stated);
+  }
+
+  /** 화면에 보이는 배점표(문항 전용이면 그 표, 아니면 회차 공통)의 검증 결과 */
+  function verifyForQuestion(r, q, kind) {
+    if (kind !== "gradingRubric") return null;
+    var text = (q && q.gradingRubric) || (r.drafts.shared.gradingRubric || "");
+    if (!String(text || "").trim()) return null;
+    var stated = q && q.originalMaxScore ? [q.originalMaxScore] : (r.drafts.questions || []).map(function (x) { return x.originalMaxScore; });
+    return verifyText(text, stated);
   }
 
   function verifyScoresNow() {
@@ -1337,6 +1365,7 @@
     var pdfLib = root.pdfjsLib;
     if (!pdfLib) return showError("PDF 라이브러리를 불러오지 못했습니다.");
     setBusy("선택한 회차 " + plan.count + "쪽만 도식·표 신호를 확인하는 중...");
+    var visualStart = performance.now();
     try {
       var rec = await STORE.getPdf(uid(), r.materialId);
       if (!rec || !rec.blob) throw new Error("원본 PDF가 이 기기에 없습니다. 도식 원본 확인은 PDF를 다시 첨부해야 합니다.");
@@ -1376,11 +1405,12 @@
       r.visualsStatus = "checked";
       r.visualCandidates = CORE.pickVisualCandidates(analyzed, CORE.LIMITS.maxVisualPagesPerRound);
       r.visuals = r.visuals.filter(function (v) { return v && v.page; });
+      r.visualTiming = { pages: analyzed.length, ms: Math.round(performance.now() - visualStart) };
       renderStep3();
+      var imgCount = analyzed.filter(function (a) { return a.flags && a.flags.hasImage; }).length;
       toast(
-        analyzed.filter(function (a) { return a.flags && a.flags.hasImage; }).length
-          ? "이미지가 있는 페이지 " + analyzed.filter(function (a) { return a.flags && a.flags.hasImage; }).length + "쪽을 찾았습니다. AI 도식 해석을 실행할 수 있습니다."
-          : "이 회차에는 도식·표 신호가 뚜렷한 페이지가 없습니다."
+        "이 회차 " + analyzed.length + "쪽 도식·표 확인 " + CORE.formatDuration(r.visualTiming.ms) +
+          (imgCount ? " · 이미지 페이지 " + imgCount + "쪽을 찾았습니다. AI 도식 해석을 실행할 수 있습니다." : " · 도식·표 신호가 뚜렷한 페이지가 없습니다.")
       );
     } catch (e) {
       showError("도식·표 확인 실패: " + (e.message || e));
@@ -1708,7 +1738,9 @@
     var q = sel.kind === "question" ? draftFor(sel.no) : null;
     var tabs = SEG_TABS.map(function (t) {
       var active = r.activeTab === t.key;
-      var has = sel.kind === "question" ? !!(q && (q[t.key] || "")) : !!(t.key === "instructorFeedback" ? r.drafts.shared.instructorFeedback : t.key === "gradingRubric" ? r.drafts.shared.gradingRubric : false);
+      var own = sel.kind === "question" && q ? q[t.key] || "" : "";
+      var shared = t.key === "instructorFeedback" ? r.drafts.shared.instructorFeedback : t.key === "gradingRubric" ? r.drafts.shared.gradingRubric : "";
+      var has = !!(String(own || "").trim() || String(shared || "").trim());
       return (
         '<button onclick="CPLAStudyLibrary.setReviewTab(\'' + t.key + '\')" class="px-2.5 py-1.5 rounded-lg text-[11px] font-bold ' +
         (active ? "bg-slate-900 text-white" : "bg-slate-100 text-slate-600 hover:bg-slate-200") + '">' +
@@ -1737,16 +1769,17 @@
     }
 
     var tailWarnings = (r.warnings || []).filter(function (w) { return w.code === "segment_tail_suspect"; });
-    var scoreWarn = (r.scoreVerify && r.scoreVerify.warnings) || [];
+    var tableVerify = kind === "gradingRubric" ? verifyForQuestion(r, q, kind) : null;
+    var scoreWarn = (tableVerify && tableVerify.warnings) || [];
     var scoreHtml =
-      kind === "gradingRubric" && r.scoreVerify
+      kind === "gradingRubric" && tableVerify
         ? '<div class="mt-3 p-3 rounded-xl ' + (scoreWarn.length ? "bg-rose-50 border border-rose-100" : "bg-emerald-50 border border-emerald-100") + '">' +
           '<p class="text-[11px] font-extrabold ' + (scoreWarn.length ? "text-rose-800" : "text-emerald-800") + '">배점표 검증(결정론)' +
           (scoreWarn.length ? " · 확인 필요 " + scoreWarn.length + "건" : " · 합계 일치") + "</p>" +
-          (r.scoreVerify.statedTotal ? '<p class="text-[10px] text-slate-500 mt-0.5">문제에 적힌 배점 합계 ' + r.scoreVerify.statedTotal + "점</p>" : "") +
+          (tableVerify.statedTotal ? '<p class="text-[10px] text-slate-500 mt-0.5">문제에 적힌 배점 합계 ' + tableVerify.statedTotal + "점</p>" : "") +
           (scoreWarn.length ? '<ul class="text-[11px] text-slate-700 mt-1 space-y-1">' + scoreWarn.slice(0, 8).map(function (w) { return "<li>· " + esc(w.message || w) + "</li>"; }).join("") + "</ul>" : "") +
           '<p class="text-[10px] text-slate-400 mt-1">숫자는 자동 보정하지 않습니다. 강사 원문을 확인해 주세요.</p>' +
-          (r.scoreVerify.rows ? '<div class="mt-2 overflow-x-auto"><table class="w-full text-[10px]"><thead><tr class="text-slate-400"><th class="text-left">행</th><th>최고배점</th><th>세부 합계</th></tr></thead><tbody>' + r.scoreVerify.rows.slice(0, 12).map(function (row) {
+          (tableVerify.rows ? '<div class="mt-2 overflow-x-auto"><table class="w-full text-[10px]"><thead><tr class="text-slate-400"><th class="text-left">행</th><th>최고배점</th><th>세부 합계</th></tr></thead><tbody>' + tableVerify.rows.slice(0, 12).map(function (row) {
             return "<tr class=\"border-t border-slate-100\"><td class=\"text-left py-0.5\">" + esc(row.label || "") + "</td><td class=\"text-center\">" + (row.max == null ? "-" : row.max) + "</td><td class=\"text-center\">" + (row.itemsSum == null ? "-" : row.itemsSum) + "</td></tr>";
           }).join("") + "</tbody></table></div>" : "") +
           "</div>"
@@ -1945,6 +1978,7 @@
         if (r.step4 && r.step4.include[i] === false) return null;
         var qFeedback = String(q.instructorFeedback || "").trim();
         var qScore = String(q.gradingRubric || "").trim();
+        var qVerify = qScore ? verifyForQuestion(r, q, "gradingRubric") : null;
         return {
           id: "lib_" + r.roundId + "_q" + q.questionNo + "_" + Date.now().toString(36),
           subject: m.subject,
@@ -1961,6 +1995,7 @@
             instructorFeedback: !!(r.step4 && r.step4.selection.instructorFeedback) && (hasSharedFeedback || !!qFeedback),
             gradingRubric: !!(r.step4 && r.step4.selection.gradingRubric) && (hasScoreTable || !!qScore),
           },
+          scoreTableVerify: qVerify ? { warnings: (qVerify.warnings || []).map(function (w) { return w.message || String(w); }), statedTotal: qVerify.statedTotal } : null,
           hasInstructorFeedback: hasSharedFeedback || !!qFeedback,
           hasGradingRubric: hasScoreTable || !!qScore,
           materialTitle: m.title || m.fileName,

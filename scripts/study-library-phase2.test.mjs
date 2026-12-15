@@ -231,6 +231,34 @@ test("배점 파싱: 문제 원문의 (총 25점)·(25점) 표기를 읽는다",
   assert.equal(CORE.parseStatedScore("배점 없음"), null);
 });
 
+test("문항 초안: 회차에 배점표·채점평이 하나뿐이면 AI가 문항 번호를 붙여도 회차 공통으로 둔다", () => {
+  const segs = plain(SEGMENTS).map((s) =>
+    s.type === "score_table"
+      ? Object.assign({}, s, { questionNo: 1 })
+      : s.type === "instructor_feedback"
+        ? Object.assign({}, s, { questionNo: 1 })
+        : s
+  );
+  const d = CORE.buildQuestionDrafts(segs);
+  assert.equal(d.questions[0].gradingRubric, "");
+  assert.equal(d.questions[0].instructorFeedback, "");
+  assert.match(d.shared.gradingRubric, /18점/);
+  assert.match(d.shared.instructorFeedback, /채점평/);
+});
+
+test("문항 초안: 문항별 배점표가 따로 있으면 그 문항에만 붙인다", () => {
+  const segs = [
+    seg("score_table", "제1문 배점표", 0, 10, 1, 1),
+    seg("score_table", "제2문 배점표", 10, 20, 2, 2),
+    seg("question", "제1문 문제 (총 25점)", 20, 30, 1),
+    seg("question", "제2문 문제 (총 25점)", 30, 40, 2),
+  ];
+  const d = CORE.buildQuestionDrafts(segs);
+  assert.equal(d.questions[0].gradingRubric, "제1문 배점표");
+  assert.equal(d.questions[1].gradingRubric, "제2문 배점표");
+  assert.equal(d.shared.gradingRubric, "");
+});
+
 // ------------------------------------------------------------------ 5. 선택 회차만 지연 분석
 
 test("지연 분석: 무거운 getOperatorList 대상은 선택한 회차 페이지만 고른다", () => {
@@ -332,6 +360,12 @@ test("어댑터: 문항 전용 채점평이 있으면 회차 공통보다 우선
   const out = ADP.composeForQuestion(libraryQuestion({ instructorFeedback: "이 문항만의 채점평" }), roundRecord(), null);
   assert.match(out.text, /이 문항만의 채점평/);
   assert.equal(out.text.includes("채점평 본문"), false);
+});
+
+test("어댑터: 문항 전용 배점표가 있으면 회차 공통 배점표 대신 쓴다", () => {
+  const out = ADP.composeForQuestion(libraryQuestion({ gradingRubric: "제2문 전용 배점표" }), roundRecord(), null);
+  assert.match(out.text, /제2문 전용 배점표/);
+  assert.equal(out.text.includes("배점표 본문 16/14"), false);
 });
 
 test("어댑터: 자료가 전부 꺼지면 시작하지 않고 안내를 돌려준다", () => {

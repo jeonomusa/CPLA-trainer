@@ -359,7 +359,23 @@
    */
   function buildQuestionDrafts(segments, opts) {
     var o = opts || {};
-    var segs = assignQuestionNumbers(segments);
+    var raw = Array.isArray(segments) ? segments : [];
+    // 배점표·채점평이 회차에 하나뿐이면 그 자료는 회차 전체의 것이다.
+    // (AI가 실수로 한 문항 번호를 붙여도 문항별로 복사하지 않고 회차 공통으로 둔다)
+    var tableCount = raw.filter(function (s) {
+      return s && s.type === "score_table";
+    }).length;
+    var feedbackCount = raw.filter(function (s) {
+      return s && s.type === "instructor_feedback";
+    }).length;
+    var segs = assignQuestionNumbers(
+      raw.map(function (s) {
+        if (!s) return s;
+        if (s.type === "score_table" && tableCount === 1) return Object.assign({}, s, { questionNo: null });
+        if (s.type === "instructor_feedback" && feedbackCount === 1) return Object.assign({}, s, { questionNo: null });
+        return s;
+      })
+    );
     var warnings = [];
     var byNo = {};
     var order = [];

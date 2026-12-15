@@ -53,7 +53,7 @@
     var q = question || {};
     var modelAnswer = String(q.rubric || q.modelAnswer || "").trim();
     var feedback = String(q.instructorFeedback || "").trim() || roundText(round, "instructorFeedback");
-    var scoreTable = roundText(round, "gradingRubric");
+    var scoreTable = String(q.gradingRubric || "").trim() || roundText(round, "gradingRubric");
     var sel = selection || defaultSelection(q);
     function row(key, label, text, approved) {
       var available = !!text && approved !== false;
@@ -149,7 +149,7 @@
       scoreTable: appliedKeys.some(function (a) {
         return a.key === "gradingRubric";
       })
-        ? roundText(round, "gradingRubric")
+        ? String(q.gradingRubric || "").trim() || roundText(round, "gradingRubric")
         : "",
     };
 
