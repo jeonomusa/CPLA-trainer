@@ -379,7 +379,7 @@
 
   /**
    * "이 기기에 저장됨"과 "클라우드 동기화" 표시 문구. 둘은 따로 판단한다.
-   * in: { deviceSaved: saveDB() === true, loggedIn, cloudState: 'pending'|'synced'|'failed'|'too_large'|그 외 }
+   * in: { deviceSaved: saveDB() === true, loggedIn, cloudState: 'pending'|'synced'|'failed'|'too_large'|'conflict'|그 외 }
    * 기기 저장 성공 = saveDB() === true, 클라우드 성공 = synced 이벤트(cpla-cloud-status)뿐이다.
    */
   function describeSaveStatus(s) {
@@ -393,6 +393,7 @@
     else if (o.cloudState === "synced") cloud = { state: "synced", text: "클라우드 동기화 완료" };
     else if (o.cloudState === "failed") cloud = { state: "failed", text: "클라우드 동기화 실패(기기에는 저장됨)" };
     else if (o.cloudState === "too_large") cloud = { state: "failed", text: "클라우드 동기화 중단: 용량 초과(기기에는 저장됨)" };
+    else if (o.cloudState === "conflict") cloud = { state: "conflict", text: "클라우드 동기화 확인 필요(기기에는 저장됨)" };
     else cloud = { state: "pending", text: "클라우드 동기화 대기" };
     return { device: device, cloud: cloud };
   }

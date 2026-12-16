@@ -48,8 +48,19 @@
 
   // ---------------------------------------------------------------- 기본 유틸
 
+  /** 지금 열려 있는 앱 DB의 범위 uid. 로그인 상태가 먼저 바뀌어도 메모리 DB와 같은 계정의 IndexedDB를 쓰도록 앱 범위를 따른다(2C). */
   function uid() {
+    if (typeof root.getAppScopeInfo === "function") return root.getAppScopeInfo().uid || "local";
     return (root.currentUser && root.currentUser.uid) || "local";
+  }
+
+  /**
+   * 계정 전환(cpla-scope-changed)마다 올라가는 세대. wizard·review 등 진행 중인 작업 객체는 만들 때의 값을 epoch로 들고 있고,
+   * 비동기 단계를 지난 뒤 stale(x)이면 새 범위의 앱 DB·IndexedDB에 쓰지 않고 멈춘다.
+   */
+  var epoch = 0;
+  function stale(x) {
+    return !x || (x.epoch !== undefined && x.epoch !== epoch);
   }
 
   function el(id) {
@@ -177,6 +188,7 @@
   }
 
   async function refreshOriginals() {
+    var ep = epoch;
     var out = {};
     var list = studyMaterials();
     for (var i = 0; i < list.length; i++) {
@@ -185,6 +197,7 @@
         if (rec && rec.blob) out[list[i].materialId] = true;
       } catch (e) {}
     }
+    if (ep !== epoch) return; // 계정이 바뀌었으면 이전 계정의 확인 결과를 새 화면에 넣지 않는다.
     S.originalIds = out;
   }
 
@@ -410,17 +423,22 @@
 
   function deleteOriginal(materialId) {
     if (!confirm("이 기기에서 원본 PDF만 삭제할까요?\n추출된 텍스트와 등록된 모의고사는 그대로 남습니다. 원본 페이지 보기는 다시 첨부해야 합니다.")) return;
+    var ep = epoch;
     STORE.deleteOriginalOnly(uid(), materialId)
       .then(function () {
         toast("원본 PDF를 이 기기에서 삭제했습니다. 등록 자료는 그대로입니다.");
         return refreshOriginals();
       })
-      .then(render);
+      .then(function () {
+        if (ep === epoch) render();
+      });
   }
 
   function deleteMaterial(materialId) {
     if (!confirm("자료를 통째로 삭제할까요?\n원본과 추출 텍스트가 지워지고, 목록에서 사라집니다. 등록된 모의고사 문항과 채점 자료(강사 채점평·배점표)는 그대로 남습니다.")) return;
+    var ep = epoch;
     STORE.deleteMaterial(uid(), materialId).then(function () {
+      if (ep !== epoch) return; // 삭제 중 계정이 바뀌었으면 새 범위의 앱 DB를 건드리지 않는다.
       var d = db();
       d.studyMaterials = studyMaterials().filter(function (m) {
         return m.materialId !== materialId;
@@ -444,7 +462,9 @@
       toast("자료를 삭제했습니다. 등록된 모의고사 문항과 채점 자료는 그대로 남아 있습니다.");
       closeMaterial();
       return refreshOriginals();
-    }).then(render);
+    }).then(function () {
+      if (ep === epoch) render();
+    });
   }
 
   // ---------------------------------------------------------------- 탭
@@ -476,6 +496,7 @@
     api();
     if (S.wizard && S.wizard.step > 1 && !confirm("작성 중인 등록을 취소하고 새로 시작할까요?")) return;
     S.wizard = {
+      epoch: epoch,
       step: 1,
       file: null,
       hash: "",
@@ -642,14 +663,16 @@
     try {
       var buf = await file.arrayBuffer();
       w.hash = await STORE.hashBuffer(buf);
+      if (stale(w)) return;
       w.duplicate = CORE.findDuplicateMaterial(studyMaterials(), w.hash, w.materialId);
       var session = await STORE.getSession(uid(), "pending:" + w.hash);
+      if (stale(w)) return;
       if (session && session.status === "paused") w.resumeSession = session;
     } catch (e) {
-      showError(e.message || String(e));
+      if (!stale(w)) showError(e.message || String(e));
     } finally {
       setBusy(null);
-      renderStep1();
+      if (!stale(w)) renderStep1();
     }
   }
 
@@ -691,6 +714,7 @@
       try {
         var b = await w.file.arrayBuffer();
         w.hash = await STORE.hashBuffer(b);
+        if (stale(w)) return;
       } catch (e) {
         return showError(e.message || String(e));
       }
@@ -705,6 +729,7 @@
 
   function renderStep2() {
     var w = S.wizard;
+    if (!w) return;
     var rounds = w.rounds || [];
     var ex = w.extract || { done: 0, total: 0 };
     var pct = ex.total ? Math.round((ex.done / ex.total) * 100) : 0;
@@ -800,7 +825,9 @@
         buffer = rec && rec.blob ? await rec.blob.arrayBuffer() : null;
       }
       if (!buffer) return showError("PDF 원본을 찾지 못했습니다. 파일을 다시 선택해 주세요.");
+      if (stale(w)) return;
       if (w.file) await STORE.savePdf(uid(), w.materialId, w.file, { fileName: w.file.name });
+      if (stale(w)) return;
       var openStart = performance.now();
       var doc = await pdfLib.getDocument({ data: new Uint8Array(buffer), isEvalSupported: false, disableAutoFetch: true }).promise;
       var openMs = performance.now() - openStart;
@@ -810,6 +837,7 @@
       var batch = [];
       var bytes = pages.reduce(function (n, p) { return n + (p.byteSize || 0); }, 0);
       for (var i = from + 1; i <= total; i++) {
+        if (stale(w)) return;
         if (w.extract.cancelled) break;
         var page = await doc.getPage(i);
         var content = await page.getTextContent();
@@ -834,12 +862,15 @@
           await nextTick();
         }
         if (batch.length >= 25) {
+          if (stale(w)) return;
           await STORE.savePages(uid(), w.materialId, batch);
           batch = [];
         }
         if (w.extract.cancelled) break;
       }
+      if (stale(w)) return;
       if (batch.length) await STORE.savePages(uid(), w.materialId, batch);
+      if (stale(w)) return;
       var textMs = performance.now() - textStart;
       w.pages = pages.slice().sort(function (a, b) { return a.page - b.page; });
       w.timing = { openMs: openMs, textMs: textMs, totalMs: performance.now() - t0, bytes: bytes };
@@ -853,7 +884,9 @@
           status: "paused",
           updatedAt: nowIso(),
         });
-        await persistMaterial("paused");
+        if (stale(w)) return;
+        await persistMaterial("paused", w);
+        if (stale(w)) return;
         showError("추출을 중단했습니다. 이 화면에서 [이어서 추출]을 누르면 이어서 진행합니다.");
         w.extract.cancelled = false;
         renderStep2();
@@ -870,9 +903,12 @@
       w.extract.total = total;
       w.extract.done = total;
       await STORE.clearSession(uid(), "pending:" + w.hash);
-      await persistMaterial("text_ready");
+      if (stale(w)) return;
+      await persistMaterial("text_ready", w);
+      if (stale(w)) return;
       renderStep2();
     } catch (e) {
+      if (stale(w)) return;
       showError("PDF 처리 중 오류: " + (e && e.message ? e.message : String(e)));
       renderStep2();
     }
@@ -902,7 +938,9 @@
       } catch (e) {
         w.pages = [];
       }
+      if (stale(w)) return;
       if (w.file) await STORE.savePdf(uid(), w.materialId, w.file, { fileName: w.file.name });
+      if (stale(w)) return;
     }
     var last = w.pages.length ? w.pages[w.pages.length - 1].page : 0;
     w.step = 2;
@@ -911,9 +949,9 @@
     await runExtraction(last);
   }
 
-  async function persistMaterial(status) {
-    var w = S.wizard;
-    if (!w) return;
+  async function persistMaterial(status, owner) {
+    var w = owner || S.wizard;
+    if (stale(w)) return; // 계정이 바뀐 뒤의 이전 작업은 새 범위의 앱 DB에 쓰지 않는다.
     var d = db();
     var list = studyMaterials();
     var existing = list.filter(function (m) {
@@ -963,7 +1001,7 @@
     var norm = CORE.normalizeRoundList(w.rounds, w.pages.length);
     w.rounds = norm.rounds;
     w.roundWarnings = norm.warnings.slice(0, 6);
-    await persistMaterial("text_ready");
+    await persistMaterial("text_ready", w);
     renderStep2();
   }
 
@@ -983,7 +1021,7 @@
       status: "pending",
       warnings: [],
     });
-    await persistMaterial("text_ready");
+    await persistMaterial("text_ready", w);
     renderStep2();
   }
 
@@ -1038,7 +1076,7 @@
       if (w.aiRounds.exam.course && !w.meta.course) w.meta.course = w.aiRounds.exam.course;
       if (w.aiRounds.exam.year) w.year = w.aiRounds.exam.year;
     }
-    await persistMaterial("text_ready");
+    await persistMaterial("text_ready", w);
     renderStep2();
     toast("AI 회차 감지 결과를 적용했습니다. 페이지 범위를 확인해 주세요.");
   }
@@ -1050,7 +1088,7 @@
     if (!w) return;
     var round = w.rounds[index];
     if (!round) return;
-    await persistMaterial("reviewing");
+    await persistMaterial("reviewing", w);
     await openReview(w.materialId, round.roundId);
   }
 
@@ -1079,6 +1117,7 @@
   async function openReview(materialId, roundId) {
     api();
     clearError();
+    var ep = epoch;
     setBusy("회차 자료를 불러오는 중...");
     try {
       var m = findMaterial(materialId);
@@ -1086,11 +1125,13 @@
       var roundMeta = (m.rounds || []).filter(function (r) { return r.roundId === roundId; })[0];
       if (!roundMeta) throw new Error("회차를 찾지 못했습니다.");
       var allPages = await STORE.listPages(uid(), materialId);
+      if (ep !== epoch) return;
       if (!allPages.length) throw new Error("이 기기에 추출 텍스트가 없습니다. PDF를 다시 첨부해 이어서 진행해 주세요.");
       var roundPages = CORE.pagesInRound(allPages, roundMeta);
       var composed = PX.composeDocument(roundPages);
       var stored = findRound(roundId);
       var review = {
+        epoch: ep,
         materialId: materialId,
         roundId: roundId,
         roundMeta: roundMeta,
@@ -1132,6 +1173,7 @@
         toast("회차 자료 분리를 시작하려면 [AI로 자료 분리]를 눌러 주세요.");
       }
     } catch (e) {
+      if (ep !== epoch) return;
       showError(e.message || String(e));
       if (!S.wizard) closeWizardSilently();
     } finally {
@@ -1242,6 +1284,7 @@
         pages: roundPages,
         pageKinds: r.pages.map(function (p) { return p.kind || "text"; }),
       });
+      if (stale(r)) return;
       S.aiCalls.boundaries += 1;
       r.aiUsage.boundaries += 1;
       // 서버가 계산한 오프셋을 그대로 믿지 않고, 우리 원문에서 경계 인용을 다시 찾아 확인한다.
@@ -1360,6 +1403,7 @@
     setBusy("AI가 배점표 구조를 읽는 중(계산은 하지 않습니다)...");
     try {
       var data = await postConvert({ mode: "extract_rubric_structure", subject: r.material.subject, roundLabel: CORE.roundLabel(r.roundMeta), rubricText: text });
+      if (stale(r)) return;
       S.aiCalls.rubric += 1;
       r.aiUsage.rubric += 1;
       r.aiRubric = { structure: data.structure || {}, warnings: data.warnings || [], usedModel: data.usedModel };
@@ -1397,6 +1441,7 @@
       var doc = await pdfLib.getDocument({ data: new Uint8Array(buf), isEvalSupported: false }).promise;
       var analyzed = [];
       for (var i = 0; i < plan.pages.length; i++) {
+        if (stale(r)) return;
         var pageNo = plan.pages[i];
         var page = await doc.getPage(pageNo);
         var ops = await page.getOperatorList().catch(function () { return { fnArray: [] }; });
@@ -1426,6 +1471,7 @@
         setBusy("도식·표 확인 " + (i + 1) + "/" + plan.pages.length + "쪽...");
         await nextTick();
       }
+      if (stale(r)) return;
       r.visualsStatus = "checked";
       r.visualCandidates = CORE.pickVisualCandidates(analyzed, CORE.LIMITS.maxVisualPagesPerRound);
       r.visuals = r.visuals.filter(function (v) { return v && v.page; });
@@ -1450,8 +1496,10 @@
     try {
       var img = await renderPageDataUrl(r.materialId, pageNo, 1.3, 0.82);
       if (!img) throw new Error("원본 PDF가 이 기기에 없어 페이지 이미지를 만들 수 없습니다.");
+      if (stale(r)) return;
       await STORE.saveImage(uid(), r.materialId, pageNo, img);
       var data = await postConvert({ mode: "analyze_visual_page", subject: r.material.subject, page: pageNo, pageKind: (r.pages.filter(function (p) { return p.page === pageNo; })[0] || {}).kind || "text+image", images: [img] });
+      if (stale(r)) return;
       S.aiCalls.visual += 1;
       r.aiUsage.visual += 1;
       var existing = r.visuals.filter(function (v) { return v.page === pageNo; })[0];
@@ -1994,6 +2042,7 @@
   }
 
   async function persistDrafts(r) {
+    if (stale(r)) return; // 계정이 바뀐 뒤의 이전 작업은 새 범위의 앱 DB에 쓰지 않는다.
     try {
       var d = db();
       var list = studyRounds();
@@ -2251,6 +2300,7 @@
       saveDb();
       r.approved = true;
       await persistDrafts(r);
+      if (stale(r)) return;
       closeWizardSilently();
       await refreshOriginals();
       render();
@@ -2282,6 +2332,33 @@
       if (typeof root.updateExamQList === "function") root.updateExamQList();
     }
   }
+
+  // ---------------------------------------------------------------- 계정 전환 (2C)
+
+  /** 앱이 다른 범위(로컬/계정)로 바뀌었다. 이전 범위의 화면 상태를 모두 비우고 다시 그린다. */
+  function onScopeChanged() {
+    epoch += 1; // 진행 중이던 등록·검토·AI 작업은 이후 stale()로 멈춘다
+    clearTimeout(onTextEdit._t);
+    S.materials = [];
+    S.originalIds = {};
+    S.detailId = null;
+    S.wizard = null;
+    S.review = null;
+    S.viewer = { page: 1, zoom: 1, materialId: null };
+    S.aiCalls = { detectRounds: 0, boundaries: 0, visual: 0, rubric: 0 };
+    pdfCache = { materialId: null, doc: null };
+    try {
+      setBusy(null);
+      clearError();
+      closeWizardSilently();
+      closeMaterial();
+      var listEl = el("lib-list");
+      if (listEl) listEl.innerHTML = "";
+      var page = el("page-library");
+      if (page && page.classList.contains("active")) enter();
+    } catch (e) {}
+  }
+  if (typeof root.addEventListener === "function") root.addEventListener("cpla-scope-changed", onScopeChanged);
 
   // ---------------------------------------------------------------- exports
 

@@ -1,55 +1,243 @@
-    let db = { history: [], questions: [], flashcards: [], outlines: [], lastStudyDate: null, streak: 0, maxStreak: 0, studyLog: {} };
+    const AG = window.CPLAAccountGuard;
+    const DEFAULT_DB = () => ({ history: [], questions: [], flashcards: [], outlines: [], lastStudyDate: null, streak: 0, maxStreak: 0, studyLog: {} });
+    let db = DEFAULT_DB();
 
-    // 동기화 완료·실패·용량 초과 상태를 모든 화면의 헤더에 표시한다(§5.8, H8). '대기' 상태는 보안 트랙(9.4)에서 추가한다.
+    // 동기화 대기·완료·실패·용량 초과·확인 필요 상태를 모든 화면의 헤더에 표시한다(§5.8, H8). 로그인하지 않았거나(local_only) 상태를 모르면(unknown) 숨긴다.
+    // conflict(누르면 해결 선택)와 failed(누르면 다시 시도)는 배지가 버튼이다.
     const SYNC_BADGE_STYLES = {
+      pending: ['bg-amber-50 text-amber-700 border border-amber-200', '동기화 대기'],
       synced: ['bg-emerald-50 text-emerald-700 border border-emerald-200', '클라우드 동기화 완료'],
       failed: ['bg-rose-50 text-rose-700 border border-rose-200', '클라우드 동기화 실패'],
       too_large: ['bg-rose-50 text-rose-700 border border-rose-200', '저장 용량 초과 · 동기화 중단'],
+      conflict: ['bg-orange-50 text-orange-700 border border-orange-300', '동기화 확인 필요'],
     };
+    function syncBadgeTitle(d) {
+      const err = d.lastError ? ' (' + String(d.lastError) + ')' : '';
+      switch (d.state) {
+        case 'pending': return d.pendingReason === 'first_sync'
+          ? '클라우드 상태를 확인하는 중입니다. 이 기기에 저장한 변경은 확인이 끝나면 올립니다.'
+          : '서버 응답을 기다리는 중이거나 아직 올리지 못한 변경이 있습니다. 이 기기에는 저장되어 있습니다.';
+        case 'synced': return '서버에 저장된 것을 확인했습니다.';
+        case 'failed': return '클라우드에 올리지 못했습니다' + err + '. 이 기기에는 저장되어 있습니다. 누르면 다시 시도합니다.';
+        case 'too_large': return '데이터가 클라우드 저장 한도를 넘어 동기화를 멈췄습니다. 이 기기에는 저장되어 있습니다.';
+        case 'conflict': return '이 기기의 변경과 다른 기기의 변경이 모두 있어 업로드를 멈췄습니다. 누르면 어느 쪽을 쓸지 선택합니다.';
+        default: return '';
+      }
+    }
     function renderSyncStatusBadge(detail) {
       const el = document.getElementById('header-sync-status');
       if (!el) return;
       const d = detail || (window.CPLACloudStatus || {});
       const entry = SYNC_BADGE_STYLES[d.state];
-      if (!entry) { el.classList.add('hidden'); el.textContent = ''; return; }
-      el.className = 'shrink-0 text-[10px] font-bold px-3 py-1.5 rounded-full transition-colors ' + entry[0];
+      if (!entry) { el.classList.add('hidden'); el.textContent = ''; el.removeAttribute('role'); el.removeAttribute('tabindex'); return; }
+      const actionable = d.state === 'conflict' || d.state === 'failed';
+      el.className = 'shrink-0 text-[10px] font-bold px-3 py-1.5 rounded-full transition-colors ' + entry[0] + (actionable ? ' cursor-pointer' : '');
       el.textContent = entry[1];
-      el.title = d.lastError ? String(d.lastError) : '';
+      el.title = syncBadgeTitle(d);
+      el.setAttribute('role', actionable ? 'button' : 'status');
+      if (actionable) el.tabIndex = 0; else el.removeAttribute('tabindex');
     }
     window.addEventListener('cpla-cloud-status', (e) => renderSyncStatusBadge(e && e.detail));
+    function onSyncBadgeActivate() {
+      const st = (window.CPLACloudStatus || {}).state;
+      if (st === 'conflict') openConflictDialog();
+      else if (st === 'failed' && window.CPLASync) window.CPLASync.retry();
+    }
+    document.addEventListener('click', (e) => { if (e.target && e.target.closest && e.target.closest('#header-sync-status')) onSyncBadgeActivate(); });
+    document.addEventListener('keydown', (e) => {
+      if ((e.key === 'Enter' || e.key === ' ') && e.target && e.target.id === 'header-sync-status') { e.preventDefault(); onSyncBadgeActivate(); }
+    });
     let editingFcId = null; let editingOutlineId = null; let editingExamId = null; let chartInstances = {};
 
-    window.onload = () => {
+    /* ===== 계정 범위(2C, 작업 8.3) =====
+       메모리 앱 DB는 한 범위(local 또는 로그인 계정)의 데이터만 담는다. 저장 키는 cpla_db_v5:{scope}이고, 이전 버전의 공용 키(nomusa_db_v4)는 어느 범위로도 자동으로 불러오지 않는다(사용자 동작으로만 내보내기·가져오기·정리, 아래 "이전 버전 공용 데이터").
+       인증 결과(또는 5초 시간 초과)가 나오기 전에는 어떤 범위도 열지 않는다. 범위 전환 순서는 applyScope 한 곳에 있다.
+       판단 규칙(키·세대·해시 비교)은 js/account-guard.js, 클라우드 연결은 js/firebase.js가 맡는다. */
+    let appPhase = 'waiting';          // 'waiting' → 'ready' | 'local_timeout' → 'ready'
+    let appScope = null;               // 메모리 DB가 속한 범위('local' | 정리된 uid). 열기 전에는 null
+    let appScopeUid = null;            // 원래 uid(로그인) 또는 null
+    let appScopeReady = false;
+    let scopeSwitching = false;        // 인증 변경~데이터 교체 사이(계약 C3). 이 동안 saveDB는 쓰지 않는다.
+    let authGuard = AG.makeGuard();    // 인증 세대. 계정이 바뀔 때마다(같은 uid 재로그인 포함) 증가한다.
+    let scopeGeneration = NaN;         // 메모리 DB를 불러온 때의 인증 세대
+    let dbRev = 0;                     // 메모리 DB가 바뀔 때마다 증가(해시 계산 중 변경 감지용)
+    const authWaitStartedAt = Date.now();
+
+    /** 인증 확인 중 화면. 이 동안은 클릭이 막혀 저장·수정이 일어나지 않는다. */
+    function setScopeLoading(on) {
+      let el = document.getElementById('scope-loading');
+      if (!on) { if (el) el.remove(); return; }
+      if (el || !document.body) return;
+      el = document.createElement('div');
+      el.id = 'scope-loading';
+      el.setAttribute('role', 'status');
+      el.style.cssText = 'position:fixed;inset:0;z-index:9000;display:flex;align-items:center;justify-content:center;background:rgba(248,250,252,.94);font-weight:800;color:#475569;font-size:14px';
+      el.textContent = '불러오는 중…';
+      document.body.appendChild(el);
+    }
+
+    function showScopeNotice(text) {
+      hideScopeNotice();
+      if (!document.body) return;
+      const el = document.createElement('div');
+      el.id = 'scope-notice';
+      el.setAttribute('role', 'alert');
+      el.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:9500;display:flex;gap:12px;align-items:center;justify-content:center;padding:10px 16px;background:#fef3c7;color:#92400e;font-size:12px;font-weight:800';
+      const msg = document.createElement('span');
+      msg.textContent = text;
+      const close = document.createElement('button');
+      close.type = 'button';
+      close.textContent = '닫기';
+      close.style.cssText = 'font-weight:800;text-decoration:underline';
+      close.onclick = hideScopeNotice;
+      el.append(msg, close);
+      document.body.appendChild(el);
+    }
+    function hideScopeNotice() { const el = document.getElementById('scope-notice'); if (el) el.remove(); }
+
+    /** 이 범위의 저장 키에 데이터가 있는지. 첫 수신 판단의 localExists 입력이다. */
+    function appScopeHasData() {
+      if (!appScopeReady || appScope == null) return false;
+      try { return localStorage.getItem(AG.dbKey(appScope)) != null; } catch (e) { return false; }
+    }
+
+    /** 기본값 + 이 범위의 저장 데이터. 읽을 수 없는 값은 지우지 않고 별도 키에 보존한다. */
+    function loadScopeDb(scope) {
+      let stored = null;
       try {
-        const saved = localStorage.getItem('nomusa_db_v4');
-        if (saved) { 
-          const parsed = JSON.parse(saved);
-          db = { ...db, ...parsed };
-          if (!db.maxStreak) db.maxStreak = db.streak || 0;
-          for (let date in db.studyLog) {
-            if (typeof db.studyLog[date] === 'number') {
-              db.studyLog[date] = { fc: db.studyLog[date], outline: 0, exam: 0 };
-            }
-          }
+        const raw = localStorage.getItem(AG.dbKey(scope));
+        if (raw) {
+          try { stored = JSON.parse(raw); } catch (e) { try { localStorage.setItem(AG.dbKey(scope) + ':corrupt', raw); } catch (e2) {} }
         }
-        try { localStorage.removeItem('gemini_api_key'); } catch(e) {}
-      } catch(e) {}
-      updateStreak(); renderDashboard();
+      } catch (e) {}
+      return AG.buildScopeDb(DEFAULT_DB(), stored);
+    }
+
+    function appHashSubtle() { return (window.crypto && window.crypto.subtle) || null; }
+    /** 앱 DB 값의 해시. 구버전 형식을 같은 모양으로 정규화한 뒤 계산하므로 메모리 DB와 클라우드 값이 같은 기준으로 비교된다. */
+    function hashAppDb(value) { return AG.hashValue(AG.buildScopeDb(DEFAULT_DB(), value), appHashSubtle()); }
+
+    /** 클라우드에서 받은 값으로 메모리 DB와 이 범위의 저장 키를 바꾼다(첫 수신 adopt_cloud, 이후 수신 adopt_cloud 전용). 업로드를 시작하지 않는다. */
+    function replaceAppDB(cloudDb) {
+      if (!appScopeReady || appScope == null) return false;
+      db = AG.buildScopeDb(DEFAULT_DB(), cloudDb);
+      dbRev++;
+      try { localStorage.setItem(AG.dbKey(appScope), JSON.stringify(db)); return true; } catch (e) {
+        showMsg('클라우드에서 받은 데이터를 이 기기에 저장하지 못했습니다. 화면에는 반영되어 있습니다.');
+        return false;
+      }
+    }
+
+    function scopeLabel() {
+      if (!appScopeUid) return '로컬 모드(로그인 없음)';
+      const u = window.currentUser;
+      return '로그인 계정' + (u && u.uid === appScopeUid && (u.displayName || u.email) ? ' (' + (u.displayName || u.email) + ')' : '');
+    }
+
+    /** 현재 보이는 화면을 다시 그린다. 시험·결과 화면은 이전 범위의 상태이므로 대시보드로 나간다. */
+    function rerenderAppPage(leaveExam) {
+      const active = (id) => { const p = document.getElementById('page-' + id); return !!(p && p.classList.contains('active')); };
+      if (leaveExam && (active('exam') || active('result'))) { navigate('dashboard'); return; }
+      if (active('dashboard')) renderDashboard();
+      if (active('flashcard')) renderDueFlashcards();
+      if (active('exam')) updateExamQList();
+      if (active('blank')) renderOutlineList();
+      if (active('library') && window.CPLAStudyLibrary) window.CPLAStudyLibrary.render();
+    }
+
+    /** 이전 범위의 화면·진행 상태를 비운다(메모리 DB 교체와 같은 시점). */
+    function resetScreenState() {
+      dueCards = []; dueOutlines = []; currentCard = null;
+      editingFcId = null; editingOutlineId = null; editingExamId = null;
+      blankState = { outline: null, lines: [], answers: [], activeInput: null };
+      fcClozeState = { answers: [], activeInput: null };
+      tempConvertResults = []; tempConvertType = ''; tempConvertSubject = '';
+      lastExamResultRecord = null; __examResultContextRecord = null; lastExamGroundingPack = null;
+      examSaveIndicator = null;
+    }
+
+    /**
+     * 범위 전환. 순서(설계 §3.3 + 8.3 조건):
+     *  (a) 이전 계정 수신 해제 (b) 첫 수신 완료·충돌 표시 초기화 — firebase.js의 resetCloudSync
+     *  (c) 인증 세대 증가 (d) 진행 중인 응시 저장·예약 저장·비동기 응답 무효화 (e) 메모리 DB를 기본값 + 새 범위 데이터로 교체 (f) 화면 다시 그리기와 이벤트
+     * 한 번의 동기 실행이다. 그 사이에는 saveDB가 쓰지 않는다.
+     */
+    function applyScope(uid) {
+      const scope = AG.scopeId(uid);
+      scopeSwitching = true;
+      try {
+        abandonExamForScopeChange();                    // (d) 응시 중 답안은 이전 uid 키에 마지막으로 저장한 뒤 비운다
+        if (typeof window.resetCloudSync === 'function') window.resetCloudSync(); // (a)(b)
+        authGuard = AG.nextGeneration(authGuard, uid);  // (c) 이후 이전 세대의 토큰은 모두 무효다
+        appScopeReady = false;
+        appScope = scope; appScopeUid = uid;
+        db = loadScopeDb(scope);                        // (e) 이전 범위와 병합하지 않는다
+        dbRev++;
+        resetScreenState();
+        scopeGeneration = authGuard.generation;
+        appScopeReady = true;
+      } finally { scopeSwitching = false; }
+      setScopeLoading(false);
+      updateStreak();
       updateConvertInputUi();
+      rerenderAppPage(true);                            // (f)
+      try {
+        window.dispatchEvent(new CustomEvent('cpla-scope-changed', { detail: { scope, uid, generation: authGuard.generation } }));
+      } catch (e) {}
+      examRecoveryChecked = false;
       startExamSessionRecoveryWatch();
+      renderLegacyDataSection();
+      maybeShowLegacyNotice();                          // 이전 버전 공용 데이터: 안내만 한다(8.5). 어느 범위에도 불러오지 않는다.
+    }
+
+    /** firebase.js의 onAuthStateChanged가 부른다. uidOrNull: 로그인 uid 또는 null(로그아웃). */
+    function switchAppScope(uidOrNull) {
+      const uid = uidOrNull || null;
+      if (appPhase === 'local_timeout') {
+        // 늦게 끝난 인증도 일반 범위 전환이다. 로컬 데이터는 계정으로 옮기거나 올리지 않는다.
+        if (AG.decideLateAuth({ openedAsLocal: true, localHasData: appScopeHasData() }) !== 'switch_scope') return;
+        appPhase = 'ready';
+        hideScopeNotice();
+        if (uid === null) return; // 로컬 → 로컬: 이미 열려 있다. 다시 읽으면 저장되지 않은 메모리 변경을 잃을 수 있다.
+      } else if (appPhase === 'waiting') {
+        appPhase = 'ready';
+      }
+      applyScope(uid);
+    }
+
+    /** 5초 안에 인증 결과가 없으면(또는 firebase 초기화가 실패하면) 로컬 모드로 연다. */
+    function openAsLocalTimeout() {
+      if (appPhase !== 'waiting') return;
+      appPhase = 'local_timeout';
+      applyScope(null);
+      showScopeNotice('로그인 상태를 확인하지 못해 로컬 모드로 열었습니다.');
+    }
+    function checkAuthWait() {
+      if (appPhase !== 'waiting') return;
+      const d = AG.resolveAuthWait({ authResult: undefined, elapsedMs: Date.now() - authWaitStartedAt });
+      if (d === 'use_local_timeout') openAsLocalTimeout(); else setTimeout(checkAuthWait, 50);
+    }
+    setTimeout(checkAuthWait, AG.AUTH_WAIT_MS);
+    setScopeLoading(true);
+
+    window.onload = () => {
+      try { localStorage.removeItem('gemini_api_key'); } catch(e) {}
+      if (appPhase === 'waiting') setScopeLoading(true);
     };
 
-    /** 저장 성공 여부를 반환한다(2B §2.1). 기존 호출부는 반환값을 무시해도 동작이 같다. */
-    function saveDB() { 
-      try { localStorage.setItem('nomusa_db_v4', JSON.stringify(db)); } catch(e) {
+    /** 저장 성공 여부를 반환한다(2B §2.1). 기존 호출부는 반환값을 무시해도 동작이 같다. 항상 메모리 DB가 속한 범위의 키에 쓴다(계약 C3). */
+    function saveDB() {
+      if (!appScopeReady || scopeSwitching || appScope == null) { console.warn('saveDB: 범위가 열리지 않았거나 전환 중이라 저장하지 않았습니다.'); return false; }
+      try { localStorage.setItem(AG.dbKey(appScope), JSON.stringify(db)); } catch(e) {
         // 저장 실패(용량 초과 등)를 조용히 넘기면 사용자가 데이터를 잃은 줄 모른다.
         const msg = (window.CPLAStudyCore && window.CPLAStudyCore.describeLocalSaveError)
           ? window.CPLAStudyCore.describeLocalSaveError(e)
           : '이 기기에 저장하지 못했습니다. 기존 데이터는 그대로 두었습니다.';
         showMsg(msg);
         return false;
-      } 
-      if (window.triggerCloudSave) window.triggerCloudSave(); 
+      }
+      dbRev++;
+      if (window.triggerCloudSave) window.triggerCloudSave();
       return true;
     }
 
@@ -194,17 +382,25 @@
       document.addEventListener('MSFullscreenChange', sync);
     }
 
-    function customConfirm(msg, onConfirm) {
+    /** opts(선택): { okLabel, cancelLabel } 이 확인창에서만 버튼 문구를 바꾼다. msg는 HTML로 넣으므로 사용자 입력은 escapeHtml 한 뒤 넘긴다. */
+    let confirmHideTimer = null; // 확인 콜백 안에서 다음 확인창을 열 때(2단계 확인), 앞 창의 지연 숨김이 새 창을 닫지 않게 한다.
+    function customConfirm(msg, onConfirm, opts) {
+      clearTimeout(confirmHideTimer);
       const modal = document.getElementById('confirm-modal');
       const content = document.getElementById('confirm-modal-content');
       document.getElementById('confirm-msg').innerHTML = msg.replace(/\n/g, '<br>');
+      const okBtn = document.getElementById('confirm-ok');
+      const cancelBtn = document.getElementById('confirm-cancel');
+      if (!okBtn.dataset.label) { okBtn.dataset.label = okBtn.textContent; cancelBtn.dataset.label = cancelBtn.textContent; }
+      okBtn.textContent = (opts && opts.okLabel) || okBtn.dataset.label;
+      cancelBtn.textContent = (opts && opts.cancelLabel) || cancelBtn.dataset.label;
       
       modal.classList.remove('hidden');
       setTimeout(() => content.classList.replace('scale-95', 'scale-100'), 10);
 
       const close = () => {
         content.classList.replace('scale-100', 'scale-95');
-        setTimeout(() => modal.classList.add('hidden'), 150);
+        confirmHideTimer = setTimeout(() => modal.classList.add('hidden'), 150);
         document.getElementById('confirm-ok').onclick = null;
         document.getElementById('confirm-cancel').onclick = null;
       };
@@ -241,6 +437,7 @@
           window.CPLAStudyLibrary.enter();
         }
       }
+      if (id === 'settings') renderLegacyDataSection();
       if (id === 'blank') { document.getElementById('blank-list-view').classList.remove('hidden'); document.getElementById('blank-quiz-view').classList.add('hidden'); renderOutlineList(); }
     }
 
@@ -1077,11 +1274,13 @@
     function updateStreak() {
       const today = getToday();
       const yesterday = getYesterday();
+      const before = db.streak + '|' + db.maxStreak;
       if (db.lastStudyDate === today || db.lastStudyDate === yesterday) { /* 유지 */ } 
       else if (db.lastStudyDate !== null) db.streak = 0;
       
       if (db.streak > (db.maxStreak || 0)) db.maxStreak = db.streak;
-      saveDB();
+      // 바뀐 것이 없으면 저장하지 않는다: 시작할 때마다 기본값을 저장하면 빈 범위에 "로컬 데이터"가 생겨 첫 수신 판단이 어긋난다.
+      if (before !== db.streak + '|' + db.maxStreak) saveDB();
     }
 
     function markStudiedToday(type = 'fc') {
@@ -3236,9 +3435,13 @@
     // ---- 복구 ----
 
     /** 인증 첫 결과(와 로그인 계정이면 첫 동기화)를 기다린 뒤 보존 세션을 확인한다. 그 전에는 어떤 키도 읽지 않는다. */
+    let examRecoveryWatch = null;
     function startExamSessionRecoveryWatch() {
+      clearInterval(examRecoveryWatch); // 계정이 바뀔 때마다 새 계정 기준으로 다시 확인한다.
       const t0 = Date.now();
-      const iv = setInterval(() => {
+      const gen = authGuard.generation;
+      const iv = examRecoveryWatch = setInterval(() => {
+        if (gen !== authGuard.generation) { clearInterval(iv); return; }
         const authed = examAuthChecked();
         const synced = authed && (!window.currentUser || window.isFirstSyncDone === true);
         const waited = Date.now() - t0;
@@ -3247,6 +3450,35 @@
           offerExamSessionRecovery(authed, synced);
         }
       }, 250);
+    }
+
+    /** 계정 전환 때(applyScope 안에서 동기로 호출): 응시 중 답안을 이전 계정 키에 마지막으로 저장하고, 메모리 세션과 응시 화면을 비운다. */
+    function abandonExamForScopeChange() {
+      if (examSession) {
+        const s = examSession;
+        stopExamSessionAutosave();
+        try {
+          if (!s.pendingResult && s.items[0]) { s.items[0].answers = { ...examState.answers }; s.items[0].currPage = examState.currPage; }
+          const savedAt = Date.now();
+          const raw = EXAM_SESSION.serializeSession(s, savedAt);
+          // localStorage 쓰기는 이 호출 안에서 끝난다. 실패하면 IndexedDB(이전 uid의 DB)로 이어진다.
+          writeExamSessionLayers(s.uid, raw, savedAt, !!s.pendingResult).then((res) => {
+            if (!res.ok) showMsg('계정이 바뀌어 응시 중이던 답안을 임시 저장하지 못했습니다.');
+          }).catch(() => {});
+        } catch (e) { showMsg('계정이 바뀌어 응시 중이던 답안을 임시 저장하지 못했습니다.'); }
+      }
+      examSession = null; examSessionUidPending = false; examSessionIdbMayExist = false; examSaveSeq++;
+      examRecovery = null; pendingExamSave = null;
+      if (examState.timer) clearInterval(examState.timer);
+      examState = { subject: '', question: '', rubric: '', time: 0, seconds: 0, totalPage: 5, currPage: 1, timer: null, answers: {}, uploadedRubricText: '' };
+      setExamSaveStatus('idle');
+      renderExamSessionBanner();
+      renderExamPendingPanel();
+      removeExamSubmitError();
+      const room = document.getElementById('exam-room'); const setup = document.getElementById('exam-setup');
+      if (room) room.style.display = 'none';
+      if (setup) setup.style.display = 'block';
+      exitFullScreen();
     }
 
     async function readExamSessionCandidates(uid) {
@@ -3409,7 +3641,11 @@
     // 방금 저장한 결과의 클라우드 동기화 표시용. cloud는 saveDB() 직전에 'pending'으로 시작해 cpla-cloud-status 이벤트로만 바뀐다.
     let examSaveIndicator = null; // { recordId, cloud }
 
-    function trackExamCloudStart(record) { examSaveIndicator = { recordId: record.id, cloud: 'pending' }; }
+    // 충돌 중에는 업로드가 멈춰 있어 상태 이벤트가 더 오지 않으므로, 시작부터 "확인 필요"로 보인다.
+    function trackExamCloudStart(record) {
+      const conflicted = window.CPLACloudStatus && window.CPLACloudStatus.state === 'conflict';
+      examSaveIndicator = { recordId: record.id, cloud: conflicted ? 'conflict' : 'pending' };
+    }
 
     /** 결과 화면의 "이 기기에 저장됨"과 "클라우드 동기화" 표시. 방금 저장한 그 기록을 보고 있을 때만 보인다. */
     function renderExamResultSaveStatus() {
@@ -3418,7 +3654,7 @@
       const show = examSaveIndicator && lastExamResultRecord && String(lastExamResultRecord.id) === String(examSaveIndicator.recordId);
       if (!show) { el.classList.add('hidden'); el.innerHTML = ''; return; }
       const st = EXAM_SESSION.describeSaveStatus({ deviceSaved: true, loggedIn: !!window.currentUser, cloudState: examSaveIndicator.cloud });
-      const tone = (s) => s === 'synced' ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : s === 'failed' ? 'bg-rose-50 text-rose-700 border-rose-200' : 'bg-slate-50 text-slate-600 border-slate-200';
+      const tone = (s) => s === 'synced' ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : s === 'failed' ? 'bg-rose-50 text-rose-700 border-rose-200' : s === 'conflict' ? 'bg-orange-50 text-orange-700 border-orange-300' : 'bg-slate-50 text-slate-600 border-slate-200';
       el.innerHTML =
         `<span class="inline-flex items-center px-2.5 py-1 rounded-full border text-[11px] font-bold bg-emerald-50 text-emerald-700 border-emerald-200">${escapeHtml(st.device.text)}</span>` +
         `<span class="inline-flex items-center px-2.5 py-1 rounded-full border text-[11px] font-bold ${tone(st.cloud.state)}">${escapeHtml(st.cloud.text)}</span>`;
@@ -3426,7 +3662,10 @@
     }
     window.addEventListener('cpla-cloud-status', (e) => {
       const state = e && e.detail && e.detail.state;
-      if (examSaveIndicator && (state === 'synced' || state === 'failed' || state === 'too_large')) {
+      if (!examSaveIndicator) return;
+      // pending·conflict는 이후 저장이 만든 상태일 수 있으므로, 이 결과가 이미 서버 저장을 확인받았으면 되돌리지 않는다.
+      const later = state === 'pending' || state === 'conflict';
+      if (state === 'synced' || state === 'failed' || state === 'too_large' || (later && examSaveIndicator.cloud !== 'synced')) {
         examSaveIndicator.cloud = state;
         renderExamResultSaveStatus();
       }
@@ -3640,6 +3879,7 @@
         return;
       }
       const submitBtn = document.getElementById('exam-submit-btn');
+      const submitGeneration = authGuard.generation; // 채점 응답이 계정 전환 뒤에 오면 새 범위의 기록에 넣지 않는다.
 
       await runAiButtonAction({
         button: submitBtn,
@@ -3687,6 +3927,10 @@
         },
         emptyFallback: '채점 결과를 받지 못했습니다. 잠시 후 다시 시도해주세요.',
         onSuccess: ({ result, fullAnswer }) => {
+          if (submitGeneration !== authGuard.generation) {
+            showMsg('채점 중에 계정이 바뀌어 결과를 기록에 저장하지 않았습니다. 이전 계정으로 다시 로그인하면 임시 저장된 답안으로 이어서 채점할 수 있습니다.');
+            return;
+          }
           result.details = result.details || {};
           result.details.issue = result.details.issue || 0;
           result.details.law = result.details.law || 0;
@@ -3747,6 +3991,7 @@
           }
         },
         onError: (msg) => {
+          if (submitGeneration !== authGuard.generation) return;
           // 채점이 실패해도 시험 화면과 작성 답안을 유지한다(바로 재제출 가능).
           document.getElementById('exam-setup').style.display = 'none';
           document.getElementById('exam-room').style.display = 'block';
@@ -4749,12 +4994,134 @@
       navigate('result');
     }
 
-    function exportDB() { const blob = new Blob([JSON.stringify(db, null, 2)], { type: 'application/json' }); const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `nomusa_backup_${getToday()}.json`; a.click(); showMsg("✅ 백업 파일이 다운로드되었습니다."); }
+    /** 현재 범위의 데이터만 내려받는다(파일명에 계정 식별자를 넣지 않는다). 다운로드를 시작했는지만 반환한다. 파일이 저장됐는지는 알 수 없다. */
+    function exportDB() { return downloadBackupFile(db, 'nomusa_backup'); }
+
+    /** data를 JSON 파일로 내려받게 한다. prefix로 어느 데이터인지 구분한다(계정 식별자·이메일은 넣지 않는다). rawText가 문자열이면 data 대신 그 원문을 그대로 쓴다(이전 데이터 내보내기). */
+    function downloadBackupFile(data, prefix, rawText) {
+      if (!appScopeReady) { showMsg('데이터를 불러오는 중입니다. 잠시 후 다시 시도해 주세요.'); return false; }
+      try {
+        const url = URL.createObjectURL(new Blob([typeof rawText === 'string' ? rawText : JSON.stringify(data, null, 2)], { type: 'application/json' }));
+        const a = document.createElement('a'); a.href = url; a.download = `${prefix}_${getToday()}.json`;
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        showMsg('백업 파일 다운로드를 시작했습니다. 저장된 파일을 확인해 주세요.');
+        return true;
+      } catch (e) { showMsg('백업 파일을 만들지 못했습니다: ' + String((e && e.message) || e)); return false; }
+    }
+
+    /**
+     * 교체·삭제 전에 백업 파일을 먼저 받게 하는 공용 흐름(8.4 충돌 해결, 8.5 이전 데이터 가져오기·정리가 쓴다).
+     * downloadFn: 다운로드를 시작하고 시작했으면 true를 돌려주는 함수(기본: 현재 범위 exportDB). 다운로드 시작은 저장 성공이 아니므로,
+     * 사용자가 "저장했습니다"를 누른 뒤에만 onConfirmed를 부른다. 시작에 실패하면 onConfirmed를 부르지 않는다.
+     */
+    function confirmBackupSaved(downloadFn, onConfirmed, message) {
+      const started = (typeof downloadFn === 'function' ? downloadFn : exportDB)();
+      if (started === false) { showMsg('백업 파일을 만들지 못해 진행하지 않았습니다. 데이터는 그대로입니다.'); return false; }
+      customConfirm((message ? message + '\n\n' : '') + '백업 파일 다운로드를 시작했습니다.\n다운로드 폴더에 파일이 실제로 저장되었는지 확인한 뒤 [저장했습니다]를 눌러 주세요.\n저장을 확인하지 못했다면 [취소]를 누르세요. 데이터는 바뀌지 않습니다.', onConfirmed, { okLabel: '저장했습니다', cancelLabel: '취소' });
+      return true;
+    }
+
+    /* ===== 동기화 충돌 해결(2C 8.4, 설계 §3.4·D4) =====
+       자동 병합은 없다. 사용자가 고른 뒤, 버려지는 쪽을 백업 파일로 내려받고 [저장했습니다]를 누른 경우에만 교체·업로드한다.
+       판단(세대·클라우드 값 변경·백업 확인)은 account-guard의 decideConflictResolution, 실행은 firebase.js의 window.CPLASync가 한다. */
+    let conflictPrompted = false; // 이번 충돌에서 안내를 이미 띄웠는가. 충돌이 풀리거나 범위가 바뀌면 다시 false
+    function closeConflictDialog() { const el = document.getElementById('sync-conflict-dialog'); if (el) el.remove(); }
+
+    function openConflictDialog() {
+      const c = window.CPLASync && window.CPLASync.getConflict();
+      if (!c || document.getElementById('sync-conflict-dialog')) return;
+      const wrap = document.createElement('div');
+      wrap.id = 'sync-conflict-dialog';
+      wrap.setAttribute('role', 'dialog'); wrap.setAttribute('aria-modal', 'true'); wrap.setAttribute('aria-labelledby', 'sync-conflict-title');
+      wrap.className = 'fixed inset-0 z-[9800] flex items-center justify-center bg-black/50 backdrop-blur-sm';
+      const box = document.createElement('div');
+      box.className = 'bg-white rounded-2xl p-6 max-w-sm w-[90%] shadow-2xl';
+      const title = document.createElement('div');
+      title.id = 'sync-conflict-title'; title.className = 'font-black text-slate-800 mb-2'; title.textContent = '동기화 확인 필요';
+      const body = document.createElement('p');
+      body.className = 'text-sm text-slate-600 mb-1 leading-relaxed';
+      body.textContent = '이 기기의 미동기화 변경과 다른 기기에서 저장한 변경이 모두 있습니다.';
+      const note = document.createElement('p');
+      note.className = 'text-xs text-slate-500 mb-4 leading-relaxed';
+      note.textContent = c.cloudDb
+        ? '어느 쪽을 쓸지 고르세요. 쓰지 않는 쪽은 먼저 백업 파일로 저장합니다. 자동으로 합치지 않습니다.'
+        : '클라우드에 데이터가 없습니다. 이 기기 데이터를 올릴 수 있습니다.';
+      const mk = (label, cls, fn, disabled) => {
+        const b = document.createElement('button');
+        b.type = 'button'; b.textContent = label; b.disabled = !!disabled;
+        b.className = 'w-full py-2.5 mb-2 font-bold rounded-xl active:scale-95 transition-transform disabled:opacity-40 ' + cls;
+        b.onclick = fn; return b;
+      };
+      box.append(title, body, note,
+        mk('이 기기 데이터 유지', 'bg-emerald-500 text-white hover:bg-emerald-600', () => resolveSyncConflict('keep_local')),
+        mk('클라우드 데이터 사용', 'bg-blue-500 text-white hover:bg-blue-600', () => resolveSyncConflict('use_cloud'), !c.cloudDb),
+        mk('나중에', 'bg-slate-100 text-slate-600 hover:bg-slate-200', closeConflictDialog));
+      wrap.appendChild(box);
+      document.body.appendChild(wrap);
+    }
+
+    const CONFLICT_RESULT_MESSAGES = {
+      stale: '계정이 바뀌어 중단했습니다. 아무것도 바꾸지 않았습니다.',
+      no_conflict: '충돌 상태가 이미 바뀌었습니다. 아무것도 바꾸지 않았습니다.',
+      cloud_changed: '그 사이 클라우드 데이터가 다시 바뀌어 중단했습니다. 아무것도 덮어쓰지 않았습니다. 상단의 [동기화 확인 필요]를 눌러 다시 확인해 주세요.',
+      local_changed: '백업한 뒤 이 기기 데이터가 바뀌어 중단했습니다. 아무것도 바꾸지 않았습니다. 다시 선택해 주세요.',
+      busy: '다른 동기화 작업이 진행 중입니다. 잠시 후 다시 시도해 주세요.',
+      too_large: '이 기기 데이터가 클라우드 저장 한도를 넘어 올리지 못했습니다. 아무것도 바꾸지 않았습니다.',
+      no_cloud_data: '클라우드에 사용할 데이터가 없습니다. 아무것도 바꾸지 않았습니다.',
+      backup_not_confirmed: '백업 저장을 확인하지 않아 진행하지 않았습니다. 아무것도 바꾸지 않았습니다.',
+      failed: '처리하지 못했습니다. 아무것도 바꾸지 않았습니다. 잠시 후 다시 시도해 주세요.',
+    };
+    function reportConflictResult(res, okText) {
+      if (res && res.ok) { showMsg(okText); return; }
+      showMsg(CONFLICT_RESULT_MESSAGES[res && res.reason] || CONFLICT_RESULT_MESSAGES.failed);
+    }
+
+    function resolveSyncConflict(choice) {
+      closeConflictDialog();
+      const sync = window.CPLASync;
+      const c = sync && sync.getConflict();
+      if (!c) { showMsg(CONFLICT_RESULT_MESSAGES.no_conflict); return; }
+      if (choice === 'keep_local') {
+        const run = (backupConfirmed) => {
+          showMsg('이 기기 데이터를 올리는 중입니다…');
+          sync.resolveKeepLocal(c, { backupConfirmed }).then((res) => reportConflictResult(res, '이 기기 데이터를 클라우드에 저장했습니다.'));
+        };
+        if (!c.cloudDb) { run(false); return; } // 클라우드에 문서가 없다: 버려지는 클라우드 데이터가 없어 백업이 필요 없다.
+        confirmBackupSaved(() => downloadBackupFile(c.cloudDb, 'cpla_cloud_backup'), () => run(true),
+          '이 기기 데이터를 올리면 클라우드의 현재 데이터가 바뀝니다.\n먼저 클라우드 데이터를 백업 파일로 저장합니다.');
+      } else if (choice === 'use_cloud') {
+        let backedUpRev = null;
+        confirmBackupSaved(() => { backedUpRev = window.getAppDbRev(); return downloadBackupFile(db, 'cpla_local_backup'); },
+          () => reportConflictResult(sync.resolveUseCloud(c, { backupConfirmed: true, localRev: backedUpRev }), '클라우드 데이터로 바꿨습니다.'),
+          '클라우드 데이터를 쓰면 이 기기의 미동기화 변경이 사라집니다.\n먼저 이 기기 데이터를 백업 파일로 저장합니다.');
+      }
+    }
+    window.addEventListener('cpla-scope-changed', () => { conflictPrompted = false; closeConflictDialog(); });
+    window.addEventListener('cpla-cloud-status', (e) => {
+      const state = e && e.detail && e.detail.state;
+      if (state === 'conflict') { if (!conflictPrompted) { conflictPrompted = true; openConflictDialog(); } }
+      else { conflictPrompted = false; closeConflictDialog(); }
+    });
+
     function importDB() { document.getElementById('import-file-input').click(); }
     
     function getAppDB() { return db; }
+    // 얕은 병합: 백업 복구(doImportDB)처럼 최상위 항목을 덮어쓰는 호출 전용이다. 범위 전환과 클라우드 수신에는 쓰지 않는다(replaceAppDB, applyScope).
     function setAppDB(newDB) { db = { ...db, ...newDB }; }
     window.saveAppDB = saveDB;
+    // 2C 연결부(js/firebase.js가 사용). 판단 규칙은 js/account-guard.js에 있다.
+    window.switchAppScope = switchAppScope;
+    window.markAuthUnavailable = openAsLocalTimeout;
+    window.getAuthGuard = () => authGuard;
+    window.getAppScopeInfo = () => ({ scope: appScope, uid: appScopeUid, generation: scopeGeneration, ready: appScopeReady, phase: appPhase });
+    window.getAppDbRev = () => dbRev;
+    window.appScopeHasData = appScopeHasData;
+    window.replaceAppDB = replaceAppDB;
+    window.hashAppDb = hashAppDb;
+    window.rerenderAppPage = rerenderAppPage;
+    window.confirmBackupSaved = confirmBackupSaved;
+    window.appScopeLabel = scopeLabel;
 
     function doImportDB(event) {
       const file = event.target.files[0]; if (!file) return; const reader = new FileReader();
@@ -4762,7 +5129,12 @@
         try {
           const imported = JSON.parse(e.target.result);
           if (!imported.history || !imported.flashcards) { showMsg("❌ 올바른 백업 파일이 아닙니다."); return; }
-          customConfirm("백업 데이터를 복구하시겠습니까?<br>(현재 데이터는 덮어씌워집니다)", () => {
+          if (!appScopeReady) { showMsg('데이터를 불러오는 중입니다. 잠시 후 다시 시도해 주세요.'); return; }
+          // 복구는 지금 열려 있는 범위에만 적용된다. 확인창에 대상을 보여 준다(계정 이름은 HTML로 넣으므로 이스케이프한다).
+          const targetUid = appScopeUid; const targetGeneration = authGuard.generation;
+          customConfirm(`백업 데이터를 복구하시겠습니까?<br>대상: <b>${escapeHtml(scopeLabel())}</b><br>(이 대상의 현재 데이터는 덮어씌워집니다)` + (targetUid ? '<br>복구한 데이터는 동기화 규칙에 따라 이 계정의 클라우드에도 올라갑니다.' : ''), () => {
+            // 확인창이 떠 있는 동안 계정이 바뀌었으면 다른 범위에 쓰지 않는다.
+            if (targetGeneration !== authGuard.generation) { showMsg('계정이 바뀌어 복구하지 않았습니다. 다시 시도해 주세요.'); return; }
             setAppDB(imported); saveDB(); renderDashboard(); showMsg("✅ 데이터가 복구되었습니다!");
           });
         } catch(err) { showMsg("❌ 파일 파싱 오류: " + err.message); }
@@ -4771,11 +5143,158 @@
     }
     
     function resetDB() { 
-      customConfirm("정말로 모든 학습 기록을 삭제하시겠습니까?<br>이 작업은 되돌릴 수 없습니다!", () => {
-        localStorage.removeItem('nomusa_db_v4'); location.reload(); 
+      if (!appScopeReady) { showMsg('데이터를 불러오는 중입니다. 잠시 후 다시 시도해 주세요.'); return; }
+      const targetScope = appScope; const targetGeneration = authGuard.generation;
+      customConfirm(`정말로 이 기기의 학습 기록을 삭제하시겠습니까?<br>대상: <b>${escapeHtml(scopeLabel())}</b><br>이 작업은 되돌릴 수 없습니다!` +
+        (appScopeUid ? '<br><br>클라우드에 저장된 데이터는 지워지지 않습니다. 로그인 상태에서는 다시 불러올 때 클라우드의 데이터가 이 기기로 돌아옵니다.' : '') +
+        '<br>이전 버전에서 저장한 데이터와 다른 계정의 데이터는 지워지지 않습니다.', () => {
+        if (targetGeneration !== authGuard.generation) { showMsg('계정이 바뀌어 초기화하지 않았습니다. 다시 시도해 주세요.'); return; }
+        appScopeReady = false; // 새로고침 전에 저장이 끼어들어 지운 키를 다시 만들지 않게 한다.
+        try { localStorage.removeItem(AG.dbKey(targetScope)); } catch (e) {}
+        location.reload();
       });
     }
     
+    /* ===== 이전 버전 공용 데이터(2C 8.5, 설계 §3.5·D1~D3) =====
+       소유자를 알 수 없는 데이터라 어느 범위에도 자동으로 불러오거나 올리지 않는다. 이 키에 대해 이 파일이 하는 일은
+       존재 확인·원문 읽기(내보내기, 가져오기 원본)와, 사용자가 두 번 확인한 정리(removeItem 한 곳)뿐이다. 쓰기(setItem)는 없다.
+       판단(가져오기 가능 여부, 정리 가능 여부)은 account-guard의 decideLegacyImport·decideLegacyCleanup이 한다. */
+    const LEGACY_NOTICE_TEXT = '이 기기에 이전 버전에서 저장한 학습 데이터가 있습니다. 누구의 데이터인지 앱이 확인할 수 없어 자동으로 불러오지 않았습니다.';
+    const LEGACY_SYNC_NOTE = '클라우드에 올라가지 못한 변경이 이 데이터에만 남아 있을 수 있습니다.';
+    let legacyExportedRaw = null;  // 이번 실행에서 사용자가 [저장했습니다]까지 확인한 내보내기의 원문. null이면 내보내기 미확인(정리 불가).
+    let legacyNoticeShown = false; // 이번 실행에서 안내를 이미 띄웠는가("나중에" 포함). 다음 실행에는 다시 안내한다.
+
+    function readLegacyRaw() { try { return localStorage.getItem(AG.LEGACY_DB_KEY); } catch (e) { return null; } }
+
+    /** 설정 화면의 이전 데이터 항목. 키가 남아 있는 동안만 보이고, 정리 버튼은 이번 실행에서 내보내기를 확인한 뒤에만 켜진다. */
+    function renderLegacyDataSection() {
+      const sec = document.getElementById('legacy-data-section');
+      if (!sec) return;
+      const exists = readLegacyRaw() !== null;
+      sec.classList.toggle('hidden', !exists);
+      const btn = document.getElementById('legacy-cleanup-btn');
+      if (btn) btn.disabled = !exists || legacyExportedRaw === null;
+    }
+
+    function closeLegacyDialog() { const el = document.getElementById('legacy-data-dialog'); if (el) el.remove(); }
+
+    function openLegacyDialog() {
+      if (readLegacyRaw() === null || document.getElementById('legacy-data-dialog') || !document.body) return;
+      const wrap = document.createElement('div');
+      wrap.id = 'legacy-data-dialog';
+      wrap.setAttribute('role', 'dialog'); wrap.setAttribute('aria-modal', 'true'); wrap.setAttribute('aria-labelledby', 'legacy-data-title');
+      wrap.className = 'fixed inset-0 z-[9800] flex items-center justify-center bg-black/50 backdrop-blur-sm';
+      const box = document.createElement('div');
+      box.className = 'bg-white rounded-2xl p-6 max-w-sm w-[90%] shadow-2xl';
+      const title = document.createElement('div');
+      title.id = 'legacy-data-title'; title.className = 'font-black text-slate-800 mb-2'; title.textContent = '이전 버전 데이터가 있습니다';
+      const body = document.createElement('p');
+      body.className = 'text-sm text-slate-600 mb-1 leading-relaxed'; body.textContent = LEGACY_NOTICE_TEXT;
+      const note = document.createElement('p');
+      note.className = 'text-xs text-slate-500 mb-4 leading-relaxed'; note.textContent = LEGACY_SYNC_NOTE;
+      const mk = (label, cls, fn) => {
+        const b = document.createElement('button');
+        b.type = 'button'; b.textContent = label;
+        b.className = 'w-full py-2.5 mb-2 font-bold rounded-xl active:scale-95 transition-transform ' + cls;
+        b.onclick = () => { closeLegacyDialog(); fn(); }; return b;
+      };
+      box.append(title, body, note,
+        mk('백업 파일로 내보내기', 'bg-blue-500 text-white hover:bg-blue-600', legacyExport),
+        mk('지금 범위로 가져오기', 'bg-emerald-500 text-white hover:bg-emerald-600', legacyImportStart),
+        mk('나중에', 'bg-slate-100 text-slate-600 hover:bg-slate-200', () => {}));
+      wrap.appendChild(box);
+      document.body.appendChild(wrap);
+    }
+
+    /** 범위가 정해진 뒤(applyScope 끝) 한 번만 안내한다. */
+    function maybeShowLegacyNotice() {
+      if (legacyNoticeShown || readLegacyRaw() === null) return;
+      legacyNoticeShown = true;
+      openLegacyDialog();
+    }
+
+    /** 저장값을 파싱·가공하지 않고 그대로 내려받는다. 다운로드 시작은 백업 성공이 아니므로, 사용자가 확인하고 저장값이 그대로일 때만 내보내기 완료로 기록한다. */
+    function legacyExport() {
+      const raw = readLegacyRaw();
+      if (raw === null) { showMsg('이전 버전 데이터가 이미 없습니다.'); renderLegacyDataSection(); return; }
+      confirmBackupSaved(() => downloadBackupFile(null, 'cpla_legacy_backup', raw), () => {
+        if (readLegacyRaw() === raw) { legacyExportedRaw = raw; showMsg('이전 버전 데이터 내보내기를 확인했습니다. 원하면 이 기기에서 정리할 수 있습니다.'); }
+        else showMsg('내보낸 뒤 이전 버전 데이터가 바뀌었습니다. 다시 내보내 주세요.');
+        renderLegacyDataSection();
+      }, '이전 버전에서 저장한 데이터를 가공하지 않고 그대로 백업 파일로 저장합니다.');
+    }
+
+    const LEGACY_IMPORT_MESSAGES = {
+      stale: '계정이 바뀌어 가져오지 않았습니다. 아무것도 바꾸지 않았습니다. 다시 시도해 주세요.',
+      not_ready: '데이터를 불러오는 중입니다. 잠시 후 다시 시도해 주세요.',
+      no_legacy_data: '이전 버전 데이터가 이미 없어 가져오지 않았습니다.',
+      backup_not_confirmed: '현재 데이터의 백업 저장을 확인하지 않아 가져오지 않았습니다. 아무것도 바꾸지 않았습니다.',
+      local_changed: '백업한 뒤 이 기기 데이터가 바뀌어 가져오지 않았습니다. 아무것도 바꾸지 않았습니다. 다시 시도해 주세요.',
+      empty: '이전 버전 데이터가 비어 있어 가져오지 않았습니다. 아무것도 바꾸지 않았습니다.',
+      unparsable: '이전 버전 데이터를 읽을 수 없어 가져오지 않았습니다. 아무것도 바꾸지 않았습니다. 백업 파일로 내보내 보관할 수 있습니다.',
+      not_backup: '이전 버전 데이터가 올바른 학습 데이터 형식이 아니어서(기록·카드 항목 없음) 가져오지 않았습니다. 아무것도 바꾸지 않았습니다.',
+    };
+
+    /** 확인창 두 개(대상 확인 → 현재 범위 백업 확인)를 모두 거친 뒤 호출된다. 판단은 여기서 다시 한다(그 사이 계정·데이터가 바뀔 수 있다). */
+    function legacyImportApply(o) {
+      const raw = readLegacyRaw();
+      const d = AG.decideLegacyImport({ token: o.token, guardState: authGuard, scopeReady: appScopeReady, raw,
+        backupRequired: o.backupRequired, backupConfirmed: o.backupConfirmed, localRev: dbRev, expectedRev: o.expectedRev });
+      if (d !== 'proceed') { showMsg(LEGACY_IMPORT_MESSAGES[d] || LEGACY_IMPORT_MESSAGES.not_backup); return false; }
+      // 기존 백업 복구와 같이 최상위 항목을 교체한다. 구버전 형식은 범위 열기와 같은 정규화를 거친다. 이전 데이터 키는 지우지 않는다.
+      db = AG.buildScopeDb(DEFAULT_DB(), { ...db, ...AG.parseLegacyDb(raw).data });
+      const saved = saveDB(); // 로그인 범위면 일반 업로드 규칙(첫 수신 판단 후, 충돌 없을 때만)을 따른다.
+      rerenderAppPage(false);
+      showMsg(saved ? '✅ 이전 버전 데이터를 가져왔습니다. 이전 버전 데이터는 지우지 않았습니다.' : '이전 버전 데이터를 화면에 반영했지만 이 기기에 저장하지 못했습니다.');
+      return saved;
+    }
+
+    function legacyImportStart() {
+      if (!appScopeReady) { showMsg(LEGACY_IMPORT_MESSAGES.not_ready); return; }
+      if (readLegacyRaw() === null) { showMsg(LEGACY_IMPORT_MESSAGES.no_legacy_data); renderLegacyDataSection(); return; }
+      const token = AG.makeToken(authGuard); // 확인창이 열려 있는 동안 계정·범위가 바뀌면 중단한다.
+      customConfirm(`이전 버전 데이터를 지금 범위로 가져오시겠습니까?<br>대상: <b>${escapeHtml(scopeLabel())}</b><br>(이 대상의 현재 데이터는 덮어씌워집니다)` +
+        (appScopeUid ? '<br>가져온 데이터는 동기화 규칙에 따라 이 계정의 클라우드에도 올라갈 수 있습니다.' : '') +
+        '<br>이전 버전 데이터는 지워지지 않습니다.', () => {
+        if (!AG.isCurrent(token, authGuard)) { showMsg(LEGACY_IMPORT_MESSAGES.stale); return; }
+        if (!appScopeHasData()) { legacyImportApply({ token, backupRequired: false }); return; } // 덮어쓸 데이터가 없으면 백업 단계 생략
+        let backedUpRev = null;
+        confirmBackupSaved(() => { backedUpRev = dbRev; return downloadBackupFile(db, 'cpla_local_backup'); },
+          () => legacyImportApply({ token, backupRequired: true, backupConfirmed: true, expectedRev: backedUpRev }),
+          '이전 버전 데이터를 가져오면 이 대상의 현재 데이터가 바뀝니다.\n먼저 현재 데이터를 백업 파일로 저장합니다.');
+      });
+    }
+
+    const LEGACY_CLEANUP_MESSAGES = {
+      no_legacy_data: '이전 버전 데이터가 이미 없습니다.',
+      export_not_confirmed: '이번 실행에서 내보내기를 확인하지 않아 정리하지 않았습니다. 먼저 [백업 파일로 내보내기]를 해 주세요.',
+      changed_after_export: '내보낸 뒤 이전 버전 데이터가 바뀌어 정리하지 않았습니다. 다시 내보내 주세요.',
+    };
+
+    /** 정리(삭제). 내보내기 확인 + 같은 저장값 + 확인 두 번을 모두 만족할 때만 이전 데이터 키 하나를 지운다. 다른 키(현재 범위·클라우드)는 건드리지 않는다. */
+    function legacyCleanupStart() {
+      const check = (n) => AG.decideLegacyCleanup({ exportedRaw: legacyExportedRaw, currentRaw: readLegacyRaw(), confirmCount: n });
+      const stop = (d) => { showMsg(LEGACY_CLEANUP_MESSAGES[d] || LEGACY_CLEANUP_MESSAGES.export_not_confirmed); renderLegacyDataSection(); };
+      const d0 = check(0);
+      if (d0 !== 'need_confirm') { stop(d0); return; }
+      customConfirm('내보낸 이전 버전 데이터를 이 기기에서 정리(삭제)하시겠습니까?<br>방금 저장한 백업 파일이 있는지 확인해 주세요.', () => {
+        const d1 = check(1);
+        if (d1 !== 'need_confirm') { stop(d1); return; }
+        customConfirm('<b>되돌릴 수 없습니다.</b><br>백업 파일이 없으면 이전 버전 데이터를 다시 볼 수 없습니다. 정말 정리할까요?', () => {
+          const d2 = check(2);
+          if (d2 !== 'proceed') { stop(d2); return; }
+          try { localStorage.removeItem(AG.LEGACY_DB_KEY); } catch (e) {}
+          if (readLegacyRaw() === null) { legacyExportedRaw = null; closeLegacyDialog(); showMsg('이전 버전 데이터를 정리했습니다.'); }
+          else showMsg('이전 버전 데이터를 정리하지 못했습니다.');
+          renderLegacyDataSection();
+        });
+      });
+    }
+
+    window.legacyExport = legacyExport;
+    window.legacyImportStart = legacyImportStart;
+    window.legacyCleanupStart = legacyCleanupStart;
+
     window.customConfirm = customConfirm;
     window.navigate = navigate;
     window.toggleExamPassage = toggleExamPassage;
