@@ -2267,4 +2267,127 @@ test("index.html(환경 분기): 환경 배지는 기본 숨김이며 헤더 안
   assert.ok(hdr.includes('id="env-badge"'), "모든 화면에 공통인 헤더 안");
   assert.match(html, /js\/account-guard\.js\?v=20261219b/); assert.match(html, /js\/firebase\.js\?v=20261219a/);
   assert.ok(!/js\/(account-guard|firebase)\.js\?v=20261218/.test(html), "이전 캐시 버전이 남지 않음");
+  assert.match(html, /js\/app\.js\?v=20261219a/); assert.ok(!/js\/app\.js\?v=20261218c/.test(html), "app.js 이전 캐시 버전이 남지 않음");
+});
+
+// ───────────────────────── 충돌 해결 뒤 화면 갱신(실기 QA M5) ─────────────────────────
+// 결함: 클라우드 데이터를 쓰도록 고른 뒤 데이터는 바뀌었지만, 열려 있는 카드 관리 목록(#fc-list)이 다시 그려지지 않아 카드 A가 계속 보였다(F5 후 정상).
+// 원인: rerenderAppPage가 카드 화면에서 renderDueFlashcards만 불렀고, 이 함수는 #fc-list를 갱신하지 않는다.
+
+const CARD_A = { id: "A", subject: "민법", front: "카드 A" };
+const CARD_B = { id: "B", subject: "민법", front: "카드 B" };
+const DBC_BASE = () => ({ ...DEF(), flashcards: [] });
+const DBC_LOCAL = () => ({ ...DEF(), flashcards: [CARD_A] }); // 일반 창(오프라인)에서 만든 카드
+const DBC_CLOUD = () => ({ ...DEF(), flashcards: [CARD_B] }); // 시크릿 창에서 만들어 클라우드에 저장된 카드
+const cardIds = (h) => h.app.db.flashcards.map((c) => c.id);
+
+/** 실제 app.js의 rerenderAppPage·refreshOpenFcList를 firebase.js에 연결한다. 각 렌더 함수는 그 시점의 메모리 DB 카드 id를 화면 값으로 남긴다. */
+function cardScreen(h, ui) {
+  const view = { due: ["A"], list: ["A"], dashboard: null, navigated: [] };
+  const el = (id) => ({ classList: { contains: (c) => (id === "page-" + ui.page && c === "active") || (id === "fc-manager-view" && c === "hidden" && !ui.managerOpen) } });
+  const scope = {
+    document: { getElementById: el }, window: {},
+    renderDashboard: () => { view.dashboard = cardIds(h); }, renderDueFlashcards: () => { view.due = cardIds(h); }, renderFcList: () => { view.list = cardIds(h); },
+    updateExamQList() {}, renderOutlineList() {}, navigate: (p) => view.navigated.push(p),
+  };
+  const { rerenderAppPage } = loadAppFns(["refreshOpenFcList", "rerenderAppPage"], scope);
+  h.win.rerenderAppPage = (leave) => { h.rerenders = (h.rerenders || 0) + 1; rerenderAppPage(leave); };
+  return view;
+}
+
+/** 카드 A(이 기기, 미동기화)와 카드 B(클라우드)가 충돌한 장면. */
+async function cardConflictScene(ui) {
+  const h = makeFirebaseHarness();
+  h.store.set(GH.syncKey("A"), JSON.stringify({ baseHash: await h.hash(DBC_BASE()) }));
+  h.app.db = GH.buildScopeDb(DEF(), DBC_LOCAL());
+  h.cloudDoc = { db: DBC_CLOUD() };
+  h.login("A"); h.snap(DBC_CLOUD()); await settle();
+  assert.equal(h.state(), "conflict");
+  return { h, view: cardScreen(h, ui) };
+}
+
+test("화면 갱신(M5): 클라우드 데이터 사용 — 새로고침 없이 열려 있는 카드 목록과 복습 대상이 카드 B로 바뀐다", async () => {
+  const { h, view } = await cardConflictScene({ page: "flashcard", managerOpen: true });
+  same(view.list, ["A"]); same(view.due, ["A"]);
+  const backup = clone(h.app.db); // 사용자가 [저장했습니다]를 누른 시점의 이 기기 데이터(백업 파일 내용)
+  const sync = h.win.CPLASync;
+  assert.equal(sync.resolveUseCloud(sync.getConflict(), { backupConfirmed: true, localRev: h.app.rev }).ok, true);
+  same(cardIds(h), ["B"]);
+  same(view.list, ["B"], "카드 관리 목록(#fc-list)");
+  same(view.due, ["B"], "복습 대상");
+  assert.equal(h.rerenders, 1, "교체 뒤 한 번 그린다");
+  same(backup.flashcards.map((c) => c.id), ["A"], "백업에는 카드 A가 남아 있다");
+  assert.equal(h.state(), "synced"); assert.equal(h.writes, 0, "클라우드는 바꾸지 않는다");
+  same(h.cloudDoc.db.flashcards.map((c) => c.id), ["B"]);
+});
+
+test("화면 갱신(M5): 카드 관리 목록이 닫혀 있으면 목록은 그리지 않고 복습 대상만 갱신한다. 다른 화면도 새 데이터로 그린다", async () => {
+  const closed = await cardConflictScene({ page: "flashcard", managerOpen: false });
+  const s1 = closed.h.win.CPLASync;
+  assert.equal(s1.resolveUseCloud(s1.getConflict(), { backupConfirmed: true, localRev: closed.h.app.rev }).ok, true);
+  same(closed.view.due, ["B"]); same(closed.view.list, ["A"], "닫힌 목록은 열 때(toggleFcManager) 그려진다");
+  const dash = await cardConflictScene({ page: "dashboard", managerOpen: true });
+  const s2 = dash.h.win.CPLASync;
+  assert.equal(s2.resolveUseCloud(s2.getConflict(), { backupConfirmed: true, localRev: dash.h.app.rev }).ok, true);
+  same(dash.view.dashboard, ["B"]); same(dash.view.due, ["A"], "보이지 않는 카드 화면은 건드리지 않는다(들어올 때 navigate가 그린다)");
+});
+
+test("화면 갱신(M5): 이 기기 데이터 유지 — 화면의 카드 A가 그대로이고 클라우드가 A로 바뀐다(어느 렌더도 B를 보이지 않는다)", async () => {
+  const { h, view } = await cardConflictScene({ page: "flashcard", managerOpen: true });
+  const sync = h.win.CPLASync;
+  const r = await sync.resolveKeepLocal(sync.getConflict(), { backupConfirmed: true });
+  assert.equal(r.ok, true);
+  same(cardIds(h), ["A"]); same(view.list, ["A"]); same(view.due, ["A"]);
+  same(h.cloudDoc.db.flashcards.map((c) => c.id), ["A"]);
+  assert.equal(h.state(), "synced"); assert.equal(sync.getConflict(), null);
+});
+
+test("화면 갱신(M5): 보호 로직은 그대로 — 백업 미확인·백업 뒤 변경·계정 전환이면 데이터도 화면도 바뀌지 않는다", async () => {
+  const { h, view } = await cardConflictScene({ page: "flashcard", managerOpen: true });
+  const sync = h.win.CPLASync;
+  const t = sync.getConflict();
+  const before = world(h);
+  assert.equal(sync.resolveUseCloud(t, { localRev: h.app.rev }).reason, "backup_not_confirmed");
+  assert.equal(sync.resolveUseCloud(t, { backupConfirmed: true, localRev: h.app.rev - 1 }).reason, "local_changed");
+  assert.equal(world(h), before);
+  same(view.list, ["A"]); same(view.due, ["A"]);
+  assert.equal(h.rerenders, undefined, "거부된 해결은 화면도 다시 그리지 않는다");
+  assert.ok(sync.getConflict(), "충돌은 그대로 남는다");
+});
+
+test("화면 갱신(M5): 계정 전환(rerenderAppPage(true))에서도 열려 있는 카드 목록이 새 범위 데이터로 바뀌고, 시험·결과 화면은 대시보드로 나간다", () => {
+  const mk = (page) => { const x = { app: { db: { flashcards: [CARD_B] } }, win: {} }; return { x, view: cardScreen(x, { page, managerOpen: true }) }; };
+  const f = mk("flashcard");
+  f.x.win.rerenderAppPage(true);
+  same(f.view.list, ["B"]); same(f.view.due, ["B"]); same(f.view.navigated, []);
+  for (const page of ["exam", "result"]) {
+    const e = mk(page);
+    e.x.win.rerenderAppPage(true);
+    same(e.view.navigated, ["dashboard"], page); same(e.view.list, ["A"], "화면을 떠나므로 목록을 그리지 않는다");
+  }
+});
+
+test("화면 갱신(M5): 다른 화면에 갔다가 카드 화면으로 돌아올 때도 열려 있는 카드 관리 목록을 다시 그린다", () => {
+  let open = true; const log = [];
+  const el = (id) => ({ dataset: {}, classList: { add() {}, remove() {}, contains: (c) => id === "fc-manager-view" && c === "hidden" && !open } });
+  const scope = {
+    exitFullScreen() {}, toggleExamPassage() {}, placePassageForFullscreen() {}, updateConvertInputUi() {}, renderLegacyDataSection() {},
+    updateExamQList() {}, renderOutlineList() {}, renderDashboard() {},
+    renderDueFlashcards: () => log.push("due"), renderFcList: () => log.push("list"),
+    document: { getElementById: el, querySelectorAll: () => [] }, window: {},
+  };
+  const { navigate } = loadAppFns(["refreshOpenFcList", "navigate"], scope);
+  navigate("flashcard"); same(log, ["due", "list"]);
+  log.length = 0; open = false; navigate("flashcard"); same(log, ["due"], "닫혀 있으면 목록은 그리지 않는다");
+});
+
+test("화면 갱신(M5): 연결부 고정 — 클라우드 데이터 사용은 메모리 DB 교체 → 상태 갱신 → 화면 갱신 순서이고, 모든 화면 갱신 경로가 refreshOpenFcList를 거친다", () => {
+  const fb = stripComments(SRC("firebase.js"));
+  const use = fb.slice(fb.indexOf("const resolveUseCloud"), fb.indexOf("window.CPLASync ="));
+  const iRep = use.indexOf("window.replaceAppDB("), iState = use.indexOf("setCloudState("), iRender = use.indexOf("window.rerenderAppPage(");
+  assert.ok(iRep > 0 && iRep < iState && iState < iRender, "교체 → 상태 → 화면");
+  const a = stripComments(SRC("app.js"));
+  assert.equal((a.match(/refreshOpenFcList\(\)/g) || []).length, 3, "정의 1 + rerenderAppPage 1 + navigate 1");
+  assert.ok(/if \(active\('flashcard'\)\) \{ renderDueFlashcards\(\); refreshOpenFcList\(\); \}/.test(a), "rerenderAppPage");
+  assert.ok(/if \(id === 'flashcard'\) \{ renderDueFlashcards\(\); refreshOpenFcList\(\); \}/.test(a), "navigate");
 });

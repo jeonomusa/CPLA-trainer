@@ -134,12 +134,18 @@
       return '로그인 계정' + (u && u.uid === appScopeUid && (u.displayName || u.email) ? ' (' + (u.displayName || u.email) + ')' : '');
     }
 
+    /** 카드 관리 목록(#fc-list)이 열려 있으면 다시 그린다. renderDueFlashcards는 이 목록을 갱신하지 않는다. */
+    function refreshOpenFcList() {
+      const v = document.getElementById('fc-manager-view');
+      if (v && !v.classList.contains('hidden')) renderFcList();
+    }
+
     /** 현재 보이는 화면을 다시 그린다. 시험·결과 화면은 이전 범위의 상태이므로 대시보드로 나간다. */
     function rerenderAppPage(leaveExam) {
       const active = (id) => { const p = document.getElementById('page-' + id); return !!(p && p.classList.contains('active')); };
       if (leaveExam && (active('exam') || active('result'))) { navigate('dashboard'); return; }
       if (active('dashboard')) renderDashboard();
-      if (active('flashcard')) renderDueFlashcards();
+      if (active('flashcard')) { renderDueFlashcards(); refreshOpenFcList(); }
       if (active('exam')) updateExamQList();
       if (active('blank')) renderOutlineList();
       if (active('library') && window.CPLAStudyLibrary) window.CPLAStudyLibrary.render();
@@ -428,7 +434,7 @@
       if(dBtn) dBtn.classList.add('active'); if(mBtn) mBtn.classList.add('active');
 
       if (id === 'dashboard') renderDashboard();
-      if (id === 'flashcard') renderDueFlashcards();
+      if (id === 'flashcard') { renderDueFlashcards(); refreshOpenFcList(); }
       if (id === 'exam') updateExamQList();
       if (id === 'library') {
         updateConvertInputUi();
