@@ -48,8 +48,17 @@ const SECRET_PATTERNS = [
   "xox[abprs]-[A-Za-z0-9-]{10,}",
   "AKIA[0-9A-Z]{16}",
 ];
-// Firebase 웹 설정의 apiKey 는 공개 값이다. 이 파일에서 정확히 1건만 허용한다.
-const SECRET_ALLOW = { "js/firebase.js": 1 };
+// Firebase 웹 설정의 apiKey 는 공개 값이다. js/firebase.js 에서 아래 SHA-256 과 정확히 같은 두 값(운영·QA)만 한 번씩 허용한다.
+// 다른 값(세 번째 키 포함)·다른 파일의 키·같은 줄의 다른 비밀 패턴은 실패이고, 허용한 값이 사라지거나 두 번 나와도 실패다. 값 자체는 코드에 두지 않는다.
+const SECRET_ALLOW_HASHES = {
+  "js/firebase.js": {
+    "e91c950f5c468c01b29442bb1c860ea5bc9efb5e8e0a71391c21fbdfd21d7c02": "운영 Firebase(nomusa-trainer)",
+    "63ab38c83e9cd22957803fa8f719bd7827c26faaf2e77b8f904f725499d0338d": "QA Firebase(cpla-trainer-qa)",
+  },
+};
+// git grep(ERE) 패턴을 JS 정규식으로 옮긴 것. 허용한 키를 줄에서 지운 뒤 같은 줄에 다른 비밀 패턴이 남았는지 본다.
+const SECRET_RES = SECRET_PATTERNS.map((p) => new RegExp(p.replaceAll("[[:space:]]", "\\s")));
+const sha256 = (s) => createHash("sha256").update(s).digest("hex");
 
 function git(args, okCodes = [0]) {
   try {
@@ -107,7 +116,7 @@ check("추적 파일에 로컬 전용 문서·PDF·.env 가 없다", () => {
     .map((f) => "추적됨: " + f);
 });
 
-check("추적·추적 대기 파일에 키 패턴이 없다(Firebase 웹 설정 1건 허용)", () => {
+check("추적·추적 대기 파일에 키 패턴이 없다(승인된 Firebase 웹 키 2개만 예외)", () => {
   // --untracked: 아직 추가하지 않았지만 무시되지 않은 파일도 커밋 후보이므로 함께 본다.
   const args = ["grep", "--untracked", "-I", "-n", "-E"];
   for (const p of SECRET_PATTERNS) args.push("-e", p);
@@ -118,13 +127,29 @@ check("추적·추적 대기 파일에 키 패턴이 없다(Firebase 웹 설정 
     (perFile[f] = perFile[f] || []).push(h);
   }
   const problems = [];
+  // 값 자체는 출력하지 않는다.
   for (const [f, list] of Object.entries(perFile)) {
-    if (SECRET_ALLOW[f] === list.length) continue;
-    // 값 자체는 출력하지 않는다.
-    problems.push(f + ": " + list.length + "건 (허용 " + (SECRET_ALLOW[f] || 0) + "건)");
+    const allow = SECRET_ALLOW_HASHES[f];
+    if (!allow) { problems.push(f + ": " + list.length + "건 (허용 0건)"); continue; }
+    const seen = {};
+    let bad = 0;
+    for (const h of list) {
+      let text = h.split(":").slice(2).join(":"); // 경로:줄번호:내용
+      let lineBad = false;
+      for (const key of text.match(/AIza[0-9A-Za-z_-]{35}/g) || []) {
+        const d = sha256(key);
+        if (allow[d]) { seen[d] = (seen[d] || 0) + 1; text = text.replace(key, ""); } else lineBad = true;
+      }
+      if (SECRET_RES.some((re) => re.test(text))) lineBad = true;
+      if (lineBad) bad++;
+    }
+    if (bad) problems.push(f + ": 승인되지 않은 키·비밀 패턴 " + bad + "줄");
+    for (const [d, label] of Object.entries(allow)) {
+      if ((seen[d] || 0) !== 1) problems.push(f + ": 승인된 " + label + " 웹 키가 " + (seen[d] || 0) + "회 나타남(1회여야 함, 키가 바뀌었으면 허용 목록 갱신 필요)");
+    }
   }
-  for (const [f, n] of Object.entries(SECRET_ALLOW)) {
-    if (!perFile[f]) problems.push(f + ": 허용 항목 " + n + "건을 찾지 못함(허용 목록 갱신 필요)");
+  for (const f of Object.keys(SECRET_ALLOW_HASHES)) {
+    if (!perFile[f]) problems.push(f + ": 승인된 웹 키를 찾지 못함(허용 목록 갱신 필요)");
   }
   return problems;
 });

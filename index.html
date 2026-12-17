@@ -47,6 +47,8 @@
       <button class="desktop-nav-btn" id="d-nav-settings" onclick="navigate('settings')">설정</button>
     </nav>
     <!-- 클라우드 동기화 완료/실패/용량 초과 상태. 모든 화면의 헤더에서 보인다(2.13). 평소에는 숨김. -->
+    <!-- 환경 표시: QA 또는 클라우드 차단일 때만 연결 스크립트가 보이게 한다. 운영에서는 숨김. -->
+    <div id="env-badge" class="shrink-0 text-[10px] font-bold px-2.5 py-1.5 rounded-full hidden"></div>
     <div id="header-sync-status" class="shrink-0 text-[10px] font-bold px-3 py-1.5 rounded-full hidden transition-colors"></div>
     <div id="header-auth-status" class="shrink-0 text-[10px] font-bold text-slate-400 uppercase tracking-widest bg-slate-800 border border-slate-700 px-3 py-1.5 rounded-full hidden lg:block transition-colors">Mode: Local Storage</div>
   </header>
@@ -919,13 +921,13 @@
   <script src="js/study-idb.js?v=20261215p2"></script>
   <script src="js/study-adapter.js?v=20261216f"></script>
   <script src="js/exam-session.js?v=20261218a"></script>
-  <script src="js/account-guard.js?v=20261218d"></script>
+  <script src="js/account-guard.js?v=20261219a"></script>
   <script src="js/app.js?v=20261218c"></script>
   <script src="js/grading-pipeline.js?v=20261215f"></script>
   <script src="js/study-library.js?v=20261218a"></script>
   <script src="js/redpen-matcher.js?v=20261215g"></script>
   <script src="js/redpen.js?v=20261217a"></script>
 
-  <script type="module" src="js/firebase.js?v=20261218b"></script>
+  <script type="module" src="js/firebase.js?v=20261219a"></script>
 </body>
 </html>

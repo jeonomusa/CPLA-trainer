@@ -306,7 +306,48 @@
     return Number(o.elapsedMs) >= AUTH_WAIT_MS ? "use_local_timeout" : "wait";
   }
 
+  /* ===== Firebase 연결 환경 선택(운영·QA 분리) =====
+     hostname 하나만 보고 정한다. URL 파라미터·localStorage·전역 변수는 입력이 아니다. 승인 목록에 없으면 어떤 설정도 돌려주지 않는다(운영으로 대체하지 않음). */
+  var FIREBASE_PROD_HOST = "cpla-trainer.vercel.app";
+  var FIREBASE_LOCAL_HOSTS = Object.freeze(["localhost", "127.0.0.1"]);
+  // 승인된 Vercel Preview hostname을 정확한 전체 주소로 여기에 추가한다(와일드카드·부분 일치 없음). 예: "cpla-trainer-git-xxx-team.vercel.app"
+  var FIREBASE_PREVIEW_HOSTS = Object.freeze([]);
+  var FIREBASE_ENV_PROJECTS = Object.freeze({ prod: "nomusa-trainer", qa: "cpla-trainer-qa" });
+  var FIREBASE_REQUIRED_FIELDS = Object.freeze(["apiKey", "authDomain", "projectId", "appId"]);
+
+  /** 'prod' | 'qa' | null(미승인). 정확히 일치할 때만 승인하고, 운영 hostname은 목록 순서와 무관하게 항상 prod다. */
+  function firebaseEnvForHost(hostname) {
+    if (typeof hostname !== "string") return null;
+    if (hostname === FIREBASE_PROD_HOST) return "prod";
+    if (FIREBASE_LOCAL_HOSTS.indexOf(hostname) >= 0 || FIREBASE_PREVIEW_HOSTS.indexOf(hostname) >= 0) return "qa";
+    return null;
+  }
+
+  /**
+   * hostname에 맞는 Firebase 설정을 고른다. configs: { prod, qa }.
+   * 반환: { ok:true, env, config } | { ok:false, env, reason: 'unapproved_host' | 'missing_config' | 'invalid_config' | 'project_mismatch' }
+   * 고른 환경의 설정이 없거나 형식·프로젝트가 어긋나면 다른 환경의 설정으로 대신하지 않고 거부한다.
+   */
+  function selectFirebaseConfig(hostname, configs) {
+    var env = firebaseEnvForHost(hostname);
+    if (!env) return { ok: false, env: null, reason: "unapproved_host" };
+    var cfg = configs && Object.prototype.hasOwnProperty.call(configs, env) ? configs[env] : null;
+    if (!cfg || typeof cfg !== "object") return { ok: false, env: env, reason: "missing_config" };
+    for (var i = 0; i < FIREBASE_REQUIRED_FIELDS.length; i++) {
+      var v = cfg[FIREBASE_REQUIRED_FIELDS[i]];
+      if (typeof v !== "string" || v === "") return { ok: false, env: env, reason: "invalid_config" };
+    }
+    if (cfg.projectId !== FIREBASE_ENV_PROJECTS[env] || cfg.authDomain.indexOf(cfg.projectId + ".") !== 0) return { ok: false, env: env, reason: "project_mismatch" };
+    return { ok: true, env: env, config: cfg };
+  }
+
   var api = {
+    FIREBASE_PROD_HOST: FIREBASE_PROD_HOST,
+    FIREBASE_LOCAL_HOSTS: FIREBASE_LOCAL_HOSTS,
+    FIREBASE_PREVIEW_HOSTS: FIREBASE_PREVIEW_HOSTS,
+    FIREBASE_ENV_PROJECTS: FIREBASE_ENV_PROJECTS,
+    firebaseEnvForHost: firebaseEnvForHost,
+    selectFirebaseConfig: selectFirebaseConfig,
     AUTH_WAIT_MS: AUTH_WAIT_MS,
     DB_KEY_PREFIX: DB_KEY_PREFIX,
     SYNC_KEY_PREFIX: SYNC_KEY_PREFIX,

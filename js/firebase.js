@@ -2,7 +2,8 @@
     import { getAuth, signInWithPopup, GoogleAuthProvider, onAuthStateChanged, signOut } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
     import { getFirestore, doc, onSnapshot, runTransaction } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
 
-    const firebaseConfig = {
+    // 운영 Firebase 설정(값은 그대로). 운영 hostname에서만 쓰인다.
+    const prodFirebaseConfig = {
       apiKey: "AIzaSyAkAfhZev3uF9qzAcqfhwBrKWorV10qNWE",
       authDomain: "nomusa-trainer.firebaseapp.com",
       projectId: "nomusa-trainer",
@@ -11,13 +12,47 @@
       appId: "1:361338496072:web:798c1a6695cbfab5a7647d"
     };
 
+    // QA Firebase 설정(cpla-trainer-qa). 공개 웹 클라이언트 설정이며 서버 비밀값이 아니다. localhost·127.0.0.1·승인된 Preview hostname에서만 쓰인다.
+    const qaFirebaseConfig = {
+      apiKey: "AIzaSyDjmaG7DiWjGcFZYr1GWYiCWc3OkM53CEE",
+      authDomain: "cpla-trainer-qa.firebaseapp.com",
+      projectId: "cpla-trainer-qa",
+      storageBucket: "cpla-trainer-qa.firebasestorage.app",
+      messagingSenderId: "1086462513099",
+      appId: "1:1086462513099:web:2823d08a9c36e6355f304e"
+    };
+
+    /** 환경 표시(헤더의 #env-badge). 운영은 표시하지 않는다. QA는 작은 배지, 차단은 안내 배지. textContent만 쓴다. */
+    function showEnvBadge(info) {
+      try {
+        const el = document.getElementById('env-badge');
+        if (!el || !info) return;
+        if (info.blocked) {
+          el.textContent = '클라우드 차단';
+          el.title = '이 주소는 승인되지 않아 클라우드(Firebase) 연결을 차단했습니다. 로컬 모드로만 사용할 수 있습니다.';
+          el.classList.add('bg-rose-500', 'text-white');
+        } else if (info.env === 'qa') {
+          el.textContent = 'QA';
+          el.title = 'QA 환경입니다. 운영 서비스가 아닙니다(Firebase: ' + info.projectId + ').';
+          el.classList.add('bg-amber-400', 'text-slate-900');
+        } else return;
+        el.classList.remove('hidden');
+      } catch (e) {}
+    }
+
     /* 2C(작업 8.3): 계정별 동기화. 판단 규칙은 js/account-guard.js(AG), 메모리 DB·범위 전환은 js/app.js(switchAppScope)에 있다.
        여기서는 Firestore 연결만 맡는다: 첫 수신 판단 → 이후 수신 판단 → 서버 기준값을 원자적으로 비교하는 업로드.
        모든 비동기 응답은 시작 때 잡은 세대 토큰으로 확인하고, 계정이 바뀐 뒤의 응답은 상태·기준값을 바꾸지 않는다. */
     try {
       const AG = window.CPLAAccountGuard;
       if (!AG || typeof window.switchAppScope !== 'function') throw new Error('account-guard.js / app.js를 불러오지 못했습니다.');
-      const app = initializeApp(firebaseConfig);
+      // 연결 대상은 hostname만으로 정한다(URL 파라미터·저장소 값은 쓰지 않는다). 미승인 hostname이거나 선택한 환경의 설정이 잘못됐으면
+      // initializeApp 전에 중단하고, 다른 환경(특히 운영)의 설정으로 대신하지 않는다.
+      const sel = AG.selectFirebaseConfig(window.location && window.location.hostname, { prod: prodFirebaseConfig, qa: qaFirebaseConfig });
+      window.CPLAFirebaseEnv = Object.freeze({ env: sel.env, blocked: !sel.ok, reason: sel.ok ? null : sel.reason, projectId: sel.ok ? sel.config.projectId : null });
+      showEnvBadge(window.CPLAFirebaseEnv);
+      if (!sel.ok) throw new Error('클라우드 연결 차단: ' + sel.reason);
+      const app = initializeApp(sel.config);
       const auth = getAuth(app);
       const firestore = getFirestore(app);
       let unsubSnapshot = null;
@@ -399,7 +434,9 @@
       window.CPLASync = { getConflict, resolveKeepLocal, resolveUseCloud, retry: () => window.triggerCloudSave() };
     } catch(e) {
       console.error("Firebase init failed:", e);
-      window.loginWithGoogle = () => alert("로그인 오류: 환경 설정을 확인해주세요.");
+      const envBlocked = !!(window.CPLAFirebaseEnv && window.CPLAFirebaseEnv.blocked);
+      window.loginWithGoogle = () => alert(envBlocked ? "이 주소에서는 클라우드 연결이 차단되어 로그인할 수 없습니다. 로컬 모드로만 사용할 수 있습니다." : "로그인 오류: 환경 설정을 확인해주세요.");
+      if (envBlocked) { try { const st = document.getElementById('auth-status'); if (st) st.textContent = '클라우드 연결 차단(미승인 주소)'; } catch (err) {} }
       window.logoutGoogle = () => {};
       window.triggerCloudSave = () => {};
       // 인증을 확인할 수 없으므로 기다리지 않고 로컬 모드로 연다(화면에 알림).

@@ -1356,8 +1356,8 @@ const FB_SRC = SRC("firebase.js").replace(/^\s*import .*$/gm, "");
 const tick = (ms) => new Promise((r) => setTimeout(r, ms || 10));
 const settle = async () => { for (let i = 0; i < 5; i++) await tick(10); };
 
-function makeFirebaseHarness() {
-  const h = { cloudDoc: null, txCount: 0, writes: 0, failTx: false, beforeCommit: null, authCb: null, snapCb: null, events: [], confirms: [], signedOut: 0 };
+function makeFirebaseHarness(opts = {}) {
+  const h = { initCfgs: [], els: opts.els || {}, authUnavailable: 0, alerts: [], cloudDoc: null, txCount: 0, writes: 0, failTx: false, beforeCommit: null, authCb: null, snapCb: null, events: [], confirms: [], signedOut: 0 };
   const store = new Map();
   h.store = store;
   const localStorage = { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k) };
@@ -1366,7 +1366,9 @@ function makeFirebaseHarness() {
   let guard = GH.makeGuard();
   let scope = null;
   const win = {
-    CPLAAccountGuard: GH, isFirstSyncDone: false,
+    CPLAAccountGuard: opts.guard || GH, isFirstSyncDone: false,
+    location: { hostname: opts.hostname === undefined ? "localhost" : opts.hostname }, // 환경 분기는 hostname만 본다(연결 대상 테스트는 아래 "환경 분기" 절)
+    markAuthUnavailable() { h.authUnavailable++; },
     addEventListener() {}, dispatchEvent(e) { h.events.push(e.detail); return true; },
     getAuthGuard: () => guard,
     getAppScopeInfo: () => ({ scope, generation: guard.generation }),
@@ -1379,9 +1381,9 @@ function makeFirebaseHarness() {
   };
   h.win = win;
   const sandbox = {
-    window: win, localStorage, document: { getElementById: () => null }, alert() {}, console: { error() {}, warn() {}, log() {} },
+    window: win, localStorage, document: { getElementById: (id) => h.els[id] || null }, alert(m) { h.alerts.push(m); }, console: { error() {}, warn() {}, log() {} },
     CustomEvent: class { constructor(t, o) { this.type = t; this.detail = o && o.detail; } },
-    initializeApp: () => ({}), getAuth: () => ({}), getFirestore: () => ({}), GoogleAuthProvider: class {},
+    initializeApp: (cfg) => { h.initCfgs.push(cfg); return {}; }, getAuth: () => ({}), getFirestore: () => ({}), GoogleAuthProvider: class {},
     signInWithPopup: () => Promise.resolve(), signOut: () => { h.signedOut++; return Promise.resolve(); },
     onAuthStateChanged: (_a, cb) => { h.authCb = cb; },
     doc: (_fs, col, uid) => ({ path: col + "/" + uid }),
@@ -1398,8 +1400,8 @@ function makeFirebaseHarness() {
     },
   };
   vm.createContext(sandbox);
-  vm.runInContext("(async function () {\n" + FB_SRC + "\n})()", sandbox, { filename: "firebase.js" });
-  assert.ok(win.CPLASync && typeof win.CPLASync.getConflict === "function", "firebase.js가 초기화되지 않음");
+  vm.runInContext("(async function () {\n" + (opts.src || FB_SRC) + "\n})()", sandbox, { filename: "firebase.js" });
+  if (!opts.expectBlocked) assert.ok(win.CPLASync && typeof win.CPLASync.getConflict === "function", "firebase.js가 초기화되지 않음");
   h.snap = (db) => h.snapCb({ exists: () => db != null, data: () => (db ? { db } : undefined), metadata: { fromCache: false, hasPendingWrites: false } });
   h.state = () => win.CPLACloudStatus.state;
   h.hash = (v) => win.hashAppDb(v);
@@ -2020,4 +2022,220 @@ test("8.5 index.html: 이전 데이터 항목이 기본 숨김이고, 정리 버
   assert.ok(at("js/exam-session.js") < at("js/account-guard.js") && at("js/account-guard.js") < at("js/app.js"), "exam-session → account-guard → app");
   assert.match(html, /<script type="module" src="js\/firebase\.js\?v=[^"]+"><\/script>/, "firebase.js는 module");
   assert.ok(!html.includes("\uFEFF"), "BOM 없음");
+});
+
+// ───────────────────────── 운영·QA Firebase 연결 분리(환경 분기) ─────────────────────────
+
+const PROD_HOST = "cpla-trainer.vercel.app";
+const CFG_PROD = { apiKey: "k-prod", authDomain: "nomusa-trainer.firebaseapp.com", projectId: "nomusa-trainer", appId: "a-prod" };
+const CFG_QA = { apiKey: "k-qa", authDomain: "cpla-trainer-qa.firebaseapp.com", projectId: "cpla-trainer-qa", appId: "a-qa" };
+const CFGS = { prod: CFG_PROD, qa: CFG_QA };
+const PREVIEW_OK = "cpla-qa-preview.vercel.app";
+function guardWithPreview(hosts) {
+  const src = SRC("account-guard.js");
+  const needle = "var FIREBASE_PREVIEW_HOSTS = Object.freeze([]);";
+  assert.ok(src.includes(needle), "승인 Preview 목록 선언이 바뀌었다(테스트가 목록을 바꿔 끼우지 못함)");
+  const sandbox = { window: {}, console, TextEncoder };
+  sandbox.globalThis = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(src.replace(needle, "var FIREBASE_PREVIEW_HOSTS = Object.freeze(" + JSON.stringify(hosts) + ");"), sandbox, { filename: "account-guard.js" });
+  return sandbox.window.CPLAAccountGuard;
+}
+const GP = guardWithPreview([PREVIEW_OK]);
+
+test("환경 분기: 승인 hostname만 prod·qa로 정해지고, 승인 Preview 목록은 지금 비어 있다", () => {
+  assert.equal(G.firebaseEnvForHost(PROD_HOST), "prod");
+  assert.equal(G.firebaseEnvForHost("localhost"), "qa");
+  assert.equal(G.firebaseEnvForHost("127.0.0.1"), "qa");
+  assert.equal(G.FIREBASE_PROD_HOST, PROD_HOST);
+  assert.equal(j(G.FIREBASE_PREVIEW_HOSTS).length, 0, "Preview hostname은 아직 확정되지 않았다(추측해 넣지 않는다)");
+  for (const list of [G.FIREBASE_LOCAL_HOSTS, G.FIREBASE_PREVIEW_HOSTS, G.FIREBASE_ENV_PROJECTS]) assert.ok(Object.isFrozen(list), "목록은 얼려 있다");
+  same(G.FIREBASE_ENV_PROJECTS, { prod: "nomusa-trainer", qa: "cpla-trainer-qa" });
+});
+
+test("환경 분기: 미승인 hostname은 모두 null이다(접미·접두·포트·점·대소문자·프로토타입 키·비문자열)", () => {
+  const bad = [
+    "", " ", null, undefined, 0, 1, true, {}, [], ["localhost"], () => "localhost",
+    "evil.com", "example.com", "cpla-trainer-git-main-x.vercel.app", "preview-abc.vercel.app", "vercel.app", "nomusa-trainer.firebaseapp.com", "nomusa-trainer.web.app",
+    "0.0.0.0", "[::1]", "::1", "127.0.0.2", "127.0.0.1.nip.io", "localhost.evil.com", "sub.localhost", "evil-localhost",
+    "__proto__", "constructor", "toString", "hasOwnProperty",
+  ];
+  for (const h of bad) assert.equal(G.firebaseEnvForHost(h), null, String(h));
+  // 승인 주소에 흔한 변형을 붙이면 모두 거부된다(부분 일치·정규화 없음). 변형 없음("")일 때만 승인된다.
+  const MUT = ["", "x", "-", ".", "..", " ", "\t", "\n", ":3000", ":443", "/", "/path", "?env=prod", "#qa", "@evil.com", "%00", ".evil.com"];
+  for (const base of [PROD_HOST, "localhost", "127.0.0.1"]) for (const m of MUT) for (const side of ["pre", "post"]) {
+    const h = side === "post" ? base + m : m + base;
+    const r = G.firebaseEnvForHost(h);
+    if (m === "") assert.notEqual(r, null, h);
+    else assert.equal(r, null, JSON.stringify(h));
+  }
+  for (const h of [PROD_HOST.toUpperCase(), "LOCALHOST", "Localhost"]) assert.equal(G.firebaseEnvForHost(h), null, "브라우저는 hostname을 소문자로 주므로 대소문자 변형은 승인하지 않는다: " + h);
+});
+
+test("환경 분기: selectFirebaseConfig — 운영 hostname → 운영 설정, localhost·127.0.0.1 → QA 설정", () => {
+  const p = G.selectFirebaseConfig(PROD_HOST, CFGS);
+  assert.equal(p.ok, true); assert.equal(p.env, "prod"); assert.equal(p.config.projectId, "nomusa-trainer");
+  for (const h of ["localhost", "127.0.0.1"]) {
+    const r = G.selectFirebaseConfig(h, CFGS);
+    assert.equal(r.ok, true, h); assert.equal(r.env, "qa"); assert.equal(r.config.projectId, "cpla-trainer-qa");
+  }
+});
+
+test("환경 분기: 미승인 hostname은 설정을 돌려주지 않는다(운영 설정으로도 대신하지 않는다)", () => {
+  for (const h of ["evil.com", "preview-abc.vercel.app", "cpla-trainer-git-x.vercel.app", "", null, undefined, "x." + PROD_HOST]) {
+    const r = G.selectFirebaseConfig(h, CFGS);
+    assert.equal(r.ok, false, String(h)); assert.equal(r.reason, "unapproved_host"); assert.equal(r.env, null);
+    assert.equal("config" in r, false, "차단 결과에는 설정이 없다");
+  }
+});
+
+test("환경 분기: QA 설정이 없거나 잘못되면 차단하고 운영 설정으로 대신하지 않는다", () => {
+  const cases = [
+    ["없음(undefined)", { prod: CFG_PROD }, "missing_config"],
+    ["null", { prod: CFG_PROD, qa: null }, "missing_config"],
+    ["문자열", { prod: CFG_PROD, qa: "x" }, "missing_config"],
+    ["configs 자체가 없음", undefined, "missing_config"],
+    ["프로토타입으로만 존재", Object.assign(Object.create({ qa: CFG_QA }), { prod: CFG_PROD }), "missing_config"],
+    ["apiKey 빈 값", { prod: CFG_PROD, qa: { ...CFG_QA, apiKey: "" } }, "invalid_config"],
+    ["appId 없음", { prod: CFG_PROD, qa: { ...CFG_QA, appId: undefined } }, "invalid_config"],
+    ["projectId 숫자", { prod: CFG_PROD, qa: { ...CFG_QA, projectId: 1 } }, "invalid_config"],
+    ["QA 자리에 운영 설정", { prod: CFG_PROD, qa: CFG_PROD }, "project_mismatch"],
+    ["projectId만 운영 값", { prod: CFG_PROD, qa: { ...CFG_QA, projectId: "nomusa-trainer" } }, "project_mismatch"],
+    ["authDomain이 운영 값", { prod: CFG_PROD, qa: { ...CFG_QA, authDomain: CFG_PROD.authDomain } }, "project_mismatch"],
+    ["다른 프로젝트", { prod: CFG_PROD, qa: { ...CFG_QA, projectId: "other", authDomain: "other.firebaseapp.com" } }, "project_mismatch"],
+  ];
+  for (const host of ["localhost", "127.0.0.1"]) for (const [name, cfgs, reason] of cases) {
+    const r = G.selectFirebaseConfig(host, cfgs);
+    assert.equal(r.ok, false, host + " / " + name);
+    assert.equal(r.reason, reason, host + " / " + name);
+    assert.equal(r.env, "qa");
+    assert.equal("config" in r, false, name + ": 어떤 설정도 돌려주지 않는다");
+  }
+  // 반대로 운영 자리에 QA 설정이 들어가도 운영 hostname은 연결하지 않는다.
+  const r = G.selectFirebaseConfig(PROD_HOST, { prod: CFG_QA, qa: CFG_QA });
+  assert.equal(r.ok, false); assert.equal(r.reason, "project_mismatch");
+  assert.equal(G.selectFirebaseConfig(PROD_HOST, { qa: CFG_QA }).reason, "missing_config", "운영 설정이 없으면 QA 설정으로 대신하지 않는다");
+});
+
+test("환경 분기: 승인된 Preview hostname은 QA 설정이고, 그 밖의 vercel.app은 계속 차단된다. 운영 hostname은 목록에 넣어도 운영이다", () => {
+  const r = GP.selectFirebaseConfig(PREVIEW_OK, CFGS);
+  assert.equal(r.ok, true); assert.equal(r.env, "qa"); assert.equal(r.config.projectId, "cpla-trainer-qa");
+  for (const h of ["other-preview.vercel.app", "x." + PREVIEW_OK, PREVIEW_OK + ".", "vercel.app", "cpla-qa-preview.vercel.app:443"]) assert.equal(GP.selectFirebaseConfig(h, CFGS).ok, false, h);
+  assert.equal(guardWithPreview([PROD_HOST]).firebaseEnvForHost(PROD_HOST), "prod", "운영 hostname을 Preview 목록에 실수로 넣어도 QA가 되지 않는다");
+  // 코드의 승인 목록은 정확한 전체 hostname만 허용하는 형식이다(와일드카드·운영 주소 금지). 지금은 비어 있다.
+  for (const h of j(G.FIREBASE_PREVIEW_HOSTS)) {
+    assert.match(h, /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*\.vercel\.app$/, h);
+    assert.notEqual(h, PROD_HOST);
+  }
+});
+
+function badgeEl() { const cls = new Set(["hidden"]); return { textContent: "", title: "", classList: { add: (...c) => c.forEach((x) => cls.add(x)), remove: (...c) => c.forEach((x) => cls.delete(x)), has: (c) => cls.has(c) } }; }
+
+test("firebase.js 실행: 환경별 initializeApp 대상 — 운영 hostname → nomusa-trainer, localhost·127.0.0.1·승인 Preview → cpla-trainer-qa", () => {
+  const targets = [[PROD_HOST, "prod", "nomusa-trainer"], ["localhost", "qa", "cpla-trainer-qa"], ["127.0.0.1", "qa", "cpla-trainer-qa"]];
+  for (const [hostname, env, project] of targets) {
+    const h = makeFirebaseHarness({ hostname });
+    assert.equal(h.initCfgs.length, 1, hostname + ": 초기화는 한 번");
+    assert.equal(h.initCfgs[0].projectId, project, hostname);
+    assert.equal(h.initCfgs[0].authDomain, project + ".firebaseapp.com");
+    assert.equal(h.win.CPLAFirebaseEnv.env, env); assert.equal(h.win.CPLAFirebaseEnv.blocked, false);
+    assert.equal(h.authUnavailable, 0);
+  }
+  const h = makeFirebaseHarness({ hostname: PREVIEW_OK, guard: GP });
+  assert.equal(h.initCfgs.length, 1); assert.equal(h.initCfgs[0].projectId, "cpla-trainer-qa");
+  assert.equal(makeFirebaseHarness({ hostname: "other-preview.vercel.app", guard: GP, expectBlocked: true }).initCfgs.length, 0, "승인 목록에 없는 Preview는 차단");
+});
+
+test("firebase.js 실행: 미승인 hostname은 Firebase를 초기화하지 않고 로컬 모드로 열며, 로그인·업로드·수신이 없다", () => {
+  for (const hostname of ["preview-abc.vercel.app", "evil.example.com", "cpla-trainer.vercel.app.evil.com", "", null]) {
+    const els = { "env-badge": badgeEl(), "auth-status": { textContent: "연결 확인 중..." } };
+    const h = makeFirebaseHarness({ hostname, els, expectBlocked: true });
+    const name = JSON.stringify(hostname);
+    assert.equal(h.initCfgs.length, 0, name + ": initializeApp 호출 없음(어떤 프로젝트에도 연결하지 않음)");
+    assert.equal(h.win.CPLASync, undefined, name);
+    assert.equal(h.authCb, null, name + ": 인증 구독 없음");
+    assert.equal(h.snapCb, null, name + ": 수신 구독 없음");
+    assert.equal(h.authUnavailable, 1, name + ": 인증 대기를 풀고 로컬 모드로 연다");
+    assert.equal(h.win.CPLAFirebaseEnv.blocked, true); assert.equal(h.win.CPLAFirebaseEnv.env, null); assert.equal(h.win.CPLAFirebaseEnv.reason, "unapproved_host");
+    assert.equal(h.win.CPLAFirebaseEnv.projectId, null);
+    assert.equal(els["env-badge"].textContent, "클라우드 차단"); assert.equal(els["env-badge"].classList.has("hidden"), false);
+    assert.match(els["auth-status"].textContent, /클라우드 연결 차단/);
+    h.win.loginWithGoogle();
+    assert.equal(h.alerts.length, 1); assert.match(h.alerts[0], /차단/);
+    assert.doesNotThrow(() => { h.win.triggerCloudSave(); h.win.logoutGoogle(); });
+    assert.ok(Object.isFrozen(h.win.CPLAFirebaseEnv), "환경 정보는 바꿀 수 없다");
+  }
+});
+
+test("firebase.js 실행: QA 설정이 잘못돼도 운영으로 연결하지 않고 차단한다(localhost·127.0.0.1)", () => {
+  const variants = {
+    "QA projectId가 운영 값": FB_SRC.replace('projectId: "cpla-trainer-qa"', 'projectId: "nomusa-trainer"'),
+    "QA apiKey 빈 값": FB_SRC.replace(/(const qaFirebaseConfig = \{\s*apiKey: )"[^"]*"/, '$1""'),
+    "QA 설정 삭제": FB_SRC.replace(/const qaFirebaseConfig = \{[\s\S]*?\};/, "const qaFirebaseConfig = null;"),
+    "QA authDomain이 운영 값": FB_SRC.replace('authDomain: "cpla-trainer-qa.firebaseapp.com"', 'authDomain: "nomusa-trainer.firebaseapp.com"'),
+  };
+  for (const [name, src] of Object.entries(variants)) {
+    assert.notEqual(src, FB_SRC, name + ": 변형이 적용되지 않았다(테스트 무효)");
+    for (const hostname of ["localhost", "127.0.0.1"]) {
+      const h = makeFirebaseHarness({ hostname, src, expectBlocked: true });
+      assert.equal(h.initCfgs.length, 0, name + " / " + hostname + ": 어떤 설정으로도 초기화하지 않는다(운영 포함)");
+      assert.equal(h.win.CPLAFirebaseEnv.blocked, true);
+      assert.equal(h.win.CPLAFirebaseEnv.env, "qa");
+      assert.equal(h.authUnavailable, 1, "로컬 모드로 열린다");
+      assert.equal(h.win.CPLASync, undefined);
+    }
+  }
+  // 운영 hostname에서 운영 설정이 잘못돼도 QA로 연결하지 않는다.
+  const noProd = FB_SRC.replace('projectId: "nomusa-trainer"', 'projectId: "x"');
+  assert.notEqual(noProd, FB_SRC);
+  const h = makeFirebaseHarness({ hostname: PROD_HOST, src: noProd, expectBlocked: true });
+  assert.equal(h.initCfgs.length, 0);
+});
+
+test("firebase.js 실행: QA 환경 표시 배지는 QA에서만 보이고, 운영에서는 숨겨져 있다", () => {
+  const qa = badgeEl(); makeFirebaseHarness({ hostname: "localhost", els: { "env-badge": qa } });
+  assert.equal(qa.textContent, "QA"); assert.equal(qa.classList.has("hidden"), false); assert.match(qa.title, /QA 환경/); assert.match(qa.title, /cpla-trainer-qa/);
+  const prod = badgeEl(); makeFirebaseHarness({ hostname: PROD_HOST, els: { "env-badge": prod } });
+  assert.equal(prod.textContent, ""); assert.equal(prod.classList.has("hidden"), true, "운영 화면에는 표시가 없다");
+  // 배지 요소가 없어도 초기화는 계속된다.
+  assert.equal(makeFirebaseHarness({ hostname: "localhost" }).initCfgs.length, 1);
+});
+
+test("연결부 고정(환경 분기): initializeApp은 한 곳이고 선택 결과만 쓰며, 입력은 hostname뿐이다. 설정 값은 보존된다", () => {
+  const raw = SRC("firebase.js");
+  const fb = stripComments(raw);
+  assert.equal((fb.match(/initializeApp\(/g) || []).length, 1, "초기화 지점은 한 곳");
+  assert.ok(fb.includes("initializeApp(sel.config)"), "선택된 설정만 쓴다");
+  const iSel = fb.indexOf("AG.selectFirebaseConfig("), iThrow = fb.indexOf("if (!sel.ok) throw"), iInit = fb.indexOf("initializeApp(sel.config)");
+  assert.ok(iSel > 0 && iSel < iThrow && iThrow < iInit, "선택 → 차단 → 초기화 순서");
+  assert.ok(fb.includes("AG.selectFirebaseConfig(window.location && window.location.hostname, { prod: prodFirebaseConfig, qa: qaFirebaseConfig })"), "입력은 hostname과 두 설정뿐");
+  assert.doesNotMatch(fb.slice(iSel, iInit), /location\.(search|hash|href)|URLSearchParams|localStorage|sessionStorage|document\./, "URL 파라미터·저장소는 환경 입력이 아니다");
+  assert.doesNotMatch(fb, /URLSearchParams|location\.search|location\.hash/, "firebase.js 어디에서도 URL 파라미터로 분기하지 않는다");
+  assert.equal((fb.match(/prodFirebaseConfig/g) || []).length, 2, "운영 설정은 정의와 선택 입력 한 곳에서만 쓰인다(fallback 없음)");
+  assert.equal((fb.match(/qaFirebaseConfig/g) || []).length, 2);
+  assert.doesNotMatch(fb, /(?:\?|\|\||\?\?)\s*prodFirebaseConfig/, "운영 설정으로의 대체 경로 없음");
+  assert.doesNotMatch(fb, /\bfirebaseConfig\b/, "예전 단일 설정 이름이 남지 않음");
+  // 운영 설정은 값 그대로, QA 설정은 지정한 프로젝트 값이다.
+  const prod = fb.slice(fb.indexOf("const prodFirebaseConfig"), fb.indexOf("const qaFirebaseConfig"));
+  for (const s of ['authDomain: "nomusa-trainer.firebaseapp.com"', 'projectId: "nomusa-trainer"', 'storageBucket: "nomusa-trainer.firebasestorage.app"', 'messagingSenderId: "361338496072"', 'appId: "1:361338496072:web:798c1a6695cbfab5a7647d"']) assert.ok(prod.includes(s), "운영 설정 변경됨: " + s);
+  const qa = fb.slice(fb.indexOf("const qaFirebaseConfig"), fb.indexOf("function showEnvBadge"));
+  for (const s of ['authDomain: "cpla-trainer-qa.firebaseapp.com"', 'projectId: "cpla-trainer-qa"', 'storageBucket: "cpla-trainer-qa.firebasestorage.app"', 'messagingSenderId: "1086462513099"', 'appId: "1:1086462513099:web:2823d08a9c36e6355f304e"']) assert.ok(qa.includes(s), "QA 설정 값 불일치: " + s);
+  assert.match(qa, /apiKey: "AIza[0-9A-Za-z_-]{35}"/);
+  // SDK 버전·가져오기는 그대로, 새 의존성 없음.
+  assert.equal((raw.match(/^\s*import .*firebasejs\/11\.6\.1\//gm) || []).length, 3, "Firebase SDK 11.6.1 가져오기 3개");
+  assert.equal((raw.match(/^\s*import /gm) || []).length, 3, "다른 가져오기(새 의존성) 없음");
+  const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+  assert.equal(pkg.dependencies, undefined); assert.equal(pkg.devDependencies, undefined);
+  // 차단 때도 로컬 모드·인증 대기 해제 경로를 쓴다.
+  assert.ok(/catch\(e\) \{[\s\S]*?markAuthUnavailable\(\)/.test(fb), "초기화 실패(차단 포함) 시 로컬 모드로 연다");
+});
+
+test("index.html(환경 분기): 환경 배지는 기본 숨김이며 헤더 안에 있고, 캐시 버전이 올라갔다", () => {
+  const html = readFileSync(new URL("../index.html", import.meta.url), "utf8");
+  assert.equal((html.match(/id="env-badge"/g) || []).length, 1);
+  assert.match(html, /id="env-badge" class="[^"]*\bhidden\b[^"]*"><\/div>/);
+  const hdr = html.slice(html.indexOf("<header"), html.indexOf("</header>"));
+  assert.ok(hdr.includes('id="env-badge"'), "모든 화면에 공통인 헤더 안");
+  assert.match(html, /js\/account-guard\.js\?v=20261219a/); assert.match(html, /js\/firebase\.js\?v=20261219a/);
+  assert.ok(!/js\/(account-guard|firebase)\.js\?v=20261218/.test(html), "이전 캐시 버전이 남지 않음");
 });
