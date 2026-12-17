@@ -311,7 +311,7 @@
   var FIREBASE_PROD_HOST = "cpla-trainer.vercel.app";
   var FIREBASE_LOCAL_HOSTS = Object.freeze(["localhost", "127.0.0.1"]);
   // 승인된 Vercel Preview hostname을 정확한 전체 주소로 여기에 추가한다(와일드카드·부분 일치 없음). 예: "cpla-trainer-git-xxx-team.vercel.app"
-  var FIREBASE_PREVIEW_HOSTS = Object.freeze([]);
+  var FIREBASE_PREVIEW_HOSTS = Object.freeze(["cpla-trainer-git-feature-study-cc51d6-jeonomusa-5245s-projects.vercel.app"]);
   var FIREBASE_ENV_PROJECTS = Object.freeze({ prod: "nomusa-trainer", qa: "cpla-trainer-qa" });
   var FIREBASE_REQUIRED_FIELDS = Object.freeze(["apiKey", "authDomain", "projectId", "appId"]);
 
