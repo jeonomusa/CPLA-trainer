@@ -1,4 +1,7 @@
     const AG = window.CPLAAccountGuard;
+    // 2D 응시 기록 저장소(기록 문서·월 색인)와 분할 규칙. 없으면 기존 db.history만 쓴다.
+    const ATTEMPTS = window.CPLAAttemptStore || null;
+    const SPLIT = window.CPLAStorageSplit || null;
     const DEFAULT_DB = () => ({ history: [], questions: [], flashcards: [], outlines: [], lastStudyDate: null, streak: 0, maxStreak: 0, studyLog: {} });
     let db = DEFAULT_DB();
 
@@ -179,6 +182,7 @@
         appScope = scope; appScopeUid = uid;
         db = loadScopeDb(scope);                        // (e) 이전 범위와 병합하지 않는다
         dbRev++;
+        if (ATTEMPTS) ATTEMPTS.open(uid);               // 2D 기록 저장소도 새 범위로(메모리는 즉시 비우고 기기 사본은 비동기로 읽는다)
         resetScreenState();
         scopeGeneration = authGuard.generation;
         appScopeReady = true;
@@ -529,7 +533,7 @@
           return;
         }
 
-        onSuccess(data);
+        await onSuccess(data); // 저장까지 끝난 뒤에 진행 중 표시를 푼다(2D 기록 저장은 비동기)
       } catch (e) {
         const raw = String(e?.message || '');
 
@@ -1328,6 +1332,36 @@
       renderDashboard();
     }
 
+    /* ===== 응시 기록 목록(2D) =====
+       화면은 기존 db.history와 2D 기록(이 기기 사본 + 다른 기기 기록의 요약)을 합친 목록을 본다. 같은 id는 한 번만 보인다.
+       새 구조의 기록이 하나도 없으면 db.history 배열 그대로다(기존 동작과 같다). */
+    function examHistory() {
+      return ATTEMPTS && SPLIT ? SPLIT.mergeHistory(db.history, ATTEMPTS.entries(), ATTEMPTS.summaries()) : db.history;
+    }
+    function findExamRecord(id) { return examHistory().find(h => String(h.id) === String(id)) || null; }
+    /** 기록 상세가 필요한 동작(결과 보기·다시 풀기). 다른 기기 기록(요약만 있음)이면 기록 문서 하나를 읽은 뒤 fn을 부른다. */
+    function withExamRecord(id, fn) {
+      const r = findExamRecord(id);
+      if (!r) return;
+      if (!r.summaryOnly) { fn(r); return; }
+      showMsg('기록 상세를 불러오는 중입니다…');
+      const gen = authGuard.generation;
+      ATTEMPTS.fetchFull(id).then(() => {
+        if (gen !== authGuard.generation) return; // 그 사이 계정이 바뀌었으면 이전 계정 기록을 열지 않는다
+        const full = findExamRecord(id);
+        if (full && !full.summaryOnly) fn(full);
+        else showMsg('기록 상세를 불러오지 못했습니다. 인터넷 연결을 확인한 뒤 다시 시도해 주세요.');
+      });
+    }
+    /** 새 응시 기록을 2D 구조(기기 저장소 → 기록 문서·월 색인)로 저장하는가. 로그인 범위이고 이 환경의 쓰기 플래그가 켜졌을 때만. 아니면 기존처럼 db.history에 넣는다. */
+    function examRecordSplitOn() {
+      return !!(ATTEMPTS && SPLIT && appScopeUid && ATTEMPTS.uid() === SPLIT.safeUid(appScopeUid) && ATTEMPTS.writeEnabled());
+    }
+    window.addEventListener('cpla-attempts-changed', () => {
+      const p = document.getElementById('page-dashboard');
+      if (appScopeReady && p && p.classList.contains('active')) renderDashboard();
+    });
+
     function renderDashboard() {
       const today = new Date(); today.setHours(0, 0, 0, 0);
       const target = getExamDate();
@@ -1350,7 +1384,7 @@
       dueOutlines = db.outlines.filter(isDue);
       document.getElementById('due-fc-val').textContent = dueCards.length;
       document.getElementById('due-outline-val').textContent = dueOutlines.length;
-      document.getElementById('total-exams-val').textContent = db.history.length;
+      document.getElementById('total-exams-val').textContent = examHistory().length;
       
       renderHistoryTable();
 
@@ -1362,7 +1396,7 @@
       const filterEl = document.getElementById('history-filter-subject');
       const filter = filterEl ? filterEl.value : 'all';
 
-      let filteredHistory = db.history || [];
+      let filteredHistory = examHistory() || [];
       if (filter !== 'all') {
           filteredHistory = filteredHistory.filter(h => h.subject === filter);
       }
@@ -1405,8 +1439,10 @@
     }
 
     function retryExam(id) {
-      const record = db.history.find(h => String(h.id) === String(id));
+      const record = findExamRecord(id);
       if(!record) return;
+      // 동일 조건 다시 풀기는 기록에 남은 응시 당시의 문제·채점 기준·시간을 쓴다. 다른 기기 기록이면 그 기록 문서를 먼저 읽는다.
+      if (record.summaryOnly) { withExamRecord(id, (r) => retryExam(r.id)); return; }
 
       // ① 과목 복원 (목록에 없는 과목이면 옵션을 추가)
       ensureExamSubjectOption(String(record.subject || '').trim());
@@ -1502,7 +1538,7 @@
       const ctxSub = document.getElementById('chart-subjects');
       if(ctxSub) {
         const subCounts = {};
-        db.history.forEach(h => { subCounts[h.subject] = (subCounts[h.subject] || 0) + 1; });
+        examHistory().forEach(h => { subCounts[h.subject] = (subCounts[h.subject] || 0) + 1; });
         const subLabels = Object.keys(subCounts);
         const subData = Object.values(subCounts);
         
@@ -1516,7 +1552,7 @@
 
       const ctxScore = document.getElementById('chart-scores');
       if(ctxScore) {
-        const sortedHistory = [...db.history].sort((a,b) => a.id - b.id);
+        const sortedHistory = [...examHistory()].sort((a,b) => a.id - b.id);
         const scoreLabels = sortedHistory.map((h, i) => `${i+1}회차`);
         const scoreData = sortedHistory.map(h => {
           const n = Number(h.score);
@@ -1532,13 +1568,15 @@
       }
     }
 
-    function viewHistory(id) { const record = db.history.find(h => String(h.id) === String(id)); if(record) { renderExamResult(record); navigate('result'); } }
+    function viewHistory(id) { withExamRecord(id, (record) => { renderExamResult(record); navigate('result'); }); }
 
     async function analyzeStudyHistory() {
       if (analyzeHistoryLoading) return;
-      if (db.history.length === 0) { showMsg("기록이 없습니다."); return; }
+      const allHistory = examHistory();
+      if (allHistory.length === 0) { showMsg("기록이 없습니다."); return; }
 
-      const lines = db.history.slice(-5).map(h => {
+      // 다른 기기 기록 중 상세를 받지 않은 것(요약)은 채점평이 없어 점수만 들어간다.
+      const lines = allHistory.slice(-5).map(h => {
         const missing = (h.feedback && typeof h.feedback.missing === 'string') ? h.feedback.missing : '';
         const sc = (h.score !== null && h.score !== undefined && h.score !== '') ? `${h.score}점` : '미확정';
         return `[${h.subject}] ${sc} - ${missing}`;
@@ -3648,9 +3686,10 @@
     let examSaveIndicator = null; // { recordId, cloud }
 
     // 충돌 중에는 업로드가 멈춰 있어 상태 이벤트가 더 오지 않으므로, 시작부터 "확인 필요"로 보인다.
-    function trackExamCloudStart(record) {
+    // split: 2D 기록 문서로 저장하는 기록. 본문서 충돌과 무관하게 '대기'에서 시작한다.
+    function trackExamCloudStart(record, split) {
       const conflicted = window.CPLACloudStatus && window.CPLACloudStatus.state === 'conflict';
-      examSaveIndicator = { recordId: record.id, cloud: conflicted ? 'conflict' : 'pending' };
+      examSaveIndicator = split ? { recordId: record.id, cloud: 'pending', split: true } : { recordId: record.id, cloud: conflicted ? 'conflict' : 'pending' };
     }
 
     /** 결과 화면의 "이 기기에 저장됨"과 "클라우드 동기화" 표시. 방금 저장한 그 기록을 보고 있을 때만 보인다. */
@@ -3666,9 +3705,28 @@
         `<span class="inline-flex items-center px-2.5 py-1 rounded-full border text-[11px] font-bold ${tone(st.cloud.state)}">${escapeHtml(st.cloud.text)}</span>`;
       el.classList.remove('hidden');
     }
+    // 2D: 다른 기기와의 동시 수정(충돌)·클라우드 용량 초과는 자동으로 다시 보내지 않으므로, 기록마다 한 번 알린다.
+    const attemptNoticeShown = new Set();
+    const ATTEMPT_NOTICES = {
+      conflict: '응시 기록이 다른 기기에서도 수정되어 클라우드에 올리지 않았습니다. 이 기기의 결과는 지우지 않고 보존했습니다(자동으로 덮어쓰거나 다시 채점하지 않습니다). 설정 → 백업 내보내기로 파일에 보관할 수 있습니다.',
+      too_large: '응시 기록이 클라우드 용량 한도를 넘어 클라우드에 올리지 않았습니다. 이 기기에는 저장했고 내용은 자르지 않았습니다. 설정 → 백업 내보내기로 파일에 보관할 수 있습니다.',
+    };
+    window.addEventListener('cpla-attempt-status', (e) => {
+      const d = e && e.detail;
+      if (!d || !ATTEMPT_NOTICES[d.state] || attemptNoticeShown.has(d.state + ':' + d.id)) return;
+      attemptNoticeShown.add(d.state + ':' + d.id);
+      showMsg(ATTEMPT_NOTICES[d.state]);
+    });
+    // 2D 기록은 본문서와 따로 올라가므로 그 기록 문서의 상태(cpla-attempt-status)만 따른다.
+    window.addEventListener('cpla-attempt-status', (e) => {
+      const d = e && e.detail;
+      if (!examSaveIndicator || !examSaveIndicator.split || !d || String(d.id) !== String(examSaveIndicator.recordId)) return;
+      examSaveIndicator.cloud = d.state;
+      renderExamResultSaveStatus();
+    });
     window.addEventListener('cpla-cloud-status', (e) => {
       const state = e && e.detail && e.detail.state;
-      if (!examSaveIndicator) return;
+      if (!examSaveIndicator || examSaveIndicator.split) return;
       // pending·conflict는 이후 저장이 만든 상태일 수 있으므로, 이 결과가 이미 서버 저장을 확인받았으면 되돌리지 않는다.
       const later = state === 'pending' || state === 'conflict';
       if (state === 'synced' || state === 'failed' || state === 'too_large' || (later && examSaveIndicator.cloud !== 'synced')) {
@@ -3702,7 +3760,7 @@
       };
     }
     function examResavePlan() {
-      return EXAM_SESSION.planResave({ ...examResaveCtx(), history: db.history, recordId: pendingExamSave ? pendingExamSave.record.id : null });
+      return EXAM_SESSION.planResave({ ...examResaveCtx(), history: examHistory(), recordId: pendingExamSave ? pendingExamSave.record.id : null });
     }
 
     function examPersistText() {
@@ -3813,11 +3871,45 @@
       try { localStorage.removeItem(EXAM_DRAFT_KEY); } catch (e) {}
     }
 
+    /** 다시 저장이 확인된 뒤: 임시 보존을 정리하고 결과 화면으로 간다. */
+    function finishExamResave(record) {
+      pendingExamSave = null;
+      clearExamDraft();
+      clearExamSessionAfterRecorded(); // 호출부가 기록 저장을 확인했다.
+      removeExamSubmitError();
+      renderExamPendingPanel();
+      document.getElementById('exam-room').style.display = 'none';
+      document.getElementById('exam-setup').style.display = 'block';
+      renderExamResult(record);
+    }
+
+    /**
+     * 2D: 보존된 결과를 기록 저장소에 다시 저장한다. 채점 요청은 보내지 않는다.
+     * 계정·동기화·중복 판단은 기존과 같은 planResave이고, 같은 기록 id(고정 attemptId)라 여러 번 눌러도 기록은 하나다.
+     */
+    async function retryExamSaveSplit(record) {
+      const plan = EXAM_SESSION.planResave({ ...examResaveCtx(), history: examHistory(), recordId: record.id });
+      if (plan.action === 'blocked') { showMsg(plan.message); refreshExamPendingUi(); return; }
+      if (plan.action === 'save') {
+        const gen = authGuard.generation;
+        trackExamCloudStart(record, true);
+        const res = await ATTEMPTS.save(record);
+        if (gen !== authGuard.generation) return; // 계정이 바뀌었다. 보존 결과는 그 계정의 임시 저장에 남아 있다.
+        if (!res.ok) {
+          examSaveIndicator = null;
+          showMsg('여전히 저장하지 못했습니다. 기존 데이터와 보존된 결과는 그대로입니다. ' + res.message);
+          return;
+        }
+      }
+      finishExamResave(record);
+    }
+
     /** 저장 실패로 보존된 채점 결과를 다시 저장한다. 성공하면 결과 화면으로, 실패하면 그대로 둔다(27.9, 27.10). */
     function retryExamSubmitSave() {
       if (!pendingExamSave) { performSubmitExam(); return; }
       // 이 경로는 gradeAnswerViaServer를 부르지 않는다. 보존된 record를 history에 넣고 saveDB()만 한다.
       const { record } = pendingExamSave;
+      if (examRecordSplitOn()) { retryExamSaveSplit(record); return; }
       // 계정·동기화·중복 판단과 push·롤백은 EXAM_SESSION.resavePending 한 곳에 있다. already_saved: 같은 id가 있으면 다시 넣지 않는다.
       const res = EXAM_SESSION.resavePending({
         ctx: examResaveCtx(),
@@ -3831,14 +3923,7 @@
         showMsg('여전히 저장하지 못했습니다. 기존 데이터와 보존된 결과는 그대로입니다.');
         return;
       }
-      pendingExamSave = null;
-      clearExamDraft();
-      clearExamSessionAfterRecorded(); // 위에서 saveDB() === true 를 확인했다.
-      removeExamSubmitError();
-      renderExamPendingPanel();
-      document.getElementById('exam-room').style.display = 'none';
-      document.getElementById('exam-setup').style.display = 'block';
-      renderExamResult(record);
+      finishExamResave(record); // 위에서 saveDB() === true 를 확인했다.
     }
     window.retryExamSubmitSave = retryExamSubmitSave;
 
@@ -3932,7 +4017,7 @@
           return typeof r.score !== 'number';
         },
         emptyFallback: '채점 결과를 받지 못했습니다. 잠시 후 다시 시도해주세요.',
-        onSuccess: ({ result, fullAnswer }) => {
+        onSuccess: async ({ result, fullAnswer }) => {
           if (submitGeneration !== authGuard.generation) {
             showMsg('채점 중에 계정이 바뀌어 결과를 기록에 저장하지 않았습니다. 이전 계정으로 다시 로그인하면 임시 저장된 답안으로 이어서 채점할 수 있습니다.');
             return;
@@ -3963,22 +4048,38 @@
             sourceRoundId: examState.sourceRoundId || null,
             sourceQuestionId: examState.sourceQuestionId || null,
           };
-          db.history.push(record);
-          markStudiedToday('exam');
-          trackExamCloudStart(record); // saveDB()가 클라우드 저장을 시작하기 전에 '대기'로 맞춘다.
-          if (!saveDB()) {
-            // 채점 성공, 저장 실패: 기록을 보존하고 다시 저장하게 한다(14.9, 27.9, 27.10). 데이터를 지우지 않는다.
-            db.history.pop();
+          // 채점 성공, 저장 실패: 기록을 보존하고 다시 저장하게 한다(14.9, 27.9, 27.10). 데이터를 지우지 않는다.
+          const holdUnsaved = (detail) => {
             examSaveIndicator = null;
             pendingExamSave = { record, fullAnswer, persist: { state: 'writing' } };
             saveExamDraft(fullAnswer, record);
             document.getElementById('exam-setup').style.display = 'none';
             document.getElementById('exam-room').style.display = 'block';
             showMsg('채점은 완료됐지만 이 기기에 결과를 저장하지 못했습니다. 답안과 채점 결과는 그대로 보존됩니다.');
-            showExamSubmitError('채점은 완료됐지만 이 기기에 결과를 저장하지 못했습니다.', '다시 저장');
+            showExamSubmitError('채점은 완료됐지만 이 기기에 결과를 저장하지 못했습니다.' + (detail ? '\n' + detail : ''), '다시 저장');
             // 세션(pendingResult)에 채점 결과·답안을 넣어 localStorage → IndexedDB 순으로 쓰고 쓰기 결과를 확인한다(N1).
             persistExamPendingResult();
-            return;
+          };
+          if (examRecordSplitOn()) {
+            // 2D: 기록은 본문서 db.history가 아니라 이 계정의 기록 저장소(기기 사본 → 기록 문서·월 색인)에 둔다.
+            record.id = SPLIT.freeRecordId(record.id, examHistory());
+            markStudiedToday('exam'); // 본문서에는 학습 기록(studyLog)만 남는다.
+            trackExamCloudStart(record, true);
+            const saved = await ATTEMPTS.save(record);
+            if (submitGeneration !== authGuard.generation) {
+              showMsg(saved.ok ? '채점 중에 계정이 바뀌었습니다. 결과는 채점한 계정의 기록으로 저장했습니다.' : '채점 중에 계정이 바뀌어 결과를 기록에 저장하지 않았습니다. 이전 계정으로 다시 로그인하면 임시 저장된 답안으로 이어서 채점할 수 있습니다.');
+              return;
+            }
+            if (!saved.ok) { holdUnsaved(saved.message); return; }
+          } else {
+            db.history.push(record);
+            markStudiedToday('exam');
+            trackExamCloudStart(record); // saveDB()가 클라우드 저장을 시작하기 전에 '대기'로 맞춘다.
+            if (!saveDB()) {
+              db.history.pop();
+              holdUnsaved();
+              return;
+            }
           }
 
           examState.uploadedRubricText = '';
@@ -4328,9 +4429,15 @@
 
         rec.score = result.score;
         rec.feedback = result;
-        const idx = db.history.findIndex((h) => String(h.id) === String(rec.id));
-        if (idx > -1) db.history[idx] = rec;
-        saveDB();
+        if (ATTEMPTS && ATTEMPTS.has(rec.id)) {
+          // 2D 기록: 판을 올려 기록 저장소에 다시 쓴다(서버에는 이전 판을 덮는 쓰기만 보낸다). 본문서 db.history는 건드리지 않는다.
+          const saved = await ATTEMPTS.save(rec);
+          if (!saved.ok) showMsg(saved.message);
+        } else {
+          const idx = db.history.findIndex((h) => String(h.id) === String(rec.id));
+          if (idx > -1) db.history[idx] = rec;
+          saveDB();
+        }
         renderExamResult(rec);
         if (result.insufficientGrounding === true || typeof result.score !== 'number') {
           showMsg('아직 근거가 부족하거나 인용 검증에 실패했습니다. 카드·개요를 더 쌓고 다시 시도해 보세요.');
@@ -4930,7 +5037,7 @@
 
       let trendHtml = '';
       if (data.question && typeof data.score === 'number') {
-         const attempts = db.history.filter(h => h.question === data.question).sort((a,b) => a.id - b.id);
+         const attempts = examHistory().filter(h => h.question === data.question).sort((a,b) => a.id - b.id);
          const currIdx = attempts.findIndex(h => h.id === data.id);
          if (currIdx > 0) {
             const prevScore = attempts[currIdx - 1].score;
@@ -5001,7 +5108,20 @@
     }
 
     /** 현재 범위의 데이터만 내려받는다(파일명에 계정 식별자를 넣지 않는다). 다운로드를 시작했는지만 반환한다. 파일이 저장됐는지는 알 수 없다. */
-    function exportDB() { return downloadBackupFile(db, 'nomusa_backup'); }
+    function exportDB() {
+      const all = examHistory();
+      if (all === db.history) return downloadBackupFile(db, 'nomusa_backup');
+      // 2D: 이 기기에 있는 새 구조 기록도 같은 파일의 history에 넣는다(기존 형식 그대로라 기존 가져오기로 읽힌다).
+      // 다른 기기 기록 중 상세를 받지 않은 것은 클라우드에만 있어 넣지 못한다(백업 형식 재설계는 2F).
+      const full = all.filter(h => !h.summaryOnly);
+      const started = downloadBackupFile({ ...db, history: full }, 'nomusa_backup');
+      const missing = all.length - full.length;
+      // 완전한 백업으로 오인하지 않게, 새 구조 기록이 있으면 항상 범위를 알린다.
+      if (started) setTimeout(() => showMsg('이 백업은 이 기기에 있는 응시 기록만 담은 부분 백업입니다(' + full.length + '건).' +
+        (missing ? ` 다른 기기에서 저장해 이 기기에서 열어 보지 않은 기록 ${missing}건은 들어 있지 않습니다(클라우드에 그대로 있습니다).` : '') +
+        ' 클라우드 기록까지 담는 전체 백업은 아직 없습니다.'), 400);
+      return started;
+    }
 
     /** data를 JSON 파일로 내려받게 한다. prefix로 어느 데이터인지 구분한다(계정 식별자·이메일은 넣지 않는다). rawText가 문자열이면 data 대신 그 원문을 그대로 쓴다(이전 데이터 내보내기). */
     function downloadBackupFile(data, prefix, rawText) {
@@ -5138,7 +5258,9 @@
           if (!appScopeReady) { showMsg('데이터를 불러오는 중입니다. 잠시 후 다시 시도해 주세요.'); return; }
           // 복구는 지금 열려 있는 범위에만 적용된다. 확인창에 대상을 보여 준다(계정 이름은 HTML로 넣으므로 이스케이프한다).
           const targetUid = appScopeUid; const targetGeneration = authGuard.generation;
-          customConfirm(`백업 데이터를 복구하시겠습니까?<br>대상: <b>${escapeHtml(scopeLabel())}</b><br>(이 대상의 현재 데이터는 덮어씌워집니다)` + (targetUid ? '<br>복구한 데이터는 동기화 규칙에 따라 이 계정의 클라우드에도 올라갑니다.' : ''), () => {
+          customConfirm(`백업 데이터를 복구하시겠습니까?<br>대상: <b>${escapeHtml(scopeLabel())}</b><br>(이 대상의 현재 데이터는 덮어씌워집니다)` + (targetUid ? '<br>복구한 데이터는 동기화 규칙에 따라 이 계정의 클라우드에도 올라갑니다.' : '') +
+            // 2D 기록(기록 문서와 이 기기 사본)은 복구 대상이 아니라 그대로 남는다. 같은 기록이 백업에도 있으면 화면에는 한 번만 보인다.
+            (ATTEMPTS && ATTEMPTS.entries().length ? `<br>새 저장 구조로 저장한 응시 기록 ${ATTEMPTS.entries().length}건은 이 복구로 바뀌거나 지워지지 않습니다.` : ''), () => {
             // 확인창이 떠 있는 동안 계정이 바뀌었으면 다른 범위에 쓰지 않는다.
             if (targetGeneration !== authGuard.generation) { showMsg('계정이 바뀌어 복구하지 않았습니다. 다시 시도해 주세요.'); return; }
             setAppDB(imported); saveDB(); renderDashboard(); showMsg("✅ 데이터가 복구되었습니다!");
@@ -5153,7 +5275,9 @@
       const targetScope = appScope; const targetGeneration = authGuard.generation;
       customConfirm(`정말로 이 기기의 학습 기록을 삭제하시겠습니까?<br>대상: <b>${escapeHtml(scopeLabel())}</b><br>이 작업은 되돌릴 수 없습니다!` +
         (appScopeUid ? '<br><br>클라우드에 저장된 데이터는 지워지지 않습니다. 로그인 상태에서는 다시 불러올 때 클라우드의 데이터가 이 기기로 돌아옵니다.' : '') +
-        '<br>이전 버전에서 저장한 데이터와 다른 계정의 데이터는 지워지지 않습니다.', () => {
+        '<br>이전 버전에서 저장한 데이터와 다른 계정의 데이터는 지워지지 않습니다.' +
+        // 2D 기록(기록 문서와 이 기기 사본)은 이 초기화 범위가 아니다. 기기·클라우드 범위를 나눈 초기화는 2F에서 한다.
+        (ATTEMPTS && ATTEMPTS.entries().length ? `<br>새 저장 구조로 저장한 응시 기록 ${ATTEMPTS.entries().length}건은 이 초기화로 지우지 않습니다(이 기기와 클라우드에 그대로 남습니다).` : ''), () => {
         if (targetGeneration !== authGuard.generation) { showMsg('계정이 바뀌어 초기화하지 않았습니다. 다시 시도해 주세요.'); return; }
         appScopeReady = false; // 새로고침 전에 저장이 끼어들어 지운 키를 다시 만들지 않게 한다.
         try { localStorage.removeItem(AG.dbKey(targetScope)); } catch (e) {}

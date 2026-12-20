@@ -301,6 +301,11 @@
     return remove(uid, "sessions", materialId);
   }
 
+  /** sessions 저장소 전체(2D 응시 기록 사본 목록용. 호출자가 키 접두어로 거른다) */
+  function listSessions(uid) {
+    return getAll(uid, "sessions");
+  }
+
   /** 자료 하나를 완전히 지운다(사용자가 명시적으로 원본 삭제를 고를 때만) */
   function deleteMaterial(uid, materialId) {
     var targets = [
@@ -372,6 +377,7 @@
     saveSession: saveSession,
     getSession: getSession,
     clearSession: clearSession,
+    listSessions: listSessions,
     deleteMaterial: deleteMaterial,
     deleteOriginalOnly: deleteOriginalOnly,
     storageEstimate: storageEstimate,

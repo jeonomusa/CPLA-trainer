@@ -1,6 +1,6 @@
     import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
     import { getAuth, signInWithPopup, GoogleAuthProvider, onAuthStateChanged, signOut } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
-    import { getFirestore, doc, onSnapshot, runTransaction } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+    import { getFirestore, doc, onSnapshot, runTransaction, getDoc, collection } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
 
     // 운영 Firebase 설정(값은 그대로). 운영 hostname에서만 쓰인다.
     const prodFirebaseConfig = {
@@ -122,6 +122,7 @@
         seq = 0; confirmedSeq = 0; uploading = false; uploadAgain = false;
         ownHashes.length = 0;
         snapQueue = Promise.resolve();
+        if (window.CPLAAttemptStore) window.CPLAAttemptStore.disconnect(); // 2D 기록 저장소도 이전 계정 연결을 끊는다
       };
 
       /** 충돌: 이 기기 데이터를 그대로 두고 업로드를 멈춘다(C5). 서버에서 확인한 클라우드 값을 기억해 해결 화면(app.js)이 쓰게 한다. */
@@ -147,7 +148,7 @@
         if (window.currentUser) {
           try {
             const localHash = window.appScopeHasData() ? await window.hashAppDb(window.getAppDB()) : null;
-            unsynced = syncConflict || AG.hasUnsynced({ localHash, baseHash });
+            unsynced = syncConflict || AG.hasUnsynced({ localHash, baseHash }) || !!(window.CPLAAttemptStore && window.CPLAAttemptStore.pendingCount() > 0);
           } catch (e) { unsynced = true; } // 판단하지 못하면 안전한 쪽(알림)으로 간다.
         }
         if (!unsynced) { doSignOut(); return; }
@@ -215,6 +216,14 @@
         }, (error) => {
           console.error("Firestore onSnapshot Error:", error);
         });
+        // 2D: 응시 기록 문서·월 색인 연결. 경로는 이 계정 uid로만 만들고, 계정이 바뀌면 resetCloudSync가 끊는다(세대 토큰으로도 확인).
+        const AS = window.CPLAAttemptStore;
+        if (AS) AS.connect(AS.firestoreAdapter({
+          uid: user.uid, isCurrent: () => cur(token),
+          runTransaction: (fn) => runTransaction(firestore, fn),
+          ref: (path) => doc(firestore, path), coll: (path) => collection(firestore, path),
+          getDoc, onSnapshot,
+        }));
       };
 
       onAuthStateChanged(auth, (user) => {

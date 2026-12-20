@@ -2265,9 +2265,10 @@ test("index.html(환경 분기): 환경 배지는 기본 숨김이며 헤더 안
   assert.match(html, /id="env-badge" class="[^"]*\bhidden\b[^"]*"><\/div>/);
   const hdr = html.slice(html.indexOf("<header"), html.indexOf("</header>"));
   assert.ok(hdr.includes('id="env-badge"'), "모든 화면에 공통인 헤더 안");
-  assert.match(html, /js\/account-guard\.js\?v=20261219b/); assert.match(html, /js\/firebase\.js\?v=20261219a/);
-  assert.ok(!/js\/(account-guard|firebase)\.js\?v=20261218/.test(html), "이전 캐시 버전이 남지 않음");
-  assert.match(html, /js\/app\.js\?v=20261219a/); assert.ok(!/js\/app\.js\?v=20261218c/.test(html), "app.js 이전 캐시 버전이 남지 않음");
+  // 2D(기록 분리)에서 firebase.js를 20261220a, app.js를 20261220b(충돌 보완)로 올렸다.
+  assert.match(html, /js\/account-guard\.js\?v=20261219b/); assert.match(html, /js\/firebase\.js\?v=20261220a/);
+  assert.ok(!/js\/(account-guard|firebase)\.js\?v=20261218/.test(html) && !/js\/firebase\.js\?v=20261219a/.test(html), "이전 캐시 버전이 남지 않음");
+  assert.match(html, /js\/app\.js\?v=20261220b/); assert.ok(!/js\/app\.js\?v=(2026121(8c|9a)|20261220a)/.test(html), "app.js 이전 캐시 버전이 남지 않음");
 });
 
 // ───────────────────────── 충돌 해결 뒤 화면 갱신(실기 QA M5) ─────────────────────────
