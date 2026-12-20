@@ -2,6 +2,9 @@
     // 2D 응시 기록 저장소(기록 문서·월 색인)와 분할 규칙. 없으면 기존 db.history만 쓴다.
     const ATTEMPTS = window.CPLAAttemptStore || null;
     const SPLIT = window.CPLAStorageSplit || null;
+    // 2E 학습자료 회차 저장소. 메모리 db에는 기존 자료 + 분리 자료를 합친 뷰가 있고, 본문서·localStorage에는 getAppDB()(분리 자료 제외)만 쓴다.
+    const LIBRARY = window.CPLALibraryStore || null;
+    const libraryNoticeShown = new Set(); // 학습자료 충돌·용량·저장 실패 안내는 회차·상태마다 한 번만(범위가 바뀌면 다시)
     const DEFAULT_DB = () => ({ history: [], questions: [], flashcards: [], outlines: [], lastStudyDate: null, streak: 0, maxStreak: 0, studyLog: {} });
     let db = DEFAULT_DB();
 
@@ -51,6 +54,7 @@
       if ((e.key === 'Enter' || e.key === ' ') && e.target && e.target.id === 'header-sync-status') { e.preventDefault(); onSyncBadgeActivate(); }
     });
     let editingFcId = null; let editingOutlineId = null; let editingExamId = null; let chartInstances = {};
+    let editingExamBase = null; // 2E: 문제 수정 화면을 연 때의 회차 판(LIBRARY.baseToken)
 
     /* ===== 계정 범위(2C, 작업 8.3) =====
        메모리 앱 DB는 한 범위(local 또는 로그인 계정)의 데이터만 담는다. 저장 키는 cpla_db_v5:{scope}이고, 이전 버전의 공용 키(nomusa_db_v4)는 어느 범위로도 자동으로 불러오지 않는다(사용자 동작으로만 내보내기·가져오기·정리, 아래 "이전 버전 공용 데이터").
@@ -124,8 +128,9 @@
     function replaceAppDB(cloudDb) {
       if (!appScopeReady || appScope == null) return false;
       db = AG.buildScopeDb(DEFAULT_DB(), cloudDb);
+      mergeLibrary(db); // 본문서에는 분리 자료가 없다. 이 기기의 분리 자료를 다시 합친다(지우지 않는다).
       dbRev++;
-      try { localStorage.setItem(AG.dbKey(appScope), JSON.stringify(db)); return true; } catch (e) {
+      try { localStorage.setItem(AG.dbKey(appScope), JSON.stringify(getAppDB())); return true; } catch (e) {
         showMsg('클라우드에서 받은 데이터를 이 기기에 저장하지 못했습니다. 화면에는 반영되어 있습니다.');
         return false;
       }
@@ -157,7 +162,7 @@
     /** 이전 범위의 화면·진행 상태를 비운다(메모리 DB 교체와 같은 시점). */
     function resetScreenState() {
       dueCards = []; dueOutlines = []; currentCard = null;
-      editingFcId = null; editingOutlineId = null; editingExamId = null;
+      editingFcId = null; editingOutlineId = null; editingExamId = null; editingExamBase = null;
       blankState = { outline: null, lines: [], answers: [], activeInput: null };
       fcClozeState = { answers: [], activeInput: null };
       tempConvertResults = []; tempConvertType = ''; tempConvertSubject = '';
@@ -183,6 +188,8 @@
         db = loadScopeDb(scope);                        // (e) 이전 범위와 병합하지 않는다
         dbRev++;
         if (ATTEMPTS) ATTEMPTS.open(uid);               // 2D 기록 저장소도 새 범위로(메모리는 즉시 비우고 기기 사본은 비동기로 읽는다)
+        if (LIBRARY) LIBRARY.open(uid);                 // 2E 학습자료 저장소도 같다. 다 읽으면 cpla-library-changed로 합친다.
+        libraryNoticeShown.clear();
         resetScreenState();
         scopeGeneration = authGuard.generation;
         appScopeReady = true;
@@ -238,7 +245,8 @@
     /** 저장 성공 여부를 반환한다(2B §2.1). 기존 호출부는 반환값을 무시해도 동작이 같다. 항상 메모리 DB가 속한 범위의 키에 쓴다(계약 C3). */
     function saveDB() {
       if (!appScopeReady || scopeSwitching || appScope == null) { console.warn('saveDB: 범위가 열리지 않았거나 전환 중이라 저장하지 않았습니다.'); return false; }
-      try { localStorage.setItem(AG.dbKey(appScope), JSON.stringify(db)); } catch(e) {
+      if (LIBRARY) LIBRARY.capture(db); // 2E: 분리 자료의 변경은 이 계정의 기기 저장소 → 회차 문서로 간다(본문서로 가지 않는다). localStorage 실패와 무관하다.
+      try { localStorage.setItem(AG.dbKey(appScope), JSON.stringify(getAppDB())); } catch(e) {
         // 저장 실패(용량 초과 등)를 조용히 넘기면 사용자가 데이터를 잃은 줄 모른다.
         const msg = (window.CPLAStudyCore && window.CPLAStudyCore.describeLocalSaveError)
           ? window.CPLAStudyCore.describeLocalSaveError(e)
@@ -2725,7 +2733,8 @@
 
     function examRoundForQuestion(q) {
       if (!q || !q.sourceRoundId || !Array.isArray(db.studyRounds)) return null;
-      return db.studyRounds.find(r => r.roundId === q.sourceRoundId) || null;
+      // 회차 id("r1" 등)는 자료마다 겹친다. 자료 id까지 같아야 같은 회차다(다른 자료의 배점표가 채점 자료에 섞이지 않게).
+      return db.studyRounds.find(r => r.roundId === q.sourceRoundId && (!q.sourceMaterialId || !r.materialId || r.materialId === q.sourceMaterialId)) || null;
     }
 
     /** 학습자료실에서 등록한 문항의 강사 자료 적용 상태(사용자가 체크한 값을 우선) */
@@ -2813,12 +2822,15 @@
 
     function deleteExamQ(id) { 
       customConfirm('문제를 삭제하시겠습니까?', () => {
+        if (LIBRARY) LIBRARY.removeQuestion(id); // 2E 분리 회차의 문항이면 회차 문서에서 뺀다(기존 구조 문항이면 아무것도 하지 않는다)
         db.questions = db.questions.filter(q => String(q.id) !== String(id)); saveDB(); renderExamList(); updateExamQList(); showMsg("삭제되었습니다."); 
       });
     }
 
     function editExamQ(id) {
       const q = db.questions.find(x => String(x.id) === String(id)); if(!q) return; editingExamId = q.id;
+      // 2E: 수정 화면을 연 때의 회차 판. 저장할 때 넘겨 그 사이 다른 기기가 고친 내용을 덮지 않게 한다(분리 회차가 아니면 null).
+      editingExamBase = LIBRARY && q.sourceMaterialId ? LIBRARY.baseToken(q.sourceMaterialId, q.sourceRoundId) : null;
       document.getElementById('edit-exam-subject').value = q.subject; document.getElementById('edit-exam-q').value = q.question; document.getElementById('edit-exam-rubric').value = q.rubric || '';
       document.getElementById('exam-edit-form').classList.remove('hidden');
     }
@@ -2841,6 +2853,7 @@
           q.question = nextQuestion;
           q.rubric = nextRubric;
         }
+        if (LIBRARY && editingExamBase) LIBRARY.useBase(q.sourceMaterialId, q.sourceRoundId, editingExamBase);
         saveDB();
       }
       editingExamId = null; document.getElementById('exam-edit-form').classList.add('hidden'); renderExamList(); updateExamQList(); showMsg('문제가 성공적으로 수정되었습니다.');
@@ -5110,7 +5123,14 @@
     /** 현재 범위의 데이터만 내려받는다(파일명에 계정 식별자를 넣지 않는다). 다운로드를 시작했는지만 반환한다. 파일이 저장됐는지는 알 수 없다. */
     function exportDB() {
       const all = examHistory();
-      if (all === db.history) return downloadBackupFile(db, 'nomusa_backup');
+      // 2E: 메모리 db에는 이 기기에 있는 분리 학습자료가 합쳐져 있어 파일에 들어간다. 빠지는 것과 복구 때의 동작을 알린다(전체 백업은 2F).
+      const libN = LIBRARY ? LIBRARY.activeCount() : 0;
+      const libNote = libN ? ` 새 저장 구조의 학습자료는 이 기기에 있는 ${libN}개 회차만 들어 있습니다(삭제 표시한 회차와 이 기기에서 아직 받지 않은 자료는 빠집니다). 이 파일로 복구해도 새 저장 구조의 학습자료는 바뀌지 않습니다.` : '';
+      if (all === db.history) {
+        const ok = downloadBackupFile(db, 'nomusa_backup');
+        if (ok && libNote) setTimeout(() => showMsg('이 백업은 부분 백업입니다.' + libNote), 400);
+        return ok;
+      }
       // 2D: 이 기기에 있는 새 구조 기록도 같은 파일의 history에 넣는다(기존 형식 그대로라 기존 가져오기로 읽힌다).
       // 다른 기기 기록 중 상세를 받지 않은 것은 클라우드에만 있어 넣지 못한다(백업 형식 재설계는 2F).
       const full = all.filter(h => !h.summaryOnly);
@@ -5119,7 +5139,7 @@
       // 완전한 백업으로 오인하지 않게, 새 구조 기록이 있으면 항상 범위를 알린다.
       if (started) setTimeout(() => showMsg('이 백업은 이 기기에 있는 응시 기록만 담은 부분 백업입니다(' + full.length + '건).' +
         (missing ? ` 다른 기기에서 저장해 이 기기에서 열어 보지 않은 기록 ${missing}건은 들어 있지 않습니다(클라우드에 그대로 있습니다).` : '') +
-        ' 클라우드 기록까지 담는 전체 백업은 아직 없습니다.'), 400);
+        ' 클라우드 기록까지 담는 전체 백업은 아직 없습니다.' + libNote), 400);
       return started;
     }
 
@@ -5232,9 +5252,39 @@
 
     function importDB() { document.getElementById('import-file-input').click(); }
     
-    function getAppDB() { return db; }
+    /** 본문서·localStorage·동기화 해시에 쓰는 값(2E 분리 자료 제외). 분리 자료가 없으면 메모리 db 그대로다. 화면은 메모리 db(합친 뷰)를 읽는다. */
+    function getAppDB() { return LIBRARY ? LIBRARY.legacyView(db) : db; }
+    /** 2E: 기존 구조 값(legacySrc)을 기억한 뒤, 메모리 db에 이 기기의 분리 자료를 합친다. 기존 자료는 지우지 않는다. */
+    function mergeLibrary(legacySrc) {
+      if (!LIBRARY) return;
+      if (legacySrc) LIBRARY.noteLegacy(legacySrc);
+      LIBRARY.mergeInto(db);
+    }
     // 얕은 병합: 백업 복구(doImportDB)처럼 최상위 항목을 덮어쓰는 호출 전용이다. 범위 전환과 클라우드 수신에는 쓰지 않는다(replaceAppDB, applyScope).
-    function setAppDB(newDB) { db = { ...db, ...newDB }; }
+    // 2E: 가져오는 값에서 이 기기에 분리 저장된 자료는 뺀다. 복구는 분리 자료를 바꾸거나 지우지 않는다.
+    function setAppDB(newDB) {
+      const src = LIBRARY ? LIBRARY.stripSplit(newDB) : newDB;
+      db = { ...db, ...src };
+      mergeLibrary(src);
+    }
+    window.getAppDBLive = () => db; // 학습자료실(study-library.js)이 읽고 고치는 합친 뷰
+    window.addEventListener('cpla-library-changed', (e) => {
+      const d = e && e.detail;
+      if (!LIBRARY || !d || !appScopeReady || !d.uid || d.uid !== LIBRARY.uid()) return;
+      mergeLibrary();
+      // 응시 화면의 입력을 건드리지 않게, 학습자료실과 대시보드만 다시 그린다(응시 목록은 화면을 열 때 갱신된다).
+      const active = (id) => { const p = document.getElementById('page-' + id); return !!(p && p.classList.contains('active')); };
+      if (active('library') && window.CPLAStudyLibrary && window.CPLAStudyLibrary.refresh) window.CPLAStudyLibrary.refresh();
+      if (active('dashboard')) renderDashboard();
+    });
+    window.addEventListener('cpla-library-status', (e) => {
+      const d = e && e.detail;
+      if (!d || !d.message) return;
+      const k = d.state + ':' + (d.key || '');
+      if (libraryNoticeShown.has(k)) return;
+      libraryNoticeShown.add(k);
+      showMsg((d.label ? '학습자료 「' + d.label + '」: ' : '학습자료: ') + d.message);
+    });
     window.saveAppDB = saveDB;
     // 2C 연결부(js/firebase.js가 사용). 판단 규칙은 js/account-guard.js에 있다.
     window.switchAppScope = switchAppScope;
@@ -5260,7 +5310,9 @@
           const targetUid = appScopeUid; const targetGeneration = authGuard.generation;
           customConfirm(`백업 데이터를 복구하시겠습니까?<br>대상: <b>${escapeHtml(scopeLabel())}</b><br>(이 대상의 현재 데이터는 덮어씌워집니다)` + (targetUid ? '<br>복구한 데이터는 동기화 규칙에 따라 이 계정의 클라우드에도 올라갑니다.' : '') +
             // 2D 기록(기록 문서와 이 기기 사본)은 복구 대상이 아니라 그대로 남는다. 같은 기록이 백업에도 있으면 화면에는 한 번만 보인다.
-            (ATTEMPTS && ATTEMPTS.entries().length ? `<br>새 저장 구조로 저장한 응시 기록 ${ATTEMPTS.entries().length}건은 이 복구로 바뀌거나 지워지지 않습니다.` : ''), () => {
+            (ATTEMPTS && ATTEMPTS.entries().length ? `<br>새 저장 구조로 저장한 응시 기록 ${ATTEMPTS.entries().length}건은 이 복구로 바뀌거나 지워지지 않습니다.` : '') +
+            // 2E 학습자료(회차 문서와 이 기기 사본)도 복구 대상이 아니다. 백업 파일에 같은 회차가 있어도 이 기기 자료를 그대로 쓴다.
+            (LIBRARY && LIBRARY.activeCount() ? `<br>새 저장 구조로 저장한 학습자료 ${LIBRARY.activeCount()}개 회차는 이 복구로 바뀌거나 지워지지 않습니다.` : ''), () => {
             // 확인창이 떠 있는 동안 계정이 바뀌었으면 다른 범위에 쓰지 않는다.
             if (targetGeneration !== authGuard.generation) { showMsg('계정이 바뀌어 복구하지 않았습니다. 다시 시도해 주세요.'); return; }
             setAppDB(imported); saveDB(); renderDashboard(); showMsg("✅ 데이터가 복구되었습니다!");
@@ -5277,7 +5329,8 @@
         (appScopeUid ? '<br><br>클라우드에 저장된 데이터는 지워지지 않습니다. 로그인 상태에서는 다시 불러올 때 클라우드의 데이터가 이 기기로 돌아옵니다.' : '') +
         '<br>이전 버전에서 저장한 데이터와 다른 계정의 데이터는 지워지지 않습니다.' +
         // 2D 기록(기록 문서와 이 기기 사본)은 이 초기화 범위가 아니다. 기기·클라우드 범위를 나눈 초기화는 2F에서 한다.
-        (ATTEMPTS && ATTEMPTS.entries().length ? `<br>새 저장 구조로 저장한 응시 기록 ${ATTEMPTS.entries().length}건은 이 초기화로 지우지 않습니다(이 기기와 클라우드에 그대로 남습니다).` : ''), () => {
+        (ATTEMPTS && ATTEMPTS.entries().length ? `<br>새 저장 구조로 저장한 응시 기록 ${ATTEMPTS.entries().length}건은 이 초기화로 지우지 않습니다(이 기기와 클라우드에 그대로 남습니다).` : '') +
+        (LIBRARY && LIBRARY.activeCount() ? `<br>새 저장 구조로 저장한 학습자료 ${LIBRARY.activeCount()}개 회차는 이 초기화로 지우지 않습니다(이 기기와 클라우드에 그대로 남습니다).` : ''), () => {
         if (targetGeneration !== authGuard.generation) { showMsg('계정이 바뀌어 초기화하지 않았습니다. 다시 시도해 주세요.'); return; }
         appScopeReady = false; // 새로고침 전에 저장이 끼어들어 지운 키를 다시 만들지 않게 한다.
         try { localStorage.removeItem(AG.dbKey(targetScope)); } catch (e) {}
@@ -5372,7 +5425,9 @@
         backupRequired: o.backupRequired, backupConfirmed: o.backupConfirmed, localRev: dbRev, expectedRev: o.expectedRev });
       if (d !== 'proceed') { showMsg(LEGACY_IMPORT_MESSAGES[d] || LEGACY_IMPORT_MESSAGES.not_backup); return false; }
       // 기존 백업 복구와 같이 최상위 항목을 교체한다. 구버전 형식은 범위 열기와 같은 정규화를 거친다. 이전 데이터 키는 지우지 않는다.
-      db = AG.buildScopeDb(DEFAULT_DB(), { ...db, ...AG.parseLegacyDb(raw).data });
+      const legacyData = AG.parseLegacyDb(raw).data;
+      db = AG.buildScopeDb(DEFAULT_DB(), { ...db, ...legacyData });
+      mergeLibrary(legacyData); // 2E 분리 자료는 이 가져오기로 바뀌지 않는다
       const saved = saveDB(); // 로그인 범위면 일반 업로드 규칙(첫 수신 판단 후, 충돌 없을 때만)을 따른다.
       rerenderAppPage(false);
       showMsg(saved ? '✅ 이전 버전 데이터를 가져왔습니다. 이전 버전 데이터는 지우지 않았습니다.' : '이전 버전 데이터를 화면에 반영했지만 이 기기에 저장하지 못했습니다.');

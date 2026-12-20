@@ -275,16 +275,23 @@
     (materials || []).forEach(function (m) {
       if (m && normalizeHash(m.fileHash) === hash) matByHash[m.materialId] = true;
     });
+    // 회차 id("r1" 등)는 PDF마다 겹친다. 회차 번호는 자료 id + 회차 id로 찾는다(다른 PDF의 같은 id 회차와 섞이지 않게).
+    // 자료 id가 없는 옛 회차 레코드만 회차 id로 찾는다.
+    var roundNoByKey = {};
     var roundNoById = {};
     (rounds || []).forEach(function (rd) {
-      if (rd) roundNoById[rd.roundId] = rd.roundNo;
+      if (!rd) return;
+      if (rd.materialId) roundNoByKey[rd.materialId + "~" + rd.roundId] = rd.roundNo;
+      else roundNoById[rd.roundId] = rd.roundNo;
     });
     var list = Array.isArray(questions) ? questions : [];
     for (var i = 0; i < list.length; i++) {
       var q = list[i];
       if (!q || q.sourceQuestionNo !== questionNo) continue;
       if (!matByHash[q.sourceMaterialId]) continue;
-      if (roundNoById[q.sourceRoundId] !== roundNo) continue;
+      var k = q.sourceMaterialId + "~" + q.sourceRoundId;
+      var no = Object.prototype.hasOwnProperty.call(roundNoByKey, k) ? roundNoByKey[k] : roundNoById[q.sourceRoundId];
+      if (no !== roundNo) continue;
       return q;
     }
     return null;

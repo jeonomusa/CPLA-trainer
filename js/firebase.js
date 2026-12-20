@@ -123,6 +123,7 @@
         ownHashes.length = 0;
         snapQueue = Promise.resolve();
         if (window.CPLAAttemptStore) window.CPLAAttemptStore.disconnect(); // 2D 기록 저장소도 이전 계정 연결을 끊는다
+        if (window.CPLALibraryStore) window.CPLALibraryStore.disconnect(); // 2E 학습자료 저장소도 같다
       };
 
       /** 충돌: 이 기기 데이터를 그대로 두고 업로드를 멈춘다(C5). 서버에서 확인한 클라우드 값을 기억해 해결 화면(app.js)이 쓰게 한다. */
@@ -148,7 +149,8 @@
         if (window.currentUser) {
           try {
             const localHash = window.appScopeHasData() ? await window.hashAppDb(window.getAppDB()) : null;
-            unsynced = syncConflict || AG.hasUnsynced({ localHash, baseHash }) || !!(window.CPLAAttemptStore && window.CPLAAttemptStore.pendingCount() > 0);
+            unsynced = syncConflict || AG.hasUnsynced({ localHash, baseHash }) || !!(window.CPLAAttemptStore && window.CPLAAttemptStore.pendingCount() > 0) ||
+              !!(window.CPLALibraryStore && window.CPLALibraryStore.pendingCount() > 0); // 2E 미동기화 학습자료(충돌·용량 초과 포함)
           } catch (e) { unsynced = true; } // 판단하지 못하면 안전한 쪽(알림)으로 간다.
         }
         if (!unsynced) { doSignOut(); return; }
@@ -219,6 +221,14 @@
         // 2D: 응시 기록 문서·월 색인 연결. 경로는 이 계정 uid로만 만들고, 계정이 바뀌면 resetCloudSync가 끊는다(세대 토큰으로도 확인).
         const AS = window.CPLAAttemptStore;
         if (AS) AS.connect(AS.firestoreAdapter({
+          uid: user.uid, isCurrent: () => cur(token),
+          runTransaction: (fn) => runTransaction(firestore, fn),
+          ref: (path) => doc(firestore, path), coll: (path) => collection(firestore, path),
+          getDoc, onSnapshot,
+        }));
+        // 2E: 학습자료 회차 문서·색인 연결. 같은 규칙(이 계정 uid로만 경로를 만들고, 세대 토큰으로 확인)을 따른다.
+        const LS = window.CPLALibraryStore;
+        if (LS) LS.connect(LS.firestoreAdapter({
           uid: user.uid, isCurrent: () => cur(token),
           runTransaction: (fn) => runTransaction(firestore, fn),
           ref: (path) => doc(firestore, path), coll: (path) => collection(firestore, path),

@@ -20,6 +20,7 @@ inclusion: always
 - 앱 DB: localStorage `nomusa_db_v4`에 객체 하나로 저장. 로그인하면 Firestore `users/{uid}`의 `db` 필드에 전체를 동기화한다.
 - IndexedDB `cpla-study-v1-{uid 또는 local}`: 원본 PDF, 페이지 텍스트, 이미지 캐시, 추출 세션.
 - 앱 DB에는 가벼운 메타데이터만 둔다. 큰 파일은 IndexedDB에만 둔다.
+- 2D·2E(QA 환경만 연결, 운영 플래그 꺼짐): 새 응시 기록과 2E 이후 새로 만든 학습자료 회차는 본문서 `db` 밖의 하위 문서(`attempts`·`attemptIndex`, `rounds`·`libraryIndex`)에 둔다. 기존 데이터는 옮기지 않고 화면에서 합쳐 보인다(`structure.md`).
 
 ## 필수 제약
 - **서버리스 함수 12개 한도.** `_` 없는 `api/*.js`가 현재 정확히 12개다. 새 파일을 만들면 배포가 실패한다. 기존 라우트의 `mode`/`track`에 합치거나 `_` 접두 공용 모듈로 만든다.

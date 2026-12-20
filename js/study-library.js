@@ -80,8 +80,41 @@
     if (typeof root.showMsg === "function") root.showMsg(msg);
   }
 
+  /** 화면이 읽고 고치는 앱 DB. 2E 이후에는 기존 자료 + 분리 자료를 합친 뷰(getAppDBLive)다. */
   function db() {
-    return (typeof root.getAppDB === "function" && root.getAppDB()) || { questions: [] };
+    var get = typeof root.getAppDBLive === "function" ? root.getAppDBLive : root.getAppDB;
+    return (typeof get === "function" && get()) || { questions: [] };
+  }
+
+  /** 본문서에 실제로 저장되는 값(분리 자료 제외). 본문서 용량 점검에 쓴다. */
+  function legacyDb() {
+    return (typeof root.getAppDB === "function" && root.getAppDB()) || db();
+  }
+
+  /** 2E 학습자료 회차 저장소(js/library-store.js). 없으면 모든 자료가 기존 구조로 저장된다. */
+  function libStore() {
+    return root.CPLALibraryStore || null;
+  }
+
+  /** 검토 초안 사본(IndexedDB sessions)의 키. 회차 id는 PDF마다 겹치므로 자료 id와 함께 쓴다. */
+  function draftKey(materialId, roundId) {
+    return "review:" + materialId + "~" + roundId;
+  }
+
+  /**
+   * 검토 화면에서 저장한다. 화면을 연 때의 회차 판(review.libBase)을 넘겨, 그 사이 다른 기기 판을 받았으면 덮지 않고 충돌로 보존하게 한다(2E).
+   * 저장한 뒤에는 이번 판을 새 기준으로 삼는다(같은 화면의 다음 저장이 자기 저장을 충돌로 보지 않게).
+   */
+  function saveDbFor(r) {
+    var LS = libStore();
+    if (LS && r && r.libBase) LS.useBase(r.materialId, r.roundId, r.libBase);
+    saveDb();
+    if (LS && r) r.libBase = LS.baseToken(r.materialId, r.roundId) || r.libBase;
+  }
+
+  /** 회차 id("r1" 등)는 자료마다 겹친다. 자료 id와 함께 같아야 같은 회차다. */
+  function sameRound(x, materialId, roundId) {
+    return !!x && x.roundId === roundId && (!x.materialId || !materialId || x.materialId === materialId);
   }
 
   function saveDb() {
@@ -106,9 +139,9 @@
     })[0] || null;
   }
 
-  function findRound(roundId) {
+  function findRound(roundId, materialId) {
     return studyRounds().filter(function (r) {
-      return r.roundId === roundId;
+      return sameRound(r, materialId, roundId);
     })[0] || null;
   }
 
@@ -256,14 +289,17 @@
 
     var storage = el("lib-storage-notice");
     if (storage) {
-      var qs = db().questions || [];
-      var cap = CORE.checkCapacity({ questions: qs, history: db().history || [], studyMaterials: studyMaterials(), studyRounds: studyRounds() }, []);
+      // 본문서 사용량은 실제로 본문서에 저장되는 값(2E 분리 자료 제외)으로 잰다.
+      var base = legacyDb();
+      var cap = CORE.checkCapacity({ questions: base.questions || [], history: base.history || [], studyMaterials: base.studyMaterials || [], studyRounds: base.studyRounds || [] }, []);
+      var LSn = libStore() ? libStore().activeCount() : 0;
       storage.innerHTML =
         '<i class="ri-hard-drive-2-line mr-1"></i>원본 PDF는 이 기기에 보관됩니다. 등록된 학습 자료는 기존 동기화 기능을 통해 다른 기기에서도 사용할 수 있으며, 원본 확인이 필요한 경우 PDF를 다시 첨부해야 합니다. ' +
         '<span class="text-slate-400">· 앱 DB 사용량 ' +
         CORE.formatBytes(cap.baseBytes) +
         " / 안전 한도 " +
         CORE.formatBytes(cap.safeLimit) +
+        (LSn ? " · 새 저장 구조 학습자료 " + LSn + "개 회차(회차별 문서로 저장, 위 사용량에 포함되지 않음)" : "") +
         "</span>";
     }
 
@@ -307,6 +343,7 @@
           (v.instructor ? badge(v.instructor, "idle") : "") +
           badge(v.status.label, v.status.tone) +
           badge(v.storage.original, v.storage.originalInDevice ? "done" : "warn") +
+          splitBadge(v) +
           "</div>" +
           '<h3 class="font-extrabold text-slate-800 text-[15px] md:text-base truncate">' +
           esc(v.title) +
@@ -343,6 +380,24 @@
         );
       })
       .join("");
+  }
+
+  /** 2E 분리 회차의 저장 상태(카드 배지). 분리 회차가 없으면 빈 문자열. 확인이 필요한 상태를 먼저 보여 준다. */
+  function splitBadge(v) {
+    var LS = libStore();
+    if (!LS) return "";
+    var states = v.rounds.map(function (r) { return LS.statusOf(v.materialId, r.roundId); }).filter(Boolean);
+    if (!states.length) return "";
+    var bad = states.filter(function (s) { return s.state !== "synced" && s.state !== "pending"; })[0];
+    var pend = states.filter(function (s) { return s.state === "pending"; })[0];
+    var s = bad || pend || states[0];
+    return badge("새 저장 구조 · " + s.label, bad ? "warn" : pend ? "review" : "done");
+  }
+
+  function roundSplitLine(materialId, roundId) {
+    var LS = libStore();
+    var s = LS && LS.statusOf(materialId, roundId);
+    return s ? '<p class="text-[10px] ' + (s.state === "synced" ? "text-emerald-600" : s.state === "pending" ? "text-amber-600" : "text-rose-600 font-bold") + '">새 저장 구조 · ' + esc(s.label) + "</p>" : "";
   }
 
   // ---------------------------------------------------------------- 자료 상세
@@ -388,7 +443,9 @@
                 r.statusLabel +
                 " · 등록 문항 " +
                 r.questionCount +
-                "개</p></div>" +
+                "개</p>" +
+                roundSplitLine(v.materialId, r.roundId) +
+                "</div>" +
                 '<div class="flex gap-2 shrink-0">' +
                 '<button onclick="CPLAStudyLibrary.openRound(\'' +
                 esc(v.materialId) +
@@ -404,6 +461,11 @@
           "</ul>"
         : '<p class="text-[12px] text-slate-500">아직 회차가 없습니다. [검토·등록]에서 회차 페이지 범위를 지정하세요.</p>') +
       '<div class="flex flex-wrap gap-2 mt-4 pt-3 border-t border-slate-100">' +
+      (v.storage.originalInDevice
+        ? ""
+        : '<label class="px-3 py-1.5 rounded-lg bg-white border border-emerald-200 text-emerald-700 text-[11px] font-bold hover:bg-emerald-50 cursor-pointer">원본 PDF 다시 첨부<input type="file" accept="application/pdf,.pdf" class="hidden" onchange="CPLAStudyLibrary.reattachOriginal(\'' +
+          esc(v.materialId) +
+          '\', this)"></label>') +
       '<button onclick="CPLAStudyLibrary.deleteOriginal(\'' +
       esc(v.materialId) +
       '\')" class="px-3 py-1.5 rounded-lg bg-white border border-amber-200 text-amber-700 text-[11px] font-bold hover:bg-amber-50">원본 PDF만 기기에서 삭제</button>' +
@@ -434,10 +496,128 @@
       });
   }
 
-  function deleteMaterial(materialId) {
-    if (!confirm("자료를 통째로 삭제할까요?\n원본과 추출 텍스트가 지워지고, 목록에서 사라집니다. 등록된 모의고사 문항과 채점 자료(강사 채점평·배점표)는 그대로 남습니다.")) return;
+  /**
+   * 2E 분리 회차를 먼저 삭제 표시한다(논리적 삭제). 회차 하나라도 이 기기에 표시하지 못하면 성공으로 보지 않고,
+   * 원본·추출 텍스트 삭제와 기존 구조 정리를 하지 않는다. 반환: Promise<{ ok, keys, failed }>.
+   */
+  function deleteSplitParts(materialId) {
+    var LS = libStore();
+    var keys = LS ? LS.keysOfMaterial(materialId) : [];
+    var splitMat = !!LS && LS.isSplitMaterial(materialId);
+    if (!keys.length && !splitMat) return Promise.resolve({ ok: true, keys: keys, failed: [] });
+    return LS.deleteRounds(keys).then(function (res) {
+      if (!res.ok || !splitMat) return { ok: res.ok, keys: keys, failed: res.failed };
+      return LS.deleteMaterialRecord(materialId).then(function (ok) { return { ok: ok, keys: keys, failed: ok ? [] : ["material"] }; });
+    });
+  }
+
+  /** 삭제 표시를 클라우드에 보낸 결과를 알린다. 일부라도 반영되지 않았으면 완료로 말하지 않는다. */
+  function reportSplitDelete(keys) {
+    var LS = libStore();
+    if (!LS || !keys.length) return;
+    LS.flush().then(function () {
+      var c = LS.stateCounts(keys);
+      if (c.synced === keys.length) toast("삭제 표시한 회차 " + keys.length + "개를 클라우드에도 반영했습니다.");
+      else toast("회차 " + keys.length + "개 중 클라우드 반영 " + c.synced + "개. 나머지 " + (keys.length - c.synced) + "개는 아직 반영되지 않았습니다(" + c.text + "). 이 기기에는 삭제 표시되어 있습니다.");
+    });
+  }
+
+  /** PDF 페이지 텍스트를 이 기기에서 다시 읽어 저장한다(AI 호출 없음). cancelled()가 참이면 멈춘다. */
+  async function extractPagesTo(u, materialId, buffer, cancelled) {
+    var pdfLib = root.pdfjsLib;
+    if (!pdfLib) throw new Error("PDF 라이브러리를 불러오지 못했습니다. 페이지를 새로고침해 주세요.");
+    var doc = await pdfLib.getDocument({ data: new Uint8Array(buffer), isEvalSupported: false, disableAutoFetch: true }).promise;
+    var batch = [];
+    for (var i = 1; i <= doc.numPages; i++) {
+      if (cancelled()) return;
+      var page = await doc.getPage(i);
+      var content = await page.getTextContent();
+      var layout = PX.assemblePageText(content.items);
+      batch.push({ page: i, text: layout.text, chars: layout.text.length, lines: layout.stats.lines, tableLines: layout.stats.tableLines, byteSize: CORE.utf8Bytes(layout.text) });
+      page.cleanup();
+      if (batch.length >= 25) {
+        await STORE.savePages(u, materialId, batch);
+        batch = [];
+      }
+    }
+    if (batch.length && !cancelled()) await STORE.savePages(u, materialId, batch);
+  }
+
+  /**
+   * 원본 PDF 다시 첨부(요구 5.11). 파일 해시(SHA-256)가 이 자료의 해시와 같을 때만 이 계정의 기기 저장소에 연결한다.
+   * 해시가 다르면 아무것도 저장하지 않는다. 원본은 클라우드에 올리지 않는다. 추출 텍스트가 모자라면 이 기기에서 다시 읽는다.
+   */
+  async function attachOriginalFile(materialId, file) {
+    api();
+    var m = findMaterial(materialId);
+    if (!m || !file) return false;
     var ep = epoch;
-    STORE.deleteMaterial(uid(), materialId).then(function () {
+    var u = uid(); // 처리 중 계정이 바뀌어도 시작한 계정의 저장소에만 쓴다
+    var check = CORE.validatePdfFile(file);
+    if (!check.ok) {
+      toast(check.warnings.join(" "));
+      return false;
+    }
+    try {
+      var buf = await file.arrayBuffer();
+      var hash = await STORE.hashBuffer(buf);
+      if (ep !== epoch) return false;
+      if (!m.fileHash || CORE.normalizeHash(hash) !== CORE.normalizeHash(m.fileHash)) {
+        toast("선택한 PDF가 이 자료의 원본과 다릅니다(파일 해시 불일치). 연결하지 않았습니다.");
+        return false;
+      }
+      await STORE.savePdf(u, materialId, file, { fileName: file.name });
+      if (ep !== epoch) return false;
+      var pages = await STORE.listPages(u, materialId);
+      if (pages.length < (Number(m.pageCount) || 1)) await extractPagesTo(u, materialId, buf, function () { return ep !== epoch; });
+      if (ep !== epoch) return false;
+      toast("원본 PDF를 이 기기에 다시 연결했습니다(파일 해시 일치).");
+      await refreshOriginals();
+      if (ep === epoch) {
+        render();
+        if (S.detailId === materialId) openMaterial(materialId);
+      }
+      return true;
+    } catch (e) {
+      if (ep === epoch) toast("원본 PDF를 연결하지 못했습니다: " + (e && e.message ? e.message : String(e)));
+      return false;
+    }
+  }
+
+  function reattachOriginal(materialId, input) {
+    var f = input && input.files && input.files[0];
+    if (input) input.value = "";
+    if (f) return attachOriginalFile(materialId, f);
+    return Promise.resolve(false);
+  }
+
+  function deleteMaterial(materialId) {
+    var LS = libStore();
+    var splitKeys = LS ? LS.keysOfMaterial(materialId) : [];
+    var hasSplit = splitKeys.length > 0 || (!!LS && LS.isSplitMaterial(materialId));
+    // 요구 28.2: 선택에서 빠지는 문항을 삭제 전에 보여 주고 확인을 받는다.
+    var affected = hasSplit ? (db().questions || []).filter(function (q) { return q.sourceMaterialId === materialId && LS.isSplitRound(materialId, q.sourceRoundId); }) : [];
+    var affectedList = affected.slice(0, 10).map(function (q) { return "· " + (q.roundLabel || "회차") + " 제" + (q.sourceQuestionNo || 1) + "문"; }).join("\n") + (affected.length > 10 ? "\n· 외 " + (affected.length - 10) + "개" : "");
+    var msg = hasSplit
+      ? "자료를 통째로 삭제할까요?\n원본과 추출 텍스트가 지워지고, 목록에서 사라집니다. 새 저장 구조로 저장한 회차 " + splitKeys.length + "개는 삭제 표시되어 학습·모의고사 선택에서 빠집니다. 이미 응시한 기록과 채점 결과는 그대로 남습니다." +
+        (affected.length ? "\n\n선택에서 빠지는 문항 " + affected.length + "개:\n" + affectedList : "")
+      : "자료를 통째로 삭제할까요?\n원본과 추출 텍스트가 지워지고, 목록에서 사라집니다. 등록된 모의고사 문항과 채점 자료(강사 채점평·배점표)는 그대로 남습니다.";
+    if (!confirm(msg)) return;
+    var ep = epoch;
+    var u = uid();
+    var splitRes = null;
+    deleteSplitParts(materialId).then(function (res) {
+      splitRes = res;
+      if (ep !== epoch) return null;
+      // 삭제 표시한 회차를 화면 DB에서 바로 뺀다(남은 사본을 아래 기존 구조 정리가 고쳐 저장하면 '다시 고친 회차'로 오인될 수 있다).
+      if (libStore() && res.keys.length) libStore().mergeInto(db());
+      if (!res.ok) {
+        toast("회차 " + res.keys.length + "개 중 " + res.failed.length + "개를 이 기기에 삭제 표시하지 못해 삭제를 끝내지 않았습니다. 원본과 추출 텍스트는 지우지 않았습니다. 저장 공간을 확인한 뒤 다시 시도해 주세요.");
+        return null;
+      }
+      return STORE.deleteMaterial(u, materialId).then(function () { return true; });
+    }).then(function (proceed) {
+      if (!proceed) return;
       if (ep !== epoch) return; // 삭제 중 계정이 바뀌었으면 새 범위의 앱 DB를 건드리지 않는다.
       var d = db();
       d.studyMaterials = studyMaterials().filter(function (m) {
@@ -459,7 +639,11 @@
         if (q.sourceMaterialId === materialId) q.sourceMaterialMissing = true;
       });
       saveDb();
-      toast("자료를 삭제했습니다. 등록된 모의고사 문항과 채점 자료는 그대로 남아 있습니다.");
+      var splitN = splitRes && splitRes.keys.length;
+      toast(splitN
+        ? "자료를 삭제했습니다. 새 저장 구조 회차 " + splitN + "개는 삭제 표시되어 모의고사 선택에서 빠졌고, 응시 기록과 채점 결과는 그대로입니다. 클라우드 반영을 확인하는 중입니다."
+        : "자료를 삭제했습니다. 등록된 모의고사 문항과 채점 자료는 그대로 남아 있습니다.");
+      if (splitN) reportSplitDelete(splitRes.keys);
       closeMaterial();
       return refreshOriginals();
     }).then(function () {
@@ -590,6 +774,12 @@
           '<button onclick="CPLAStudyLibrary.ignoreDuplicate()" class="px-3 py-1.5 rounded-lg bg-white border border-amber-300 text-amber-800 text-[11px] font-bold">그래도 새로 등록</button>' +
           "</div></div>"
         : "") +
+      (w.deletedDuplicate
+        ? '<div class="mt-3 p-3 rounded-xl bg-rose-50 border border-rose-200 text-[12px] text-rose-900 leading-relaxed">' +
+          '<p class="font-bold mb-1"><i class="ri-alert-line"></i> 삭제한 자료와 같은 PDF입니다.</p>' +
+          "<p>「" + esc(w.deletedDuplicate.title || "이름 없는 자료") + "」를 삭제 표시해 두었습니다. 같은 자료가 겹쳐 생기지 않도록 새로 등록하지 않습니다. 삭제한 자료의 복원은 이후 업데이트에서 지원하며, 기존 응시 기록은 그대로 남아 있습니다.</p>" +
+          "</div>"
+        : "") +
       (w.resumeSession
         ? '<div class="mt-3 p-3 rounded-xl bg-blue-50 border border-blue-200 text-[12px] text-blue-900">' +
           '<p class="font-bold mb-1"><i class="ri-restart-line"></i> 중단된 추출이 있습니다 (' + (w.resumeSession.lastPage || 0) + "/" + (w.resumeSession.pageCount || 0) + '쪽)</p>' +
@@ -657,6 +847,7 @@
     if (!w.meta.title) w.meta.title = String(file.name || "").replace(/\.pdf$/i, "");
     w.hash = "";
     w.duplicate = null;
+    w.deletedDuplicate = null;
     w.resumeSession = null;
     renderStep1();
     setBusy("파일 해시(SHA-256) 계산 중...");
@@ -665,6 +856,8 @@
       w.hash = await STORE.hashBuffer(buf);
       if (stale(w)) return;
       w.duplicate = CORE.findDuplicateMaterial(studyMaterials(), w.hash, w.materialId);
+      // 2E: 같은 PDF의 분리 자료를 삭제 표시해 두었으면 새로 만들지 않는다(복원은 2F, 그전에는 중복 생성을 막고 안내한다).
+      w.deletedDuplicate = !w.duplicate && libStore() ? libStore().deletedMaterialByHash(w.hash) : null;
       var session = await STORE.getSession(uid(), "pending:" + w.hash);
       if (stale(w)) return;
       if (session && session.status === "paused") w.resumeSession = session;
@@ -684,8 +877,12 @@
   function continueExisting() {
     var dup = S.wizard && S.wizard.duplicate;
     if (!dup) return;
+    var file = S.wizard.file;
     closeWizardSilently();
-    openReviewForMaterial(dup.materialId);
+    var go = function () { openReviewForMaterial(dup.materialId); };
+    // 다른 기기에서 등록해 이 기기에 원본이 없으면, 해시가 같은 이 파일을 먼저 연결한다(요구 5.11, 해시는 연결 전에 다시 확인한다).
+    if (file && !S.originalIds[dup.materialId]) attachOriginalFile(dup.materialId, file).then(go);
+    else go();
   }
 
   function closeWizardSilently() {
@@ -708,6 +905,7 @@
     if (!w) return;
     syncMetaFromForm();
     if (!w.file) return showError("PDF 파일을 먼저 선택해 주세요.");
+    if (w.deletedDuplicate) return showError("삭제한 자료와 같은 PDF라 새로 등록하지 않습니다. 삭제한 자료의 복원은 이후 업데이트에서 지원합니다.");
     if (!w.meta.subject) return showError("과목을 선택해 주세요.");
     if (!w.meta.title) return showError("자료명을 입력해 주세요.");
     if (!w.hash) {
@@ -717,6 +915,11 @@
         if (stale(w)) return;
       } catch (e) {
         return showError(e.message || String(e));
+      }
+      if (!CORE.findDuplicateMaterial(studyMaterials(), w.hash, w.materialId) && libStore() && libStore().deletedMaterialByHash(w.hash)) {
+        w.deletedDuplicate = libStore().deletedMaterialByHash(w.hash);
+        renderStep1();
+        return showError("삭제한 자료와 같은 PDF라 새로 등록하지 않습니다. 삭제한 자료의 복원은 이후 업데이트에서 지원합니다.");
       }
     }
     w.materialId = w.materialId || STORE.makeMaterialId(w.hash);
@@ -957,6 +1160,8 @@
     var existing = list.filter(function (m) {
       return m.materialId === w.materialId;
     })[0];
+    // 2E: 새 자료(PDF)는 쓰기가 켜져 있으면 분리 저장 대상으로 정한다. 기존 자료는 그대로 기존 구조에 둔다.
+    if (!existing && libStore()) libStore().claimMaterial(w.materialId);
     var record = existing || { materialId: w.materialId, createdAt: nowIso() };
     record.fileName = w.file ? w.file.name : record.fileName;
     record.title = w.meta.title || record.title || record.fileName;
@@ -1124,12 +1329,14 @@
       if (!m) throw new Error("자료를 찾지 못했습니다.");
       var roundMeta = (m.rounds || []).filter(function (r) { return r.roundId === roundId; })[0];
       if (!roundMeta) throw new Error("회차를 찾지 못했습니다.");
+      // 삭제 표시한 회차를 새로 검토·등록하면 같은 회차가 겹쳐 생긴다. 복원은 2F에서 지원하므로 지금은 막고 안내한다.
+      if (libStore() && libStore().isDeletedRound(materialId, roundId)) throw new Error("이 회차는 삭제 표시되어 있습니다. 같은 회차를 다시 만들면 중복되므로 새로 검토·등록하지 않습니다. 삭제한 회차의 복원은 이후 업데이트에서 지원합니다. 기존 응시 기록은 그대로 남아 있습니다.");
       var allPages = await STORE.listPages(uid(), materialId);
       if (ep !== epoch) return;
       if (!allPages.length) throw new Error("이 기기에 추출 텍스트가 없습니다. PDF를 다시 첨부해 이어서 진행해 주세요.");
       var roundPages = CORE.pagesInRound(allPages, roundMeta);
       var composed = PX.composeDocument(roundPages);
-      var stored = findRound(roundId);
+      var stored = findRound(roundId, materialId);
       var review = {
         epoch: ep,
         materialId: materialId,
@@ -1149,6 +1356,8 @@
         activeTab: "question",
         selected: { kind: "question", no: 1 },
         approved: !!(stored && stored.status === "approved"),
+        // 2E: 화면을 연 때의 회차 판. 저장할 때 넘겨 다른 기기의 수정을 덮지 않게 한다(분리 회차가 아니면 null).
+        libBase: libStore() ? libStore().baseToken(materialId, roundId) : null,
         aiUsage: { boundaries: 0, visual: 0, rubric: 0 },
       };
       if (stored && Array.isArray(stored.segments) && stored.segments.length) {
@@ -1184,7 +1393,7 @@
   /** 저장된 회차 레코드로부터 편집 모델을 되살린다 */
   function rebuildDraftsFromStored(stored, documentText) {
     var qs = (db().questions || []).filter(function (q) {
-      return q.sourceRoundId === stored.roundId;
+      return q.sourceRoundId === stored.roundId && (!q.sourceMaterialId || !stored.materialId || q.sourceMaterialId === stored.materialId);
     });
     // 복구(§7.3, H1): 과거 버전이 문항 전용 배점표를 저장하지 않았으면, 이 기기에 남은 구간(segments)에서 다시 계산해 복구를 제안한다.
     var recoveredByNo = {};
@@ -2046,7 +2255,8 @@
     try {
       var d = db();
       var list = studyRounds();
-      var existing = list.filter(function (x) { return x.roundId === r.roundId; })[0];
+      var existing = list.filter(function (x) { return sameRound(x, r.materialId, r.roundId); })[0];
+      if (!existing && libStore()) libStore().claimRound(r.materialId, r.roundId); // 2E: 새 회차는 분리 저장 대상
       var rec = existing || {
         roundId: r.roundId,
         materialId: r.materialId,
@@ -2090,8 +2300,9 @@
       if (existing) list[list.indexOf(existing)] = rec;
       else list.push(rec);
       d.studyRounds = list;
-      saveDb();
-      await STORE.saveSession(uid(), { materialId: "review:" + r.roundId, roundId: r.roundId, drafts: r.drafts, updatedAt: nowIso(), status: "review" }).catch(function () {});
+      saveDbFor(r);
+      // 검토 초안 사본: 회차 id는 PDF마다 겹치므로 자료 id와 함께 키를 만든다(계정별 IndexedDB). 예전 키(review:{roundId})는 읽지도 지우지도 않는다.
+      await STORE.saveSession(uid(), { materialId: draftKey(r.materialId, r.roundId), roundId: r.roundId, sourceMaterialId: r.materialId, drafts: r.drafts, updatedAt: nowIso(), status: "review" }).catch(function () {});
     } catch (e) {}
   }
 
@@ -2189,11 +2400,30 @@
     return { roundRecord: roundRecord, questions: questions };
   }
 
+  /**
+   * 등록 전 용량 점검. 기존 구조 회차는 본문서(앱 DB 전체, 분리 자료 제외) 기준이다(H8). 등록 중인 회차는 새 버전(pending)으로 대신하므로 뺀다.
+   * 2E 분리 회차는 본문서가 커지지 않으므로 막지 않고 회차 문서 크기만 본다. 안전 한도를 넘으면 이 기기에만 저장된다고 알린다(원문은 자르지 않는다).
+   */
+  function capacityFor(r, payload) {
+    var LS = libStore();
+    var split = !!LS && (findRound(r.roundId, r.materialId) ? LS.isSplitRound(r.materialId, r.roundId) : LS.wouldClaimRound(r.materialId, r.roundId));
+    if (split) {
+      var bytes = LS.estimateRoundBytes(payload.roundRecord, payload.questions, LS.isSplitMaterial(r.materialId) ? findMaterial(r.materialId) : null);
+      var safe = CORE.LIMITS.safeDocBytes;
+      var over = bytes > safe;
+      return {
+        ok: true, split: true, level: over ? "warn" : "ok", baseBytes: 0, pendingBytes: bytes, projectedBytes: bytes, safeLimit: safe,
+        message: over ? "이 회차 자료(" + CORE.formatBytes(bytes) + ")가 클라우드 문서 한 개의 안전 한도(" + CORE.formatBytes(safe) + ")를 넘습니다. 등록은 되지만 이 기기에만 저장되고 클라우드에는 올리지 않습니다. 원문은 자르지 않습니다." : "",
+      };
+    }
+    var base = legacyDb();
+    return CORE.checkCapacityFull(Object.assign({}, base, { studyRounds: (base.studyRounds || []).filter(function (x) { return !sameRound(x, r.materialId, r.roundId); }) }), [payload.roundRecord].concat(payload.questions));
+  }
+
   function renderStep4() {
     var r = S.review;
     var payload = buildRegistrationPayload();
-    // 용량 점검은 앱 DB 전체를 기준으로 한다(H8). 등록 중인 회차는 새 버전(pending)으로 대신하므로 뺀다.
-    var cap = CORE.checkCapacityFull(Object.assign({}, db(), { studyRounds: studyRounds().filter(function (x) { return x.roundId !== r.roundId; }) }), [payload.roundRecord].concat(payload.questions));
+    var cap = capacityFor(r, payload);
     var sel = r.step4.selection;
     var rows = (r.drafts.questions || [])
       .map(function (q, i) {
@@ -2215,7 +2445,7 @@
       notices.push("배점표 확인 필요 " + payload.roundRecord.gradingRubric.warnings.length + "건 — 숫자는 자동 보정하지 않았습니다. 필요하면 해당 기준의 적용을 끌 수 있습니다.");
     if (payload.roundRecord.figureNotes.length) notices.push("도식·표 AI 해석 " + payload.roundRecord.figureNotes.length + "건을 'AI 해석'으로 표시해 함께 저장합니다.");
     // 사라진 번호는 자동으로 삭제하지 않고 화면에 보여 준다(§6.3 완료 기준).
-    var priorNos = (db().questions || []).filter(function (q) { return q.sourceRoundId === r.roundId; }).map(function (q) { return q.sourceQuestionNo; });
+    var priorNos = (db().questions || []).filter(function (q) { return q.sourceRoundId === r.roundId && (!q.sourceMaterialId || q.sourceMaterialId === r.materialId); }).map(function (q) { return q.sourceQuestionNo; });
     var newNos = payload.questions.map(function (q) { return q.sourceQuestionNo; });
     var missingNos = priorNos.filter(function (n) { return newNos.indexOf(n) < 0; });
     if (missingNos.length)
@@ -2237,7 +2467,11 @@
       "</div>" +
       '<div class="neo-card p-4 md:p-6">' +
       '<h3 class="text-[13px] font-extrabold text-slate-800 mb-2">저장 용량 점검</h3>' +
-      '<p class="text-[11px] ' + (cap.level === "blocked" ? "text-rose-700 font-bold" : cap.level === "warn" ? "text-amber-700" : "text-slate-600") + '">현재 ' + CORE.formatBytes(cap.baseBytes) + " + 등록 " + CORE.formatBytes(cap.pendingBytes) + " = " + CORE.formatBytes(cap.projectedBytes) + " (안전 한도 " + CORE.formatBytes(cap.safeLimit) + ")</p>" +
+      '<p class="text-[11px] ' + (cap.level === "blocked" ? "text-rose-700 font-bold" : cap.level === "warn" ? "text-amber-700" : "text-slate-600") + '">' +
+      (cap.split
+        ? "새 저장 구조(회차 문서)로 저장합니다. 회차 문서 예상 " + CORE.formatBytes(cap.projectedBytes) + " (문서 안전 한도 " + CORE.formatBytes(cap.safeLimit) + ")"
+        : "현재 " + CORE.formatBytes(cap.baseBytes) + " + 등록 " + CORE.formatBytes(cap.pendingBytes) + " = " + CORE.formatBytes(cap.projectedBytes) + " (안전 한도 " + CORE.formatBytes(cap.safeLimit) + ")") +
+      "</p>" +
       (cap.message ? '<p class="text-[11px] mt-1 leading-relaxed ' + (cap.level === "blocked" ? "text-rose-700" : "text-amber-700") + '">' + esc(cap.message) + "</p>" : "") +
       (notices.length ? '<ul class="text-[11px] text-amber-800 mt-2 space-y-1">' + notices.map(function (n) { return "<li>· " + esc(n) + "</li>"; }).join("") + "</ul>" : "") +
       "</div>";
@@ -2271,7 +2505,7 @@
     clearError();
     var payload = buildRegistrationPayload();
     if (!payload.questions.length) return showError("등록할 문항을 하나 이상 선택해 주세요.");
-    var cap = CORE.checkCapacityFull(Object.assign({}, db(), { studyRounds: studyRounds().filter(function (x) { return x.roundId !== r.roundId; }) }), [payload.roundRecord].concat(payload.questions));
+    var cap = capacityFor(r, payload);
     if (!cap.ok) {
       showError(cap.message);
       return;
@@ -2280,7 +2514,8 @@
     try {
       var d = db();
       var rounds = studyRounds();
-      var existing = rounds.filter(function (x) { return x.roundId === r.roundId; })[0];
+      var existing = rounds.filter(function (x) { return sameRound(x, r.materialId, r.roundId); })[0];
+      if (!existing && libStore()) libStore().claimRound(r.materialId, r.roundId); // 2E: 새 회차는 분리 저장 대상
       if (existing) rounds[rounds.indexOf(existing)] = payload.roundRecord;
       else rounds.push(payload.roundRecord);
       d.studyRounds = rounds;
@@ -2297,7 +2532,7 @@
         m.extractionStatus = "registered";
         m.updatedAt = nowIso();
       }
-      saveDb();
+      saveDbFor(r);
       r.approved = true;
       await persistDrafts(r);
       if (stale(r)) return;
@@ -2387,6 +2622,10 @@
     closeMaterial: closeMaterial,
     deleteOriginal: deleteOriginal,
     deleteMaterial: deleteMaterial,
+    reattachOriginal: reattachOriginal,
+    refresh: function () {
+      return refreshOriginals().then(render);
+    },
     runBoundaries: runBoundaries,
     verifyScoresNow: verifyScoresNow,
     runAiRubricCompare: runAiRubricCompare,

@@ -16,8 +16,9 @@ description: CPLA TRAINER의 디렉터리와 파일별 역할, 모듈 연결 방
 ## 앱 본체·저장
 - `js/app.js`: 앱 DB, 화면 이동, 대시보드, 플래시카드, 개요, 모의고사 응시(`startExam`, `submitExam`), 결과·등급 표시, 백업, AI 호출 래퍼(`gradeAnswerViaServer`, `processAiConvertViaServer`). `window.getAppDB`·`setAppDB`·`saveAppDB`로 다른 모듈에 DB를 연다.
 - `js/firebase.js`: Google 로그인, Firestore 동기화, 용량 추정, `window.CPLACloudStatus`.
-- `js/storage-split.js`(2D): 응시 기록 분할·조립 순수 규칙(기록 문서 `users/{uid}/attempts/{attemptId}`, 월 색인 `attemptIndex/{YYYY-MM}`, 통합 조회 `mergeHistory`).
+- `js/storage-split.js`(2D·2E): 응시 기록 분할·조립 순수 규칙(기록 문서 `users/{uid}/attempts/{attemptId}`, 월 색인 `attemptIndex/{YYYY-MM}`, 통합 조회 `mergeHistory`)과 학습자료 회차 분할·조립(`splitLibrary`·`joinLibrary`·`planRoundWrite`).
 - `js/attempt-store.js`(2D): 응시 기록 저장소. 계정별 IndexedDB 사본 → Firestore 트랜잭션. 환경 플래그(QA만 켬). `window.CPLAAttemptStore`.
+- `js/library-store.js`(2E): 학습자료 회차 저장소(회차 상세 `users/{uid}/rounds/{roundKey}`, 색인 `libraryIndex/{roundKey}`, `roundKey = materialId~roundId`). 메모리 앱 DB에 분리 자료를 합치고(`mergeInto`), 본문서에는 뺀 값만 준다(`legacyView`, `app.js`의 `getAppDB`). 학습자료실은 합친 뷰(`window.getAppDBLive`)를 쓴다. 환경 플래그(QA만 켬). `window.CPLALibraryStore`.
 - `js/config.js`: pdf.js 워커 주소.
 
 ## 학습자료실
@@ -47,4 +48,4 @@ description: CPLA TRAINER의 디렉터리와 파일별 역할, 모듈 연결 방
 `grounding.test.mjs`, `redpen.test.mjs`, `study-library.test.mjs`, `study-library-phase2.test.mjs`. 브라우저 배포 파일을 `vm`으로 그대로 읽어 검증한다. 보조: `aggregate-grounding-log.mjs`.
 
 ## 스크립트 로드 순서
-`config` → `sheet-layout` → `pdf-extract` → `rubric-verify` → `study-core` → `storage-split` → `study-idb` → `study-adapter` → `exam-session` → `account-guard` → `attempt-store` → `app` → `grading-pipeline` → `study-library` → `redpen-matcher` → `redpen` → `firebase`(모듈). 순서를 바꾸면 전역 객체 참조가 깨질 수 있다.
+`config` → `sheet-layout` → `pdf-extract` → `rubric-verify` → `study-core` → `storage-split` → `study-idb` → `study-adapter` → `exam-session` → `account-guard` → `attempt-store` → `library-store` → `app` → `grading-pipeline` → `study-library` → `redpen-matcher` → `redpen` → `firebase`(모듈). 순서를 바꾸면 전역 객체 참조가 깨질 수 있다.

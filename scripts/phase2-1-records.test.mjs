@@ -582,7 +582,8 @@ test("app.js examHistory·exportDB: 새 구조 기록이 없으면 db 그대로 
   const files = [], msgs = [];
   const legacy = [{ id: 1, subject: "기존" }];
   const db = { history: legacy, flashcards: [] };
-  const scope = { ATTEMPTS: e.as, SPLIT, db, downloadBackupFile: (data, prefix) => { files.push([clone(data), prefix]); return true; }, showMsg: (m) => msgs.push(m), setTimeout: (f) => f() };
+  // LIBRARY: 2E 학습자료 저장소(이 테스트는 2D만 본다. 분리 자료가 없는 경우의 기존 동작 그대로)
+  const scope = { ATTEMPTS: e.as, SPLIT, LIBRARY: null, db, downloadBackupFile: (data, prefix) => { files.push([clone(data), prefix]); return true; }, showMsg: (m) => msgs.push(m), setTimeout: (f) => f() };
   const app = loadApp(["examHistory", "exportDB"], scope);
   assert.equal(app.examHistory(), legacy, "새 구조 기록이 없으면 db.history 그대로");
   app.exportDB();
@@ -734,9 +735,12 @@ test("연결부 고정(firebase.js·index.html): 로그인 계정 uid와 세대 
   assert.equal((fb.match(/doc\(firestore, 'users', [^)]+\)/g) || []).length, 2, "본문서 경로는 그대로 두 곳");
   const html = readFileSync(new URL("../index.html", import.meta.url), "utf8");
   const pos = (s) => { const i = html.indexOf(s); assert.ok(i >= 0, s); return i; };
-  assert.ok(pos("js/study-core.js") < pos("js/storage-split.js?v=20261220b") && pos("js/storage-split.js") < pos("js/study-idb.js?v=20261220a"));
+  // 2E에서 storage-split.js·app.js·firebase.js를 20261221a로 올렸다(학습자료 분리). 순서 조건은 그대로다.
+  // 2E 보완에서 storage-split.js·app.js를 20261222a로 올렸다.
+  assert.ok(pos("js/study-core.js") < pos("js/storage-split.js?v=20261222a") && pos("js/storage-split.js") < pos("js/study-idb.js?v=20261220a"));
   // attempt-store는 account-guard의 stableStringify·fallbackHash를 쓰므로 그 뒤에 불러온다.
-  assert.ok(pos("js/account-guard.js") < pos("js/attempt-store.js?v=20261220c") && pos("js/attempt-store.js") < pos("js/app.js?v=20261220b") && pos("js/app.js") < pos("js/firebase.js?v=20261220a"));
+  assert.ok(pos("js/account-guard.js") < pos("js/attempt-store.js?v=20261220c") && pos("js/attempt-store.js") < pos("js/app.js?v=20261222a") && pos("js/app.js") < pos("js/firebase.js?v=20261221a"));
+  assert.ok(!/storage-split\.js\?v=20261220b|app\.js\?v=20261220b|firebase\.js\?v=20261220a/.test(html), "2D 캐시 버전이 남지 않음");
   assert.ok(!/study-idb\.js\?v=20261215p2/.test(html), "study-idb.js 캐시 버전을 올렸다");
   assert.ok(SRC("study-idb.js").includes("listSessions: listSessions"));
 });
