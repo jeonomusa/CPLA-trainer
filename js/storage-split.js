@@ -5,7 +5,8 @@
  * 목록용 요약 = 월별 색인 users/{uid}/attemptIndex/{YYYY-MM}의 items 맵(키 = attemptId).
  * 학습자료 회차 1개 = 상세 문서 users/{uid}/rounds/{roundKey} + 색인 문서 users/{uid}/libraryIndex/{roundKey}(2E, 아래 절).
  * 본문서 users/{uid}의 db 필드는 이 모듈의 어떤 쓰기 계획에도 들어가지 않는다(구버전 호환, 요구 4.16·4.23).
- * DOM·Firestore·저장소를 참조하지 않는다. 백업 형식(2F)은 아직 없다.
+ * 백업 파일 v2(2F-1)의 만들기·읽기·복구 계획도 여기 있다(아래 절).
+ * DOM·Firestore·저장소를 참조하지 않는다.
  * (브라우저에서는 window.CPLAStorageSplit, 테스트에서는 같은 파일을 vm으로 읽어 검증)
  */
 (function (root) {
@@ -455,7 +456,340 @@
     return out;
   }
 
+  // ───────────────────────── 2F-1: 백업 파일 v2 (작업 2.21, Property 35) ─────────────────────────
+  // 봉투 형식 { kind:'cpla-backup', v:2, … }. 최상위에 history·flashcards가 없어 구버전 앱의 복구는 아무것도 바꾸지 않고 거부한다(결정 D2).
+  // main = 본문서 db와 같은 모양(분리 자료 제외). attempts·rounds = 분리 저장 대표 판. conflicts = 충돌로 보존 중인 이 기기 판·복구 충돌 사본.
+  // PDF 원본·페이지 텍스트·이미지는 넣지 않는다(결정 D10). 자료 레코드의 파일 해시만 남는다.
+
+  var BACKUP_KIND = "cpla-backup";
+  var BACKUP_VERSION = 2;
+  var SYNC_STATES = ["synced", "pending", "conflict", "too_large", "failed", "device_failed"];
+
+  function isObj(v) { return !!v && typeof v === "object" && !Array.isArray(v); }
+  function cloneJson(v) { return v == null ? null : JSON.parse(JSON.stringify(v)); }
+  /** 앱 DB 모양. 기존 복구(doImportDB)·이전 데이터 가져오기와 같은 기준: 객체이고 history·flashcards가 있다. */
+  function isMainLike(v) { return isObj(v) && !!v.history && !!v.flashcards; }
+  function syncOk(s) { return SYNC_STATES.indexOf(s) >= 0; }
+
+  function readBackupAttempt(x) {
+    if (!isObj(x) || !syncOk(x.sync)) return null;
+    var d = readAttemptDoc({ v: DOC_VERSION, id: x.id, attemptId: x.attemptId, rev: x.rev, record: x.record });
+    return d ? { attemptId: d.attemptId, id: d.id, rev: d.rev, record: d.record, sync: x.sync } : null;
+  }
+  function readBackupRound(x) {
+    if (!isObj(x) || !syncOk(x.sync)) return null;
+    var r = readRoundDoc({ v: DOC_VERSION, roundKey: x.roundKey, materialId: x.materialId, roundId: x.roundId, rev: x.rev, hash: x.hash, status: x.status, savedAt: 0, round: x.round, questions: x.questions, material: x.material == null ? null : x.material });
+    if (!r || (r.content.material != null && !isObj(r.content.material))) return null;
+    return { roundKey: r.roundKey, materialId: r.materialId, roundId: r.roundId, rev: r.rev, hash: r.hash, status: r.status, round: r.content.round, questions: r.content.questions, material: r.content.material, sync: x.sync };
+  }
+  function readBackupMaterial(x) {
+    if (!isObj(x) || typeof x.materialId !== "string" || !LIB_ID.test(x.materialId)) return null;
+    if (x.material != null && !(isObj(x.material) && x.material.materialId === x.materialId)) return null;
+    return { materialId: x.materialId, material: x.material || null, deleted: x.deleted === true };
+  }
+  function readList(list, reader, keyOf) {
+    if (!Array.isArray(list)) return null;
+    var out = [];
+    var seen = {};
+    for (var i = 0; i < list.length; i++) {
+      var v = reader(list[i]);
+      if (!v) return null;
+      if (keyOf) { var k = keyOf(v); if (seen[k]) return null; seen[k] = true; }
+      out.push(v);
+    }
+    return out;
+  }
+  var byAttempt = function (a) { return a.attemptId; };
+  var byRoundKey = function (r) { return r.roundKey; };
+  var byMaterial = function (m) { return m.materialId; };
+
+  function sortedCopy(list, keyOf) {
+    return (Array.isArray(list) ? list : []).map(cloneJson).sort(function (a, b) { var x = String(keyOf(a)), y = String(keyOf(b)); return x < y ? -1 : x > y ? 1 : 0; });
+  }
+
+  /**
+   * 백업 파일 v2를 만든다. 입력을 바꾸지 않는다. 같은 입력이면 같은 결과다(목록은 식별자 순).
+   * p: { exportedAt, owner:{ scope, uid }, main, mainCloud?, attempts, rounds, materials, conflicts:{ attempts, rounds, materials },
+   *      missing:{ attempts:[{ id, reason }], rounds:[{ id, reason }] }, reasons:[문자열] }
+   * complete는 빠진 항목과 사유가 하나도 없을 때만 true다(누락·네트워크 실패·도중 변경이면 전체 백업이 아니다).
+   */
+  function buildBackup(p) {
+    var x = p || {};
+    var miss = x.missing || {};
+    var missA = sortedCopy(miss.attempts, function (m) { return m.id; });
+    var missR = sortedCopy(miss.rounds, function (m) { return m.id; });
+    var reasons = (Array.isArray(x.reasons) ? x.reasons : []).map(String).filter(function (r, i, a) { return r && a.indexOf(r) === i; }).sort();
+    var c = x.conflicts || {};
+    var owner = x.owner && x.owner.uid ? { scope: "account", uid: String(x.owner.uid) } : { scope: "local", uid: null };
+    var rounds = sortedCopy(x.rounds, byRoundKey);
+    var out = {
+      kind: BACKUP_KIND, v: BACKUP_VERSION,
+      exportedAt: String(x.exportedAt || ""),
+      owner: owner,
+      complete: !missA.length && !missR.length && !reasons.length,
+      incomplete: { reasons: reasons, attempts: missA, rounds: missR },
+      pdfIncluded: false,
+      main: cloneJson(x.main),
+      attempts: sortedCopy(x.attempts, function (a) { return String(a.id).padStart(16, "0"); }),
+      rounds: rounds,
+      materials: sortedCopy(x.materials, byMaterial),
+      conflicts: {
+        attempts: sortedCopy(c.attempts, function (a) { return a.attemptId + ":" + a.rev; }),
+        rounds: sortedCopy(c.rounds, function (r) { return r.roundKey + ":" + r.rev + ":" + r.hash; }),
+        materials: sortedCopy(c.materials, byMaterial),
+      },
+    };
+    if (isObj(x.mainCloud)) out.mainCloud = cloneJson(x.mainCloud);
+    out.counts = {
+      history: Array.isArray(out.main && out.main.history) ? out.main.history.length : 0,
+      attempts: out.attempts.length,
+      rounds: rounds.length,
+      deletedRounds: rounds.filter(function (r) { return r.status === "deleted"; }).length,
+      conflicts: out.conflicts.attempts.length + out.conflicts.rounds.length + out.conflicts.materials.length,
+      missing: missA.length + missR.length,
+    };
+    return out;
+  }
+
+  /**
+   * 백업 파일을 읽고 형식과 지원 버전을 모두 검사한다. 하나라도 틀리면 거부한다(부분 적용 없음).
+   * 반환: { ok:true, version: 1|2, backup } | { ok:false, reason:'bad_json'|'not_backup'|'pending_result'|'newer_version'|'bad_format', at? }
+   * v1 = 앱 DB 객체 그대로(기존 백업, 2D·2E 부분 백업 포함). 하위 문서 항목은 없다.
+   */
+  function parseBackup(input) {
+    var o = input;
+    if (typeof input === "string") { try { o = JSON.parse(input); } catch (e) { return fail("bad_json"); } }
+    if (!isObj(o)) return fail("not_backup");
+    if (o.kind === "cpla-pending-result") return fail("pending_result");
+    if (o.kind === undefined) {
+      if (!isMainLike(o)) return fail("not_backup");
+      return { ok: true, version: 1, backup: { version: 1, owner: null, complete: null, main: cloneJson(o), attempts: [], rounds: [], materials: [], conflicts: { attempts: [], rounds: [], materials: [] } } };
+    }
+    if (o.kind !== BACKUP_KIND) return fail("not_backup");
+    if (typeof o.v === "number" && o.v > BACKUP_VERSION) return fail("newer_version");
+    if (o.v !== BACKUP_VERSION) return fail("bad_format", { at: "v" });
+    if (!isMainLike(o.main)) return fail("bad_format", { at: "main" });
+    var ow = o.owner;
+    if (!isObj(ow) || !((ow.scope === "account" && safeUid(ow.uid)) || (ow.scope === "local" && ow.uid == null))) return fail("bad_format", { at: "owner" });
+    if (o.mainCloud !== undefined && !isObj(o.mainCloud)) return fail("bad_format", { at: "mainCloud" });
+    var c = o.conflicts;
+    if (!isObj(c)) return fail("bad_format", { at: "conflicts" });
+    var attempts = readList(o.attempts, readBackupAttempt, byAttempt);
+    if (!attempts) return fail("bad_format", { at: "attempts" });
+    var rounds = readList(o.rounds, readBackupRound, byRoundKey);
+    if (!rounds) return fail("bad_format", { at: "rounds" });
+    var materials = readList(o.materials, readBackupMaterial, byMaterial);
+    if (!materials) return fail("bad_format", { at: "materials" });
+    var ca = readList(c.attempts, readBackupAttempt), cr = readList(c.rounds, readBackupRound), cm = readList(c.materials, readBackupMaterial);
+    if (!ca || !cr || !cm) return fail("bad_format", { at: "conflicts" });
+    var b = {
+      version: 2, owner: { scope: ow.scope, uid: ow.uid == null ? null : ow.uid }, complete: o.complete === true,
+      main: cloneJson(o.main), attempts: cloneJson(attempts), rounds: cloneJson(rounds), materials: cloneJson(materials),
+      conflicts: { attempts: cloneJson(ca), rounds: cloneJson(cr), materials: cloneJson(cm) },
+    };
+    if (o.mainCloud !== undefined) b.mainCloud = cloneJson(o.mainCloud);
+    return { ok: true, version: 2, backup: b };
+  }
+
+  function idSet(list) { var s = {}; (Array.isArray(list) ? list : []).forEach(function (v) { s[String(v)] = true; }); return s; }
+
+  /**
+   * 복구 1단계: 본문(main)에서 분리 저장 식별자와 겹치는 항목을 빼고, 뺀 항목은 비교 대상(후보)으로 돌린다.
+   * 분리 기록·자료의 원문을 본문서에 다시 쌓지 않기 위해서다. v1·v2 모두 같은 규칙이다. 입력을 바꾸지 않는다.
+   * known: { attemptIds, roundKeys, materialIds } 이 계정의 기기 사본·클라우드 색인이 아는 분리 식별자(기존 구조 키 제외).
+   * 반환: { main, attempts, rounds, materials, conflicts, fromMain:{ attempts:[{ attemptId, id, record }], rounds:[{ roundKey, round, questions }] } }
+   */
+  function prepareImport(backup, known) {
+    var b = backup || {};
+    var k = known || {};
+    var aIds = idSet(k.attemptIds);
+    var rKeys = idSet(k.roundKeys);
+    var mIds = idSet(k.materialIds);
+    if (k.account !== false) { // 로컬 범위는 파일의 분리 항목을 적용하지 않으므로 그 ID로 본문을 거르지 않는다
+      (b.attempts || []).forEach(function (a) { aIds[String(a.id)] = true; });
+      (b.rounds || []).forEach(function (r) { rKeys[r.roundKey] = true; });
+      (b.materials || []).forEach(function (m) { mIds[m.materialId] = true; });
+      (b.rounds || []).forEach(function (r) { if (r.material) mIds[r.materialId] = true; });
+    }
+    var main = cloneJson(b.main) || {};
+    var fromMain = { attempts: [], rounds: [] };
+    if (Array.isArray(main.history)) {
+      main.history = main.history.filter(function (h) {
+        var aid = attemptIdOf(h);
+        if (!aid || !aIds[String(h.id)]) return true;
+        fromMain.attempts.push({ attemptId: aid, id: Number(h.id), record: h });
+        return false;
+      });
+    }
+    var groups = {};
+    var order = [];
+    var group = function (key) { if (!groups[key]) { groups[key] = { roundKey: key, round: null, questions: [] }; order.push(key); } return groups[key]; };
+    if (Array.isArray(main.studyRounds)) {
+      main.studyRounds = main.studyRounds.filter(function (r) {
+        var key = r && roundKeyOf(r.materialId, r.roundId);
+        if (!key || !rKeys[key]) return true;
+        group(key).round = r;
+        return false;
+      });
+    }
+    if (Array.isArray(main.questions)) {
+      main.questions = main.questions.filter(function (q) {
+        var key = questionKeyOf(q);
+        if (!key || !rKeys[key]) return true;
+        group(key).questions.push(q);
+        return false;
+      });
+    }
+    if (Array.isArray(main.studyMaterials)) main.studyMaterials = main.studyMaterials.filter(function (m) { return !(m && typeof m.materialId === "string" && mIds[m.materialId]); });
+    order.forEach(function (key) { fromMain.rounds.push(groups[key]); });
+    return {
+      main: main,
+      attempts: cloneJson(b.attempts || []), rounds: cloneJson(b.rounds || []), materials: cloneJson(b.materials || []),
+      conflicts: cloneJson(b.conflicts || { attempts: [], rounds: [], materials: [] }),
+      fromMain: fromMain,
+    };
+  }
+
+  function partOf(c) { return { round: c && c.round != null ? c.round : null, questions: c && Array.isArray(c.questions) ? c.questions : [] }; }
+
+  /**
+   * 복구 2단계: 항목마다 추가·같음·충돌 사본을 정한다. 기존 데이터는 어떤 경우에도 바꾸지 않는다(결정 D3).
+   * o: { prepared, hash(value)→문자열, lookup:{ attempts:{ id: L }, rounds:{ key: L }, materials:{ id: L } }, materialsByHash:{ fileHash:[materialId] }, account:boolean }
+   *   L = { exists, verified, record? | content? (round·questions·material·status), hash?, value? (자료 행) }. 없는 항목은 { exists:false, verified:true }.
+   * 규칙: 같은 ID·같은 내용 → 건너뜀. 같은 ID·다른 내용 또는 확인할 수 없음 → 복구 파일 내용을 충돌 사본으로(자동 업로드 없음).
+   *       없는 ID → 추가(로그인 계정만). 같은 PDF(파일 해시)의 다른 자료가 이미 있으면 그 회차는 추가하지 않고 사본으로 둔다.
+   * 충돌 사본은 (종류, ID, 내용 해시)가 같으면 하나다. 지금 데이터와 내용이 같은 사본은 만들지 않는다.
+   * 반환: { ok:true, main, add:{ attempts, rounds, materials }, same:n, copies:[{ key, type, id, reason, hash, item }], notApplied:n }
+   *     | { ok:false, reason:'bad_format', at } (회차 해시가 내용과 다르면 파일 전체를 거부한다)
+   */
+  function planImport(o) {
+    var x = o || {};
+    var P = x.prepared || {};
+    var H = x.hash;
+    var LK = x.lookup || {};
+    var look = function (kind, id) { var m = LK[kind] || {}; return Object.prototype.hasOwnProperty.call(m, id) ? m[id] : { exists: false, verified: false }; };
+    var out = { ok: true, main: P.main, add: { attempts: [], rounds: [], materials: [] }, same: 0, copies: [], notApplied: 0 };
+    var copyKeys = {};
+    var copy = function (type, id, reason, item) {
+      var h = H(item);
+      var key = "bkcopy:" + type + ":" + id + ":" + h;
+      if (copyKeys[key]) return;
+      copyKeys[key] = true;
+      out.copies.push({ key: key, type: type, id: String(id), reason: reason, hash: h, item: item });
+    };
+    var contentHash = function (r) { return H({ status: r.status, round: r.round, questions: r.questions, material: r.material }); };
+    var rounds = (P.rounds || []).concat((P.conflicts && P.conflicts.rounds) || []);
+    for (var i = 0; i < rounds.length; i++) if (contentHash(rounds[i]) !== rounds[i].hash) return fail("bad_format", { at: "round_hash" });
+    var C = P.conflicts || {};
+    var F = P.fromMain || {};
+    if (!x.account) {
+      // 로그인 전(로컬) 범위에는 분리 저장소가 없다. 새 저장 구조 항목은 복구하지 않고 개수만 알린다(본문에 넣지도 않는다).
+      [P.attempts, P.rounds, P.materials, C.attempts, C.rounds, C.materials, F.attempts, F.rounds].forEach(function (l) { out.notApplied += (l || []).length; });
+      return out;
+    }
+
+    // 새 본문에 남는 기존 구조 항목(같은 ID가 있으면 그것도 지금 데이터다)
+    var mainHist = {};
+    (Array.isArray(P.main && P.main.history) ? P.main.history : []).forEach(function (h) { if (h && h.id != null) mainHist[String(h.id)] = h; });
+    var mainRound = {};
+    (Array.isArray(P.main && P.main.studyRounds) ? P.main.studyRounds : []).forEach(function (r) { var k = r && roundKeyOf(r.materialId, r.roundId); if (k) mainRound[k] = { round: r, questions: [] }; });
+    (Array.isArray(P.main && P.main.questions) ? P.main.questions : []).forEach(function (q) { var k = questionKeyOf(q); if (k) (mainRound[k] = mainRound[k] || { round: null, questions: [] }).questions.push(q); });
+
+    var fileA = {};
+    (P.attempts || []).forEach(function (a) { fileA[String(a.id)] = a; });
+    var fileR = {};
+    (P.rounds || []).forEach(function (r) { fileR[r.roundKey] = r; });
+
+    // ── 응시 기록 ──
+    var curAttempt = function (id) {
+      if (mainHist[id]) return { exists: true, verified: true, record: mainHist[id] };
+      return look("attempts", id);
+    };
+    (P.attempts || []).forEach(function (a) {
+      var id = String(a.id);
+      var L = curAttempt(id);
+      var item = { attemptId: a.attemptId, id: a.id, rev: a.rev, record: a.record };
+      if (!L.exists && L.verified) { if (x.account) out.add.attempts.push(a); else out.notApplied++; return; }
+      if (L.exists && L.verified && H(L.record) === H(a.record)) { out.same++; return; }
+      copy("attempt", a.attemptId, L.verified ? "different" : "unverified", Object.assign(item, { sync: "conflict" }));
+    });
+    // 후보(본문에서 뺀 항목·파일의 충돌 판)는 지금 데이터와 같을 때만 건너뛰고, 그 밖에는 모두 사본으로 남긴다(버리지 않는다).
+    var attemptCandidate = function (c, reason) {
+      var id = String(c.id);
+      var L = curAttempt(id);
+      if (!L.exists && fileA[id] && !mainHist[id]) L = { exists: true, verified: true, record: fileA[id].record };
+      if (L.exists && L.verified && H(L.record) === H(c.record)) { out.same++; return; }
+      copy("attempt", c.attemptId, L.verified ? reason : "unverified", { attemptId: c.attemptId, id: c.id, rev: c.rev || 1, record: c.record, sync: "conflict" });
+    };
+    ((P.fromMain && P.fromMain.attempts) || []).forEach(function (c) { attemptCandidate(c, "different"); });
+    ((P.conflicts && P.conflicts.attempts) || []).forEach(function (c) { attemptCandidate(c, "file_conflict"); });
+
+    // ── 학습자료 회차 ──
+    var curRound = function (key) {
+      if (mainRound[key]) return { exists: true, verified: true, part: mainRound[key], legacy: true };
+      var L = look("rounds", key);
+      return L.exists && L.verified && L.content ? { exists: true, verified: true, part: partOf(L.content), content: L.content, hash: L.hash } : L;
+    };
+    var byHash = x.materialsByHash || {};
+    (P.rounds || []).forEach(function (r) {
+      var L = curRound(r.roundKey);
+      if (!L.exists && L.verified) {
+        var fh = r.material && String(r.material.fileHash || "").trim().toLowerCase();
+        var others = fh ? (byHash[fh] || []).filter(function (id) { return id !== r.materialId; }) : [];
+        if (others.length) { copy("round", r.roundKey, "same_pdf", Object.assign({}, r, { sync: "conflict" })); return; }
+        if (x.account) out.add.rounds.push(r); else out.notApplied++;
+        return;
+      }
+      if (L.exists && L.verified && !L.legacy && L.hash === r.hash) { out.same++; return; }
+      if (L.exists && L.verified && L.legacy && H(L.part) === H(partOf(r))) { out.same++; return; }
+      copy("round", r.roundKey, L.verified ? "different" : "unverified", Object.assign({}, r, { sync: "conflict" }));
+    });
+    /** 사본으로 둘 회차를 백업 파일에 다시 담을 수 있는 모양으로 만든다(본문에서 뺀 회차는 회차·문항만 있어 나머지를 채운다). */
+    var roundCopyItem = function (c) {
+      if (c.hash != null) return Object.assign({}, c, { sync: "conflict" });
+      var ids = c.roundKey.split("~");
+      var r = { roundKey: c.roundKey, materialId: ids[0], roundId: ids[1], rev: 1, status: "active", round: c.round || { materialId: ids[0], roundId: ids[1] }, questions: c.questions || [], material: null, sync: "conflict" };
+      r.hash = contentHash(r);
+      return r;
+    };
+    var roundCandidate = function (c, reason) {
+      var L = curRound(c.roundKey);
+      if (!L.exists && fileR[c.roundKey]) L = { exists: true, verified: true, part: partOf(fileR[c.roundKey]), hash: fileR[c.roundKey].hash, content: fileR[c.roundKey] };
+      var full = c.hash != null; // 충돌 판(전체 내용)과 본문에서 뺀 회차(회차·문항만)를 구분한다
+      if (L.exists && L.verified && (full && L.hash != null ? L.hash === c.hash : H(L.part) === H(partOf(c)))) { out.same++; return; }
+      copy("round", c.roundKey, L.verified ? reason : "unverified", roundCopyItem(c));
+    };
+    ((P.fromMain && P.fromMain.rounds) || []).forEach(function (c) { roundCandidate(c, "different"); });
+    ((P.conflicts && P.conflicts.rounds) || []).forEach(function (c) { roundCandidate(c, "file_conflict"); });
+
+    // ── 회차 없는 분리 자료 레코드 ──
+    var matVal = function (m) { return { material: m.material, deleted: !!m.deleted }; };
+    var matCandidate = function (m, reason, addable) {
+      var L = look("materials", m.materialId);
+      var item = { materialId: m.materialId, material: m.material, deleted: !!m.deleted };
+      if (!L.exists && L.verified && addable) { if (x.account) out.add.materials.push(item); else out.notApplied++; return; }
+      if (L.exists && L.verified && L.value && H(L.value) === H(matVal(m))) { out.same++; return; }
+      if (L.exists && L.verified && !L.value) { out.same++; return; } // 회차 문서에 실린 자료(따로 둘 행이 없다)
+      copy("material", m.materialId, L.verified ? reason : "unverified", item);
+    };
+    (P.materials || []).forEach(function (m) { matCandidate(m, "different", true); });
+    ((P.conflicts && P.conflicts.materials) || []).forEach(function (m) { matCandidate(m, "file_conflict", false); });
+    return out;
+  }
+
+  /** 백업 항목 하나의 형식 검사(type: 'attempt'|'round'|'material'). 맞으면 정규화한 값, 아니면 null. */
+  function readBackupItem(type, item) {
+    return type === "attempt" ? readBackupAttempt(item) : type === "round" ? readBackupRound(item) : type === "material" ? readBackupMaterial(item) : null;
+  }
+
   var api = {
+    BACKUP_KIND: BACKUP_KIND,
+    BACKUP_VERSION: BACKUP_VERSION,
+    readBackupItem: readBackupItem,
+    buildBackup: buildBackup,
+    parseBackup: parseBackup,
+    prepareImport: prepareImport,
+    planImport: planImport,
     DOC_VERSION: DOC_VERSION,
     SAFE_BYTES: SAFE_BYTES,
     MAX_INDEX_ITEMS: MAX_INDEX_ITEMS,

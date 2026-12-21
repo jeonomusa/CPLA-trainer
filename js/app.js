@@ -5120,7 +5120,10 @@
       navigate('result');
     }
 
-    /** 현재 범위의 데이터만 내려받는다(파일명에 계정 식별자를 넣지 않는다). 다운로드를 시작했는지만 반환한다. 파일이 저장됐는지는 알 수 없다. */
+    /**
+     * 현재 범위의 데이터만 기존 형식(v1)으로 내려받는다(파일명에 계정 식별자를 넣지 않는다). 다운로드를 시작했는지만 반환한다.
+     * 2F-1부터 설정 화면의 [백업 다운로드]는 exportFullBackup(v2 전체 백업)을 쓴다. 이 함수는 confirmBackupSaved의 기본값으로만 남아 있다.
+     */
     function exportDB() {
       const all = examHistory();
       // 2E: 메모리 db에는 이 기기에 있는 분리 학습자료가 합쳐져 있어 파일에 들어간다. 빠지는 것과 복구 때의 동작을 알린다(전체 백업은 2F).
@@ -5154,6 +5157,108 @@
         showMsg('백업 파일 다운로드를 시작했습니다. 저장된 파일을 확인해 주세요.');
         return true;
       } catch (e) { showMsg('백업 파일을 만들지 못했습니다: ' + String((e && e.message) || e)); return false; }
+    }
+
+    /* ===== 2F-1 전체 백업(v2 봉투 형식, js/storage-split.js buildBackup) =====
+       본문(getAppDB) + 응시 기록·학습자료 회차(삭제 표시·미동기화 포함) + 충돌로 보존 중인 이 기기 판 + 복구 충돌 사본.
+       다른 기기의 서버 기록은 색인과 판이 같은 문서만 넣는다. 누락·네트워크 실패·도중 변경이 있으면 전체 백업으로 표시하지 않는다.
+       PDF 원본은 넣지 않는다(파일 해시만). 설정 화면의 [백업 다운로드]가 exportFullBackup을 부른다. */
+    const BACKUP_COPY_PREFIX = 'bkcopy:';
+    const BACKUP_REASON_LABELS = {
+      offline: '오프라인이라 클라우드 기록을 받지 못함', main_unchecked: '클라우드 본문을 아직 확인하지 못함', cloud_unchecked: '클라우드 목록을 서버에서 확인하지 못함',
+      changed: '백업하는 동안 데이터가 바뀜', device_unreadable: '이 기기 저장소를 읽지 못함', copies_unreadable: '복구 충돌 사본을 읽지 못함',
+      fetch_failed: '내려받지 못함', no_detail: '목록에는 있지만 상세 문서가 없음', mismatch: '목록과 상세 문서의 판이 다름',
+    };
+    let backupBusy = false;
+
+    /** 이 계정 기기 저장소의 복구 충돌 사본(이전 복구에서 덮어쓰지 않고 보관한 파일 내용). */
+    async function listBackupCopies(uid) {
+      const out = { attempts: [], rounds: [], materials: [], keys: new Set(), failed: false };
+      const S = window.CPLAStudyStore;
+      if (!uid || !S || typeof S.listSessions !== 'function') return out;
+      try {
+        (await S.listSessions(uid) || []).forEach((r) => {
+          if (!r || r.kind !== 'backup-copy' || typeof r.materialId !== 'string' || r.materialId.indexOf(BACKUP_COPY_PREFIX) !== 0) return;
+          out.keys.add(r.materialId);
+          const list = r.type === 'attempt' ? out.attempts : r.type === 'round' ? out.rounds : r.type === 'material' ? out.materials : null;
+          if (list && SPLIT.readBackupItem(r.type, r.item)) list.push(r.item); // 형식이 틀린 줄은 백업 파일에 넣지 않는다(지우지도 않는다)
+        });
+      } catch (e) { out.failed = true; }
+      return out;
+    }
+
+    /** 복구 충돌 사본을 이 계정 기기 저장소에 둔다. 같은 키(종류·ID·내용 해시)가 이미 있으면 다시 쓰지 않는다. 자동 업로드 경로가 없다. */
+    async function saveBackupCopies(uid, copies) {
+      const res = { saved: 0, existed: 0, failed: 0 };
+      if (!copies.length) return res;
+      const S = window.CPLAStudyStore;
+      const have = await listBackupCopies(uid);
+      if (!S || have.failed) { res.failed = copies.length; return res; }
+      for (const c of copies) {
+        if (have.keys.has(c.key)) { res.existed++; continue; }
+        try { await S.saveSession(uid, { materialId: c.key, v: 1, kind: 'backup-copy', type: c.type, id: c.id, reason: c.reason, hash: c.hash, item: c.item, savedAt: Date.now() }); res.saved++; } catch (e) { res.failed++; }
+      }
+      return res;
+    }
+
+    /** 전체 백업 파일 객체를 만든다(내려받지 않는다). 만드는 사이 계정이 바뀌면 null. */
+    async function buildFullBackup() {
+      const gen = authGuard.generation, rev0 = dbRev, uid = appScopeUid || null;
+      const stamp = () => (ATTEMPTS ? ATTEMPTS.backupStamp() : '') + '|' + (LIBRARY ? LIBRARY.backupStamp() : '');
+      const s0 = stamp();
+      const reasons = [];
+      if (uid && window.isFirstSyncDone !== true) reasons.push('main_unchecked');
+      if (uid && typeof navigator !== 'undefined' && navigator.onLine === false) reasons.push('offline');
+      const [a, l, copies] = await Promise.all([
+        ATTEMPTS ? ATTEMPTS.collectBackup() : null,
+        LIBRARY ? LIBRARY.collectBackup() : null,
+        listBackupCopies(uid),
+      ]);
+      if (gen !== authGuard.generation || (ATTEMPTS && !a) || (LIBRARY && !l)) return null;
+      if (dbRev !== rev0 || stamp() !== s0) reasons.push('changed');
+      if (copies.failed) reasons.push('copies_unreadable');
+      const conflict = uid && window.CPLASync && typeof window.CPLASync.getConflict === 'function' ? window.CPLASync.getConflict() : null;
+      return SPLIT.buildBackup({
+        exportedAt: new Date().toISOString(),
+        owner: { scope: uid ? 'account' : 'local', uid },
+        main: getAppDB(),
+        mainCloud: conflict && conflict.cloudDb ? conflict.cloudDb : null,
+        attempts: a ? a.attempts : [], rounds: l ? l.rounds : [], materials: l ? l.materials : [],
+        conflicts: { attempts: (a ? a.conflicts : []).concat(copies.attempts), rounds: (l ? l.conflicts : []).concat(copies.rounds), materials: copies.materials },
+        missing: { attempts: a ? a.missing : [], rounds: l ? l.missing : [] },
+        reasons: reasons.concat(a ? a.reasons : [], l ? l.reasons : []),
+      });
+    }
+
+    function backupResultText(file) {
+      const c = file.counts;
+      const head = file.complete
+        ? `전체 백업 파일을 만들었습니다.`
+        : `이 파일은 전체 백업이 아닙니다(부분 백업). 빠진 항목 ${c.missing}개`;
+      const why = file.complete ? '' : ' · 사유: ' + [...new Set(file.incomplete.reasons.concat(file.incomplete.attempts.map((m) => m.reason), file.incomplete.rounds.map((m) => m.reason)))].map((r) => BACKUP_REASON_LABELS[r] || r).join(', ') + '. 온라인 상태에서 다시 백업하면 전체 백업을 만들 수 있습니다.';
+      return head + why +
+        `\n담긴 것: 기존 응시 기록 ${c.history}건, 새 저장 구조 응시 기록 ${c.attempts}건, 학습자료 회차 ${c.rounds}개(삭제 표시 ${c.deletedRounds}개 포함), 충돌·보관 사본 ${c.conflicts}개.` +
+        '\n원본 PDF는 백업에 들어 있지 않습니다(파일 해시만 기록). 복구한 기기에서는 같은 PDF를 다시 첨부해야 원본을 볼 수 있습니다.' +
+        '\n백업 파일에는 답안과 채점 결과가 들어 있습니다. 다른 사람과 공유하지 마세요.';
+    }
+
+    /** 설정 화면의 백업 다운로드. 만든 파일을 다시 읽어 형식을 검사한 뒤에만 내려받는다. 다운로드를 시작했는지만 반환한다. */
+    async function exportFullBackup() {
+      if (!appScopeReady) { showMsg('데이터를 불러오는 중입니다. 잠시 후 다시 시도해 주세요.'); return false; }
+      if (backupBusy) { showMsg('백업 파일을 만드는 중입니다. 잠시 기다려 주세요.'); return false; }
+      backupBusy = true;
+      try {
+        showMsg('백업 파일을 만드는 중입니다. 다른 기기의 기록을 받는 동안 잠시 기다려 주세요.');
+        const file = await buildFullBackup();
+        if (!file) { showMsg('백업하는 사이 계정이 바뀌어 중단했습니다. 다시 시도해 주세요.'); return false; }
+        if (!SPLIT.parseBackup(JSON.stringify(file)).ok) { showMsg('백업 파일을 만들었지만 형식 검사를 통과하지 못해 내려받지 않았습니다. 데이터는 그대로입니다.'); return false; }
+        const ok = downloadBackupFile(file, file.complete ? 'cpla_backup' : 'cpla_backup_partial');
+        if (ok) setTimeout(() => customConfirm(escapeHtml(backupResultText(file)), () => {}, { okLabel: '확인', cancelLabel: '닫기' }), 400);
+        return ok;
+      } catch (e) {
+        showMsg('백업 파일을 만들지 못했습니다: ' + String((e && e.message) || e) + ' 데이터는 그대로입니다.');
+        return false;
+      } finally { backupBusy = false; }
     }
 
     /**
@@ -5301,25 +5406,113 @@
 
     function doImportDB(event) {
       const file = event.target.files[0]; if (!file) return; const reader = new FileReader();
-      reader.onload = (e) => {
-        try {
-          const imported = JSON.parse(e.target.result);
-          if (!imported.history || !imported.flashcards) { showMsg("❌ 올바른 백업 파일이 아닙니다."); return; }
-          if (!appScopeReady) { showMsg('데이터를 불러오는 중입니다. 잠시 후 다시 시도해 주세요.'); return; }
-          // 복구는 지금 열려 있는 범위에만 적용된다. 확인창에 대상을 보여 준다(계정 이름은 HTML로 넣으므로 이스케이프한다).
-          const targetUid = appScopeUid; const targetGeneration = authGuard.generation;
-          customConfirm(`백업 데이터를 복구하시겠습니까?<br>대상: <b>${escapeHtml(scopeLabel())}</b><br>(이 대상의 현재 데이터는 덮어씌워집니다)` + (targetUid ? '<br>복구한 데이터는 동기화 규칙에 따라 이 계정의 클라우드에도 올라갑니다.' : '') +
-            // 2D 기록(기록 문서와 이 기기 사본)은 복구 대상이 아니라 그대로 남는다. 같은 기록이 백업에도 있으면 화면에는 한 번만 보인다.
-            (ATTEMPTS && ATTEMPTS.entries().length ? `<br>새 저장 구조로 저장한 응시 기록 ${ATTEMPTS.entries().length}건은 이 복구로 바뀌거나 지워지지 않습니다.` : '') +
-            // 2E 학습자료(회차 문서와 이 기기 사본)도 복구 대상이 아니다. 백업 파일에 같은 회차가 있어도 이 기기 자료를 그대로 쓴다.
-            (LIBRARY && LIBRARY.activeCount() ? `<br>새 저장 구조로 저장한 학습자료 ${LIBRARY.activeCount()}개 회차는 이 복구로 바뀌거나 지워지지 않습니다.` : ''), () => {
-            // 확인창이 떠 있는 동안 계정이 바뀌었으면 다른 범위에 쓰지 않는다.
-            if (targetGeneration !== authGuard.generation) { showMsg('계정이 바뀌어 복구하지 않았습니다. 다시 시도해 주세요.'); return; }
-            setAppDB(imported); saveDB(); renderDashboard(); showMsg("✅ 데이터가 복구되었습니다!");
-          });
-        } catch(err) { showMsg("❌ 파일 파싱 오류: " + err.message); }
-      };
+      reader.onload = (e) => { importBackupText(e.target.result).catch((err) => showMsg('복구하지 못했습니다: ' + String((err && err.message) || err))); };
       reader.readAsText(file); event.target.value = '';
+    }
+
+    const IMPORT_REJECT = {
+      bad_json: '❌ 파일 파싱 오류: JSON 형식이 아닙니다. 데이터는 바뀌지 않았습니다.',
+      not_backup: '❌ 올바른 백업 파일이 아닙니다. 데이터는 바뀌지 않았습니다.',
+      pending_result: '❌ 보존된 채점 결과 파일은 백업 복구로 가져올 수 없습니다. 데이터는 바뀌지 않았습니다.',
+      newer_version: '❌ 이 앱보다 새 버전에서 만든 백업입니다. 페이지를 새로고침한 뒤 다시 시도해 주세요. 데이터는 바뀌지 않았습니다.',
+      bad_format: '❌ 백업 파일의 내용이 형식에 맞지 않거나 손상되었습니다. 아무것도 복구하지 않았습니다.',
+    };
+    const fileHashOf = (v) => AG.fallbackHash(AG.stableStringify(v));
+
+    /**
+     * 백업 복구(2F-1). 순서: 파일 전체 검사 → (다른 계정 파일이면 명시 승인) → 지금 데이터와 비교한 계획 → 확인 → 지금 데이터 백업 → 적용.
+     * 검사·비교 단계에서는 아무것도 바꾸지 않는다. 본문은 기존처럼 이 범위의 최상위 항목을 교체한다.
+     * 새 저장 구조 항목은 없는 ID만 추가하고, 같은 ID·다른 내용은 덮지 않고 이 기기에 충돌 사본으로 둔다(자동 업로드 없음).
+     * 분리 저장 식별자와 겹치는 본문 항목은 본문에 다시 넣지 않는다(prepareImport). 쓰기는 현재 계정 경로·저장소에만 한다.
+     */
+    async function importBackupText(text) {
+      if (!appScopeReady) { showMsg('데이터를 불러오는 중입니다. 잠시 후 다시 시도해 주세요.'); return; }
+      const parsed = SPLIT.parseBackup(text);
+      if (!parsed.ok) { showMsg(IMPORT_REJECT[parsed.reason] || IMPORT_REJECT.bad_format); return; }
+      const b = parsed.backup;
+      // 복구는 지금 열려 있는 범위에만 적용된다. 확인창에 대상을 보여 준다(계정 이름은 HTML로 넣으므로 이스케이프한다).
+      const targetUid = appScopeUid || null; const targetGeneration = authGuard.generation;
+      const stale = () => targetGeneration !== authGuard.generation;
+      if (ATTEMPTS) await ATTEMPTS.ready();
+      if (LIBRARY) await LIBRARY.ready();
+      if (stale()) { showMsg('계정이 바뀌어 복구하지 않았습니다. 다시 시도해 주세요.'); return; }
+      // 새 저장 구조를 쓰는 계정은 클라우드 목록을 확인해야 이미 있는 ID를 알 수 있다(모르면 덮지는 않지만 본문에 원문이 다시 쌓일 수 있다).
+      const splitRead = !!targetUid && ((ATTEMPTS && ATTEMPTS.readEnabled()) || (LIBRARY && LIBRARY.readEnabled()));
+      if (splitRead && !((!ATTEMPTS || ATTEMPTS.cloudChecked()) && (!LIBRARY || LIBRARY.cloudChecked()))) {
+        showMsg('새 저장 구조의 클라우드 목록을 아직 확인하지 못해 복구하지 않았습니다. 온라인 상태에서 잠시 후 다시 시도해 주세요. 데이터는 바뀌지 않았습니다.');
+        return;
+      }
+      const ask = (msg, opts) => new Promise((resolve) => {
+        let done = false;
+        customConfirm(msg, () => { done = true; resolve(true); }, opts);
+        const cancel = document.getElementById('confirm-cancel');
+        if (cancel) { const prev = cancel.onclick; cancel.onclick = () => { if (prev) prev(); if (!done) resolve(false); }; }
+      });
+      // 다른 계정(또는 로그인 전)에서 만든 백업: 명시 승인 뒤 현재 계정에만 복구한다(요구 5.5, 결정 D11). 원래 계정 경로에는 접근하지 않는다.
+      if (b.version === 2 && (b.owner.uid || null) !== targetUid) {
+        const ok = await ask(`이 백업은 <b>${b.owner.uid ? '다른 계정' : '로그인하지 않은 상태'}</b>에서 만든 파일입니다.<br>현재 대상 <b>${escapeHtml(scopeLabel())}</b>에 복구할까요?<br>원래 계정의 데이터는 읽거나 바꾸지 않습니다.`, { okLabel: '현재 대상에 복구', cancelLabel: '취소' });
+        if (!ok || stale()) { showMsg('복구하지 않았습니다. 데이터는 바뀌지 않았습니다.'); return; }
+      }
+      const known = { attemptIds: [], roundKeys: [], materialIds: [], account: !!targetUid };
+      if (targetUid && ATTEMPTS) known.attemptIds = ATTEMPTS.entries().map((x) => x.record.id).concat(ATTEMPTS.summaries().map((s) => s.id));
+      if (targetUid && LIBRARY) Object.assign(known, LIBRARY.knownSplit());
+      const prep = SPLIT.prepareImport(b, known);
+      const lookup = { attempts: {}, rounds: {}, materials: {} };
+      if (targetUid) {
+        const ids = (list) => [...new Set(list.map((x) => String(x)))];
+        for (const id of ids(prep.attempts.concat(prep.fromMain.attempts, prep.conflicts.attempts).map((x) => x.id))) lookup.attempts[id] = ATTEMPTS ? await ATTEMPTS.lookup(id) : { exists: false, verified: true };
+        for (const k of ids(prep.rounds.concat(prep.fromMain.rounds, prep.conflicts.rounds).map((x) => x.roundKey))) lookup.rounds[k] = LIBRARY ? await LIBRARY.lookup(k) : { exists: false, verified: true };
+        for (const id of ids(prep.materials.concat(prep.conflicts.materials).map((x) => x.materialId))) lookup.materials[id] = LIBRARY ? LIBRARY.lookupMaterial(id) : { exists: false, verified: true };
+      }
+      if (stale()) { showMsg('계정이 바뀌어 복구하지 않았습니다. 다시 시도해 주세요.'); return; }
+      const byHash = targetUid && LIBRARY ? LIBRARY.materialHashes() : {};
+      (Array.isArray(prep.main.studyMaterials) ? prep.main.studyMaterials : []).forEach((m) => {
+        const h = String((m && m.fileHash) || '').trim().toLowerCase();
+        if (h) (byHash[h] = byHash[h] || []).push(m.materialId);
+      });
+      const plan = SPLIT.planImport({ prepared: prep, hash: fileHashOf, lookup, materialsByHash: byHash, account: !!targetUid });
+      if (!plan.ok) { showMsg(IMPORT_REJECT.bad_format); return; }
+      const addN = plan.add.attempts.length + plan.add.rounds.length + plan.add.materials.length;
+      const moved = prep.fromMain.attempts.length + prep.fromMain.rounds.length;
+      const ok = await ask(`백업 데이터를 복구하시겠습니까?<br>대상: <b>${escapeHtml(scopeLabel())}</b><br>(이 대상의 현재 데이터는 덮어씌워집니다)` + (targetUid ? '<br>복구한 데이터는 동기화 규칙에 따라 이 계정의 클라우드에도 올라갑니다.' : '') +
+        // 이미 있는 2D 기록·2E 학습자료는 이 복구로 바뀌지 않는다. 파일에만 있는 ID만 추가한다.
+        (ATTEMPTS && ATTEMPTS.entries().length ? `<br>새 저장 구조로 저장한 응시 기록 ${ATTEMPTS.entries().length}건은 이 복구로 바뀌거나 지워지지 않습니다.` : '') +
+        (LIBRARY && LIBRARY.activeCount() ? `<br>새 저장 구조로 저장한 학습자료 ${LIBRARY.activeCount()}개 회차는 이 복구로 바뀌거나 지워지지 않습니다.` : '') +
+        (b.version === 2 ? `<br><br>${b.complete ? '전체 백업' : '<b>부분 백업</b>(빠진 항목은 복구되지 않습니다)'} 파일입니다. 새 저장 구조 항목 추가 ${addN}개, 이미 같은 내용 ${plan.same}개.` : '') +
+        (moved ? `<br>파일의 응시 기록·회차 ${moved}개는 이미 새 저장 구조에 있는 ID라 본문에 다시 넣지 않습니다.` : '') +
+        (plan.copies.length ? `<br>이미 있는 항목과 내용이 다르거나 확인하지 못한 ${plan.copies.length}개는 덮어쓰지 않고 이 기기에 충돌 사본으로 보관합니다(클라우드에 올리지 않습니다).` : '') +
+        (plan.notApplied ? `<br>로그인하지 않은 상태라 새 저장 구조 항목 ${plan.notApplied}개는 복구하지 않습니다. 로그인한 계정에서 다시 복구해 주세요.` : '') +
+        (b.mainCloud ? '<br>파일에 함께 들어 있는 클라우드 본문 사본은 복구하지 않고 파일에만 남깁니다.' : '') +
+        (b.version === 2 ? '<br>원본 PDF는 백업에 들어 있지 않습니다. 필요하면 복구 후 같은 PDF를 다시 첨부해 주세요.' : ''));
+      if (!ok) return;
+      if (stale()) { showMsg('계정이 바뀌어 복구하지 않았습니다. 다시 시도해 주세요.'); return; }
+      // 본문을 교체하기 전에 지금 데이터를 백업 파일로 받게 한다([저장했습니다]를 눌러야 진행).
+      const before = await buildFullBackup();
+      if (!before || stale()) { showMsg('계정이 바뀌어 복구하지 않았습니다. 다시 시도해 주세요.'); return; }
+      confirmBackupSaved(() => downloadBackupFile(before, 'cpla_before_restore'), () => { applyBackupPlan(plan, targetUid, targetGeneration); },
+        '복구하면 이 대상의 본문 데이터가 바뀝니다.\n먼저 지금 데이터를 백업 파일로 저장합니다.');
+    }
+
+    async function applyBackupPlan(plan, targetUid, targetGeneration) {
+      // 확인창이 떠 있는 동안 계정이 바뀌었으면 다른 범위에 쓰지 않는다.
+      if (targetGeneration !== authGuard.generation) { showMsg('계정이 바뀌어 복구하지 않았습니다. 다시 시도해 주세요.'); return; }
+      setAppDB(plan.main); saveDB();
+      const r = { added: 0, skipped: 0, failed: 0, copies: { saved: 0, existed: 0, failed: 0 } };
+      const tally = (x) => { if (x) { r.added += x.added.length; r.skipped += x.skipped.length; r.failed += x.failed.length; } };
+      if (targetUid) {
+        if (LIBRARY && plan.add.materials.length) tally(await LIBRARY.importMaterials(plan.add.materials));
+        if (LIBRARY && plan.add.rounds.length) tally(await LIBRARY.importRounds(plan.add.rounds));
+        if (ATTEMPTS && plan.add.attempts.length) tally(await ATTEMPTS.importRecords(plan.add.attempts));
+        if (plan.copies.length) r.copies = await saveBackupCopies(targetUid, plan.copies);
+      }
+      if (targetGeneration === authGuard.generation) renderDashboard();
+      const failed = r.failed + r.copies.failed;
+      showMsg((failed ? '⚠️ 복구를 일부만 마쳤습니다.' : '✅ 데이터가 복구되었습니다!') +
+        (r.added ? ` 새 저장 구조 항목 ${r.added}개를 추가했습니다.` : '') +
+        (r.skipped ? ` 그 사이 같은 ID가 생긴 ${r.skipped}개는 바꾸지 않았습니다.` : '') +
+        (r.copies.saved ? ` 충돌 사본 ${r.copies.saved}개를 이 기기에 보관했습니다.` : '') +
+        (r.copies.existed ? ` 이미 보관한 충돌 사본 ${r.copies.existed}개는 다시 만들지 않았습니다.` : '') +
+        (failed ? ` ${failed}개는 이 기기 저장소에 쓰지 못했습니다. 저장 공간을 확인한 뒤 같은 파일로 다시 복구해 주세요(이미 들어간 항목은 다시 추가되지 않습니다).` : ''));
     }
     
     function resetDB() { 
@@ -5565,6 +5758,7 @@
     window.removePreviewItem = removePreviewItem;
     
     window.exportDB = exportDB;
+    window.exportFullBackup = exportFullBackup;
     window.importDB = importDB;
     window.doImportDB = doImportDB;
     window.resetDB = resetDB;

@@ -73,7 +73,8 @@
 
   function create(deps) {
     var d = deps || {};
-    var st = { uid: null, epoch: 0, loading: Promise.resolve(), loadError: null, local: new Map(), remote: new Map(), status: new Map(), conn: null, unwatch: null, flushing: null, again: false };
+    // remoteSeen·remoteFresh: 이번 연결에서 색인을 받았는가, 마지막 색인이 서버 응답인가(캐시 응답이 아닌가). 백업 완전성 판단에 쓴다(2F-1).
+    var st = { uid: null, epoch: 0, loading: Promise.resolve(), loadError: null, local: new Map(), remote: new Map(), status: new Map(), conn: null, unwatch: null, flushing: null, again: false, remoteSeen: false, remoteFresh: false };
     // 기기 저장소 쓰기는 한 줄로 세운다. 전송 결과 반영이 그 사이 저장된 새 판을 옛 판으로 덮지 않게 한다.
     var chain = Promise.resolve();
     function serial(fn) { var p = chain.then(fn); chain = p.catch(function () {}); return p; }
@@ -100,7 +101,7 @@
       st.epoch++;
       st.uid = SPLIT.safeUid(uid);
       st.local = new Map(); st.remote = new Map(); st.status = new Map();
-      st.conn = null; st.loadError = null;
+      st.conn = null; st.loadError = null; st.remoteSeen = false; st.remoteFresh = false;
       var epoch = st.epoch;
       if (!st.uid) { st.loading = Promise.resolve(); return st.loading; }
       if (!d.store) { st.loadError = new Error("no_store"); st.loading = Promise.resolve(); return st.loading; }
@@ -243,13 +244,16 @@
       if (!adapter || !st.uid || adapter.uid !== st.uid) return false;
       stopWatch();
       st.conn = adapter;
+      st.remoteSeen = false; st.remoteFresh = false;
       var epoch = st.epoch;
       if (readEnabled() && typeof adapter.watchIndex === "function") {
-        st.unwatch = adapter.watchIndex(function (docs) {
+        st.unwatch = adapter.watchIndex(function (docs, meta) {
           if (epoch !== st.epoch || st.conn !== adapter) return;
           var m = new Map();
           SPLIT.readIndexDocs(docs).forEach(function (s) { m.set(String(s.id), s); });
           st.remote = m;
+          st.remoteSeen = true;
+          st.remoteFresh = !(meta && meta.fromCache);
           changed();
         }, function (err) { if (d.warn) d.warn("기록 색인 수신 오류:", errorCode(err)); });
       }
@@ -257,7 +261,141 @@
       return true;
     }
 
-    function disconnect() { stopWatch(); st.conn = null; }
+    function disconnect() { stopWatch(); st.conn = null; st.remoteSeen = false; st.remoteFresh = false; }
+
+    // ───────── 2F-1 백업·복구 ─────────
+
+    /** 클라우드 기록 목록을 이번 연결에서 서버로부터 받았는가. 읽기가 꺼져 있으면(클라우드 기록을 쓰지 않음) 참이다. */
+    function cloudChecked() { return !readEnabled() || !!(st.conn && st.remoteSeen && st.remoteFresh); }
+
+    /** 백업 도중 변경 감지용 표지: 클라우드 색인 판 + 이 기기의 미동기화 기록 판·상태. 동기화된 사본(서버 판의 복사)은 넣지 않는다. */
+    function backupStamp() {
+      var parts = [];
+      st.remote.forEach(function (s, k) { parts.push("r" + k + ":" + s.rev); });
+      st.local.forEach(function (e, k) { if (!e.synced) parts.push("l" + k + ":" + e.rev + ":" + stateOf(e)); });
+      return parts.sort().join(",");
+    }
+
+    function backupItem(e, sync) { return { attemptId: e.attemptId, id: e.id, rev: e.rev, record: e.record, sync: sync || stateOf(e) }; }
+
+    /** 동시에 n개까지 비동기 작업을 돌린다. */
+    function pool(items, fn) {
+      var i = 0;
+      var next = function () { if (i >= items.length) return Promise.resolve(); var it = items[i++]; return Promise.resolve().then(function () { return fn(it); }).then(next); };
+      var ws = [];
+      for (var n = 0; n < Math.min(4, items.length); n++) ws.push(next());
+      return Promise.all(ws);
+    }
+
+    /**
+     * 백업에 넣을 기록. 이 기기 사본 전부와, 클라우드 색인에만 있거나 이 기기 사본이 오래된 기록의 서버 문서.
+     * 서버 문서는 색인과 판이 같을 때만 넣는다. 받지 못했거나 색인만 있고 문서가 없으면 missing에 사유와 함께 적는다.
+     * 이 기기 판이 서버와 갈라졌으면(충돌, 또는 미동기화인데 서버 판이 바뀜) 서버 판은 attempts, 이 기기 판은 conflicts에 넣는다.
+     * 받은 서버 문서는 상세 열람(fetchFull)과 같은 방식으로 이 기기 사본으로 둔다. 미동기화 판은 덮지 않는다.
+     * 반환: Promise<{ attempts, conflicts, missing:[{ id, reason }], reasons } | null(그 사이 계정이 바뀜)>
+     */
+    function collectBackup() {
+      var uid = st.uid, epoch = st.epoch, conn = st.conn;
+      var out = { attempts: [], conflicts: [], missing: [], reasons: [] };
+      if (!uid) return Promise.resolve(out);
+      return st.loading.then(async function () {
+        if (epoch !== st.epoch) return null;
+        if (st.loadError || !d.store) out.reasons.push("device_unreadable");
+        var cloud = readEnabled();
+        if (!cloudChecked()) out.reasons.push("cloud_unchecked");
+        var keys = {};
+        st.remote.forEach(function (s, k) { keys[k] = true; });
+        st.local.forEach(function (e, k) { keys[k] = true; });
+        var ids = Object.keys(keys).sort(function (a, b) { return Number(a) - Number(b); });
+        var stale = function (e, s) { return e.synced && s && e.rev < s.rev; };
+        var diverged = function (e, s) { return !!e.conflict || (!e.synced && !!s && s.rev !== e.baseRev); };
+        var need = cloud ? ids.filter(function (k) { var e = st.local.get(k), s = st.remote.get(k); return !e || stale(e, s) || diverged(e, s); }) : [];
+        var server = {};
+        var miss = function (k, reason) { var e = st.local.get(k), s = st.remote.get(k); out.missing.push({ id: (e || s).attemptId, reason: reason }); };
+        await pool(need, async function (k) {
+          var e = st.local.get(k), s = st.remote.get(k) || null;
+          if (!conn || typeof conn.getAttempt !== "function") { miss(k, "offline"); return; }
+          var doc;
+          try { doc = await conn.getAttempt((e || s).attemptId); } catch (err) { miss(k, "fetch_failed"); return; }
+          if (epoch !== st.epoch) return;
+          if (!doc) { miss(k, s ? "no_detail" : "fetch_failed"); return; } // 색인에는 있는데 상세 문서가 없다
+          if (s && doc.rev !== s.rev) { miss(k, "mismatch"); return; }
+          server[k] = doc;
+          await serial(async function () {
+            var cur = st.local.get(k);
+            if (epoch !== st.epoch || (cur && (!cur.synced || cur.rev >= doc.rev))) return;
+            var entry = { id: doc.id, attemptId: doc.attemptId, rev: doc.rev, record: doc.record, synced: true, savedAt: now(), baseRev: doc.rev, own: [], conflict: null, cloudBlocked: null };
+            try { await d.store.put(uid, toRow(entry)); } catch (err) { return; } // 사본 저장 실패는 백업을 막지 않는다
+            if (epoch !== st.epoch) return;
+            st.local.set(k, entry);
+            st.status.set(k, "synced");
+          });
+        });
+        if (epoch !== st.epoch) return null;
+        ids.forEach(function (k) {
+          var e = st.local.get(k), s = st.remote.get(k), srv = server[k];
+          var srvItem = srv ? { attemptId: srv.attemptId, id: srv.id, rev: srv.rev, record: srv.record, sync: "synced" } : null;
+          if (!e) { if (srvItem) out.attempts.push(srvItem); return; }
+          if (!cloud) { out.attempts.push(backupItem(e)); return; }
+          if (stale(e, s) && srvItem) { out.attempts.push(srvItem); return; }
+          if (diverged(e, s) && !(srv && sameContent(srv.record, e.record))) {
+            if (srvItem) out.attempts.push(srvItem);
+            out.conflicts.push(backupItem(e));
+            return;
+          }
+          out.attempts.push(backupItem(e)); // 옛 판밖에 없으면 그 판이라도 넣는다(missing에 적혀 있어 전체 백업으로 표시되지 않는다)
+        });
+        if (Object.keys(server).length) changed();
+        return out;
+      });
+    }
+
+    /**
+     * 복구 판단용 지금 데이터. 이 기기 사본이 최신이면 그 값, 클라우드 색인에만 있으면 서버 문서 하나를 읽는다.
+     * 반환: Promise<{ exists, verified, record? }>. verified=false면 같은지 확인하지 못한 것이다(복구는 덮지 않고 사본으로 둔다).
+     */
+    function lookup(id) {
+      var k = String(id), epoch = st.epoch, conn = st.conn;
+      var e = st.local.get(k), s = st.remote.get(k);
+      if (e && (!s || !e.synced || e.rev >= s.rev)) return Promise.resolve({ exists: true, verified: true, record: e.record });
+      if (!s) return Promise.resolve({ exists: false, verified: cloudChecked() });
+      if (!conn || typeof conn.getAttempt !== "function") return Promise.resolve({ exists: true, verified: false });
+      return Promise.resolve(conn.getAttempt(s.attemptId)).then(function (doc) {
+        if (epoch !== st.epoch || !doc || doc.rev !== s.rev) return { exists: true, verified: false };
+        return { exists: true, verified: true, record: doc.record };
+      }, function () { return { exists: true, verified: false }; });
+    }
+
+    /**
+     * 복구: 이 기기·클라우드 색인에 없는 기록만 '미동기화 새 기록(바탕 판 없음)'으로 기기에 넣고 기존 전송 경로로 올린다.
+     * 이미 있는 기록은 건드리지 않는다(호출자가 거른 뒤에도 여기서 다시 확인한다).
+     * 올리는 사이 서버에 같은 ID가 생겼으면 기존 판단 규칙이 덮지 않고 충돌로 보존한다.
+     * 반환: Promise<{ added:[id], skipped:[id], failed:[id] }>
+     */
+    function importRecords(items) {
+      var uid = st.uid, epoch = st.epoch;
+      var list = Array.isArray(items) ? items : [];
+      var res = { added: [], skipped: [], failed: [] };
+      if (!uid || !d.store) { list.forEach(function (x) { res.failed.push(x.id); }); return Promise.resolve(res); }
+      return st.loading.then(function () {
+        return serial(async function () {
+          for (var i = 0; i < list.length; i++) {
+            var x = list[i], k = String(x.id);
+            if (epoch !== st.epoch || st.loadError) { res.failed.push(x.id); continue; }
+            if (st.local.has(k) || st.remote.has(k)) { res.skipped.push(x.id); continue; }
+            var entry = { id: x.id, attemptId: x.attemptId, rev: x.rev, record: x.record, synced: false, savedAt: now(), baseRev: null, own: [], conflict: null, cloudBlocked: null };
+            try { await d.store.put(uid, toRow(entry)); } catch (err) { res.failed.push(x.id); continue; }
+            if (epoch !== st.epoch) { res.failed.push(x.id); continue; }
+            st.local.set(k, entry);
+            st.status.set(k, "pending");
+            res.added.push(x.id);
+          }
+        });
+      }).then(function () {
+        if (res.added.length && epoch === st.epoch) { changed(); flush(); }
+        return res;
+      });
+    }
 
     function entries() {
       var out = [];
@@ -315,6 +453,11 @@
       pendingCount: pendingCount,
       statusOf: statusOf,
       fetchFull: fetchFull,
+      cloudChecked: cloudChecked,
+      backupStamp: backupStamp,
+      collectBackup: collectBackup,
+      lookup: lookup,
+      importRecords: importRecords,
     };
   }
 
@@ -369,7 +512,7 @@
         return o.onSnapshot(o.coll(SPLIT.indexCollectionPath(uid)), function (qs) {
           var docs = [];
           qs.forEach(function (doc) { docs.push(doc.data()); });
-          next(docs);
+          next(docs, { fromCache: !!(qs.metadata && qs.metadata.fromCache) });
         }, error);
       },
     };

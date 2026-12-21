@@ -303,11 +303,12 @@
         "</span>";
     }
 
+    var deletedHtml = deletedSection();
     if (!shown.length) {
-      listEl.innerHTML = "";
+      listEl.innerHTML = deletedHtml;
       return;
     }
-    listEl.innerHTML = shown
+    listEl.innerHTML = deletedHtml + shown
       .map(function (v) {
         var roundChips = v.rounds.length
           ? v.rounds
@@ -380,6 +381,26 @@
         );
       })
       .join("");
+  }
+
+  /** 2F-1 삭제한 자료 목록(복원 버튼). 삭제 표시한 회차가 있는 자료만 보인다. 없으면 빈 문자열. */
+  function deletedSection() {
+    var LS = libStore();
+    var list = LS && typeof LS.deletedMaterials === "function" ? LS.deletedMaterials() : [];
+    if (!list.length) return "";
+    return (
+      '<div class="neo-card p-4 md:p-5 border border-rose-100">' +
+      '<p class="font-extrabold text-slate-700 text-[13px] mb-1"><i class="ri-delete-bin-6-line"></i> 삭제한 자료</p>' +
+      '<p class="text-[11px] text-slate-500 mb-2 leading-relaxed">삭제 표시한 자료는 학습·모의고사 선택에서 빠져 있습니다. [복원]을 누르면 삭제 전 내용과 같은 식별자로 되살립니다. 원본 PDF는 다시 첨부해야 합니다.</p>' +
+      list.map(function (x) {
+        return '<div class="flex items-center justify-between gap-2 py-1.5 border-t border-slate-100">' +
+          '<span class="text-[12px] text-slate-700 min-w-0 truncate">' + esc(x.title || "이름 없는 자료") +
+          ' <span class="text-slate-400">· ' + (x.keys.length ? "삭제 표시 회차 " + x.keys.length + "개" : "자료") + (x.whole ? "" : " (일부 회차)") + "</span></span>" +
+          '<button onclick="CPLAStudyLibrary.restoreDeleted(\'' + esc(x.materialId) + '\')" class="shrink-0 px-3 py-1.5 rounded-lg bg-white border border-rose-200 text-rose-700 text-[11px] font-bold hover:bg-rose-50">복원</button>' +
+          "</div>";
+      }).join("") +
+      "</div>"
+    );
   }
 
   /** 2E 분리 회차의 저장 상태(카드 배지). 분리 회차가 없으면 빈 문자열. 확인이 필요한 상태를 먼저 보여 준다. */
@@ -584,6 +605,45 @@
     }
   }
 
+  /**
+   * 삭제 표시한 자료(또는 그 자료의 삭제 표시 회차)를 복원한다(2F-1, 결정 D4 A). 내용과 자료·문항 id는 그대로이고 상태만 되돌린다.
+   * 원본 PDF와 추출 텍스트는 삭제 때 지웠으므로 다시 첨부해야 한다(해시가 같을 때만 연결). 반환: Promise<결과 | null(취소)>
+   */
+  function restoreDeleted(materialId, opts) {
+    var LS = libStore();
+    var item = LS ? LS.deletedMaterials().filter(function (x) { return x.materialId === materialId; })[0] : null;
+    if (!item) { toast("복원할 삭제 자료를 찾지 못했습니다."); return Promise.resolve(null); }
+    if (!(opts && opts.confirmed) && !confirm("삭제한 자료 「" + (item.title || "이름 없는 자료") + "」를 복원할까요?\n" + (item.keys.length ? "삭제 표시한 회차 " + item.keys.length + "개와 그 문항이 삭제 전 내용 그대로 학습·모의고사 선택에 다시 나타납니다." : "자료가 목록에 다시 나타납니다.") + " 자료·문항은 같은 식별자를 쓰므로 응시 기록과 그대로 연결됩니다.\n원본 PDF는 삭제할 때 지웠으므로 필요하면 다시 첨부해 주세요.")) return Promise.resolve(null);
+    var ep = epoch;
+    return LS.restoreMaterial(materialId).then(function (res) {
+      if (ep !== epoch) return res;
+      if (res.done.length) LS.mergeInto(db());
+      if (!res.ok) toast("복원을 끝내지 못했습니다(" + res.done.length + "개 복원, " + res.failed.length + "개 실패). 실패한 회차는 삭제 표시 그대로입니다. " + (LS.cloudChecked() ? "저장 공간을 확인한 뒤 다시 시도해 주세요." : "이 기기에 없는 회차는 온라인에서 다시 시도해 주세요."));
+      else if (res.done.length) {
+        toast("자료를 복원했습니다(회차 " + res.done.length + "개). 클라우드 반영을 확인하는 중입니다.");
+        LS.flush().then(function () {
+          var c = LS.stateCounts(res.done);
+          if (c.synced !== res.done.length) toast("복원한 회차 " + res.done.length + "개 중 클라우드 반영 " + c.synced + "개. 나머지는 아직 반영되지 않았습니다(" + c.text + "). 이 기기에는 복원되어 있습니다.");
+        });
+      } else toast("자료를 복원했습니다.");
+      render();
+      return res;
+    });
+  }
+
+  /** 등록 마법사에서 삭제한 자료와 같은 PDF를 고른 경우: 새로 만들지 않고 그 자료를 복원한 뒤 이 파일을 원본으로 연결한다(요구 6.2). */
+  function restoreFromWizard() {
+    var w = S.wizard;
+    var dd = w && w.deletedDuplicate;
+    if (!dd) return Promise.resolve(null);
+    var file = w.file;
+    return restoreDeleted(dd.materialId).then(function (res) {
+      if (!res || (!res.ok && !res.done.length)) return res;
+      closeWizardSilently();
+      return (file ? attachOriginalFile(dd.materialId, file) : Promise.resolve(false)).then(function () { render(); return res; });
+    });
+  }
+
   function reattachOriginal(materialId, input) {
     var f = input && input.files && input.files[0];
     if (input) input.value = "";
@@ -777,7 +837,8 @@
       (w.deletedDuplicate
         ? '<div class="mt-3 p-3 rounded-xl bg-rose-50 border border-rose-200 text-[12px] text-rose-900 leading-relaxed">' +
           '<p class="font-bold mb-1"><i class="ri-alert-line"></i> 삭제한 자료와 같은 PDF입니다.</p>' +
-          "<p>「" + esc(w.deletedDuplicate.title || "이름 없는 자료") + "」를 삭제 표시해 두었습니다. 같은 자료가 겹쳐 생기지 않도록 새로 등록하지 않습니다. 삭제한 자료의 복원은 이후 업데이트에서 지원하며, 기존 응시 기록은 그대로 남아 있습니다.</p>" +
+          "<p>「" + esc(w.deletedDuplicate.title || "이름 없는 자료") + "」를 삭제 표시해 두었습니다. 같은 자료가 겹쳐 생기지 않도록 새로 등록하지 않습니다. [삭제한 자료 복원]을 누르면 기존 자료와 문항을 삭제 전 내용 그대로 되살리고 이 PDF를 원본으로 연결합니다(파일 해시 확인). 기존 응시 기록은 그대로 남아 있습니다.</p>" +
+          '<div class="flex flex-wrap gap-2 mt-2"><button onclick="CPLAStudyLibrary.restoreFromWizard()" class="px-3 py-1.5 rounded-lg bg-rose-600 text-white text-[11px] font-bold">삭제한 자료 복원</button></div>' +
           "</div>"
         : "") +
       (w.resumeSession
@@ -905,7 +966,7 @@
     if (!w) return;
     syncMetaFromForm();
     if (!w.file) return showError("PDF 파일을 먼저 선택해 주세요.");
-    if (w.deletedDuplicate) return showError("삭제한 자료와 같은 PDF라 새로 등록하지 않습니다. 삭제한 자료의 복원은 이후 업데이트에서 지원합니다.");
+    if (w.deletedDuplicate) return showError("삭제한 자료와 같은 PDF라 새로 등록하지 않습니다. 위의 [삭제한 자료 복원]으로 기존 자료를 되살릴 수 있습니다.");
     if (!w.meta.subject) return showError("과목을 선택해 주세요.");
     if (!w.meta.title) return showError("자료명을 입력해 주세요.");
     if (!w.hash) {
@@ -919,7 +980,7 @@
       if (!CORE.findDuplicateMaterial(studyMaterials(), w.hash, w.materialId) && libStore() && libStore().deletedMaterialByHash(w.hash)) {
         w.deletedDuplicate = libStore().deletedMaterialByHash(w.hash);
         renderStep1();
-        return showError("삭제한 자료와 같은 PDF라 새로 등록하지 않습니다. 삭제한 자료의 복원은 이후 업데이트에서 지원합니다.");
+        return showError("삭제한 자료와 같은 PDF라 새로 등록하지 않습니다. 위의 [삭제한 자료 복원]으로 기존 자료를 되살릴 수 있습니다.");
       }
     }
     w.materialId = w.materialId || STORE.makeMaterialId(w.hash);
@@ -1329,8 +1390,8 @@
       if (!m) throw new Error("자료를 찾지 못했습니다.");
       var roundMeta = (m.rounds || []).filter(function (r) { return r.roundId === roundId; })[0];
       if (!roundMeta) throw new Error("회차를 찾지 못했습니다.");
-      // 삭제 표시한 회차를 새로 검토·등록하면 같은 회차가 겹쳐 생긴다. 복원은 2F에서 지원하므로 지금은 막고 안내한다.
-      if (libStore() && libStore().isDeletedRound(materialId, roundId)) throw new Error("이 회차는 삭제 표시되어 있습니다. 같은 회차를 다시 만들면 중복되므로 새로 검토·등록하지 않습니다. 삭제한 회차의 복원은 이후 업데이트에서 지원합니다. 기존 응시 기록은 그대로 남아 있습니다.");
+      // 삭제 표시한 회차를 새로 검토·등록하면 같은 회차가 겹쳐 생긴다. 막고, 목록 아래 '삭제한 자료'의 복원(2F-1)으로 안내한다.
+      if (libStore() && libStore().isDeletedRound(materialId, roundId)) throw new Error("이 회차는 삭제 표시되어 있습니다. 같은 회차를 다시 만들면 중복되므로 새로 검토·등록하지 않습니다. 학습자료 목록 아래 '삭제한 자료'에서 [복원]을 누르면 삭제 전 내용 그대로 되살립니다. 기존 응시 기록은 그대로 남아 있습니다.");
       var allPages = await STORE.listPages(uid(), materialId);
       if (ep !== epoch) return;
       if (!allPages.length) throw new Error("이 기기에 추출 텍스트가 없습니다. PDF를 다시 첨부해 이어서 진행해 주세요.");
@@ -2622,6 +2683,8 @@
     closeMaterial: closeMaterial,
     deleteOriginal: deleteOriginal,
     deleteMaterial: deleteMaterial,
+    restoreDeleted: restoreDeleted,
+    restoreFromWizard: restoreFromWizard,
     reattachOriginal: reattachOriginal,
     refresh: function () {
       return refreshOriginals().then(render);

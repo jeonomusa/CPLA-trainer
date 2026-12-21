@@ -736,10 +736,11 @@ test("연결부 고정(firebase.js·index.html): 로그인 계정 uid와 세대 
   const html = readFileSync(new URL("../index.html", import.meta.url), "utf8");
   const pos = (s) => { const i = html.indexOf(s); assert.ok(i >= 0, s); return i; };
   // 2E에서 storage-split.js·app.js·firebase.js를 20261221a로 올렸다(학습자료 분리). 순서 조건은 그대로다.
-  // 2E 보완에서 storage-split.js·app.js를 20261222a로 올렸다.
-  assert.ok(pos("js/study-core.js") < pos("js/storage-split.js?v=20261222a") && pos("js/storage-split.js") < pos("js/study-idb.js?v=20261220a"));
+  // 2E 보완에서 storage-split.js·app.js를 20261222a로, 2F-1에서 storage-split.js·attempt-store.js·app.js를 20261224a로 올렸다.
+  assert.ok(pos("js/study-core.js") < pos("js/storage-split.js?v=20261224a") && pos("js/storage-split.js") < pos("js/study-idb.js?v=20261220a"));
   // attempt-store는 account-guard의 stableStringify·fallbackHash를 쓰므로 그 뒤에 불러온다.
-  assert.ok(pos("js/account-guard.js") < pos("js/attempt-store.js?v=20261220c") && pos("js/attempt-store.js") < pos("js/app.js?v=20261222a") && pos("js/app.js") < pos("js/firebase.js?v=20261221a"));
+  assert.ok(pos("js/account-guard.js") < pos("js/attempt-store.js?v=20261224a") && pos("js/attempt-store.js") < pos("js/app.js?v=20261224a") && pos("js/app.js") < pos("js/firebase.js?v=20261221a"));
+  assert.ok(!/attempt-store\.js\?v=20261220c|storage-split\.js\?v=20261222a/.test(html), "2E 캐시 버전이 남지 않음");
   assert.ok(!/storage-split\.js\?v=20261220b|app\.js\?v=20261220b|firebase\.js\?v=20261220a/.test(html), "2D 캐시 버전이 남지 않음");
   assert.ok(!/study-idb\.js\?v=20261215p2/.test(html), "study-idb.js 캐시 버전을 올렸다");
   assert.ok(SRC("study-idb.js").includes("listSessions: listSessions"));

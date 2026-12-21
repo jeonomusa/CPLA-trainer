@@ -1035,8 +1035,10 @@ test("연결부 고정(firebase.js·index.html·study-library.js): 계정 uid로
   assert.equal((fb.match(/doc\(firestore, 'users', [^)]+\)/g) || []).length, 2, "본문서 경로는 그대로");
   const html = readFileSync(new URL("../index.html", import.meta.url), "utf8");
   const pos = (s) => { const i = html.indexOf(s); assert.ok(i >= 0, s); return i; };
-  assert.ok(pos("js/storage-split.js?v=20261222a") < pos("js/account-guard.js") && pos("js/account-guard.js") < pos("js/library-store.js?v=20261223a"));
-  assert.ok(pos("js/library-store.js") < pos("js/app.js?v=20261222a") && pos("js/app.js") < pos("js/study-library.js?v=20261222a") && pos("js/study-library.js") < pos("js/firebase.js?v=20261221a"));
+  // 2F-1(백업·복구·삭제 자료 복원)에서 storage-split.js·library-store.js·app.js·study-library.js를 20261224a로 올렸다. 순서 조건은 그대로다.
+  assert.ok(pos("js/storage-split.js?v=20261224a") < pos("js/account-guard.js") && pos("js/account-guard.js") < pos("js/library-store.js?v=20261224a"));
+  assert.ok(pos("js/library-store.js") < pos("js/app.js?v=20261224a") && pos("js/app.js") < pos("js/study-library.js?v=20261224a") && pos("js/study-library.js") < pos("js/firebase.js?v=20261221a"));
+  assert.ok(!/(storage-split|app|study-library)\.js\?v=20261222a|library-store\.js\?v=20261223a/.test(html), "2E 캐시 버전이 남지 않음");
   assert.ok(html.includes("js/study-core.js?v=20261222a"), "2E 보완에서 고친 study-core.js의 캐시 버전을 올렸다");
   const lib = strip(SRC("study-library.js"));
   const pm = lib.slice(lib.indexOf("async function persistMaterial("), lib.indexOf("async function editRoundRange("));
@@ -1211,4 +1213,36 @@ test("삭제 자료 재등록: 같은 PDF는 새 자료로 만들지 않고 안�
   assert.equal(JSON.stringify([...L.store.db("A").keys()].sort()), rowsBefore, "중복 자료·회차가 생기지 않는다");
   same(L.store.db("A").get("libround:mGone~r1").questions.map((q) => q.id), qIds);
   assert.equal(db.history.length, 1);
+});
+
+test("2F-1 삭제 자료 복원(화면): 같은 PDF를 다시 고르면 [삭제한 자료 복원]으로 자료·문항 id를 그대로 되살리고 원본은 해시 확인 뒤 연결한다", async () => {
+  const L = await libEnv();
+  const db = L.db;
+  assert.ok(L.ls.claimMaterial("mBack"));
+  db.studyMaterials = [mkMat("mBack", { fileHash: "hash-back" })];
+  assert.ok(L.ls.claimRound("mBack", "r1"));
+  db.studyRounds = [mkRound("mBack", "r1", 1)];
+  db.questions.push(mkQ("mBack", "r1", 1));
+  db.history.push({ id: 1, sourceMaterialId: "mBack", sourceRoundId: "r1", score: 60 });
+  L.w.saveAppDB(); await settle();
+  const qIds = db.questions.filter((q) => q.sourceMaterialId === "mBack").map((q) => q.id);
+  const roundBefore = clone(L.store.db("A").get("libround:mBack~r1"));
+  await L.ls.deleteRounds(L.ls.keysOfMaterial("mBack")); await L.ls.deleteMaterialRecord("mBack");
+  L.ls.mergeInto(db); await settle();
+  assert.ok(!db.questions.some((q) => q.sourceMaterialId === "mBack"), "삭제 표시로 선택에서 빠졌다");
+  same(L.ls.deletedMaterials().map((x) => x.materialId), ["mBack"]);
+  L.LIB.openRegister();
+  await L.LIB.acceptFile({ name: "back.pdf", size: 9, type: "application/pdf", arrayBuffer: async () => new TextEncoder().encode("hash-back").buffer });
+  assert.equal(L.LIB._state.wizard.deletedDuplicate.materialId, "mBack");
+  await L.LIB.restoreFromWizard(); await settle();
+  const row = L.store.db("A").get("libround:mBack~r1");
+  same([row.status, row.rev], ["active", roundBefore.rev + 2], "삭제 표시 판 다음의 새 판, 상태만 active");
+  same([row.round, row.questions], [roundBefore.round, roundBefore.questions], "내용 그대로");
+  same(db.questions.filter((q) => q.sourceMaterialId === "mBack").map((q) => q.id), qIds, "같은 문항 id로 선택에 돌아온다");
+  assert.ok(db.studyMaterials.some((m) => m.materialId === "mBack"), "자료 카드도 돌아온다");
+  assert.ok(L.calls.some((c) => c[0] === "savePdf"), "해시가 같은 파일을 원본으로 연결");
+  assert.equal(L.LIB._state.wizard, null, "새 자료 등록을 진행하지 않는다");
+  assert.equal(db.history.length, 1, "응시 기록 그대로");
+  same(L.ls.deletedMaterials(), []);
+  assert.ok(!L.store.db("A").has("libmat:" + "mBack") || L.store.db("A").get("libmat:mBack").deleted === false, "자료 행의 삭제 표시 해제");
 });

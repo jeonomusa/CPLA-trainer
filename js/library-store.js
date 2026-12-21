@@ -128,6 +128,7 @@
         remote: new Map(), status: new Map(), unsaved: new Set(), fetching: new Set(), noticed: new Set(),
         baseOverride: new Map(), remoteSeq: 0,
         primed: false, createdFor: null, created: {}, conn: null, unwatch: null, flushing: null, again: false,
+        remoteSeen: false, remoteFresh: false, // 이번 연결에서 색인을 받았는가, 마지막 색인이 서버 응답인가(2F-1 백업 완전성)
       };
     }
     // 기기 저장소 쓰기는 한 줄로 세운다. 전송 결과 반영이 그 사이 저장된 새 판을 옛 판으로 덮지 않게 한다.
@@ -697,14 +698,17 @@
       if (!adapter || !st.uid || adapter.uid !== st.uid) return false;
       stopWatch();
       st.conn = adapter;
+      st.remoteSeen = false; st.remoteFresh = false;
       var ep = epoch;
       if (readEnabled() && typeof adapter.watchIndex === "function") {
-        st.unwatch = adapter.watchIndex(function (docs) {
+        st.unwatch = adapter.watchIndex(function (docs, meta) {
           if (ep !== epoch || st.conn !== adapter) return;
           var r = SPLIT.readLibraryIndexDocs(docs);
           var m = new Map();
           r.items.forEach(function (s) { m.set(s.roundKey, s); });
           st.remote = m;
+          st.remoteSeen = true;
+          st.remoteFresh = !(meta && meta.fromCache) && !r.newer; // 읽지 못한 새 형식 문서가 있으면 목록을 다 확인한 것이 아니다
           if (r.newer) notice("newer_version");
           st.loading.then(function () { if (ep === epoch) reconcile(); });
         }, function (err) { if (d.warn) d.warn("학습자료 색인 수신 오류:", errorCode(err)); });
@@ -713,7 +717,269 @@
       return true;
     }
 
-    function disconnect() { stopWatch(); st.conn = null; }
+    function disconnect() { stopWatch(); st.conn = null; st.remoteSeen = false; st.remoteFresh = false; }
+
+    // ───────── 2F-1 백업·복구·삭제 자료 복원 ─────────
+
+    /** 클라우드 회차 목록을 이번 연결에서 서버로부터 받았는가. 읽기가 꺼져 있으면 참이다. */
+    function cloudChecked() { return !readEnabled() || !!(st.conn && st.remoteSeen && st.remoteFresh); }
+
+    /** 백업 도중 변경 감지용 표지: 클라우드 색인 판·해시 + 이 기기의 미동기화 회차 + 자료 행. 동기화된 사본은 넣지 않는다. */
+    function backupStamp() {
+      var parts = [];
+      st.remote.forEach(function (s, k) { parts.push("r" + k + ":" + s.rev + ":" + s.hash); });
+      st.rounds.forEach(function (e, k) { if (e.rev >= 1 && (!e.synced || st.unsaved.has(k))) parts.push("l" + k + ":" + e.rev + ":" + e.hash + ":" + stateOf(e)); });
+      st.mats.forEach(function (m, id) { parts.push("m" + id + ":" + (m.deleted ? 1 : 0) + ":" + stable(m.material)); });
+      return parts.sort().join(",");
+    }
+
+    function backupItem(e, sync) {
+      return { roundKey: e.key, materialId: e.materialId, roundId: e.roundId, rev: e.rev, hash: e.hash, status: e.status, round: e.round, questions: e.questions, material: e.material, sync: sync || (st.unsaved.has(e.key) ? "device_failed" : stateOf(e)) };
+    }
+    function docItem(doc) {
+      return { roundKey: doc.roundKey, materialId: doc.materialId, roundId: doc.roundId, rev: doc.rev, hash: doc.hash, status: doc.status, round: doc.content.round, questions: doc.content.questions, material: doc.content.material, sync: "synced" };
+    }
+    function pool(items, fn) {
+      var i = 0;
+      var next = function () { if (i >= items.length) return Promise.resolve(); var it = items[i++]; return Promise.resolve().then(function () { return fn(it); }).then(next); };
+      var ws = [];
+      for (var n = 0; n < Math.min(4, items.length); n++) ws.push(next());
+      return Promise.all(ws);
+    }
+
+    /**
+     * 백업에 넣을 회차(삭제 표시 포함)와 자료 행. 이 기기 사본 전부와, 클라우드 색인에만 있거나 이 기기 사본이 오래된 회차의 서버 문서.
+     * 서버 문서는 색인과 판·해시가 같을 때만 넣고, 받지 못했거나 색인만 있고 문서가 없으면 missing에 적는다.
+     * 이 기기 판이 서버와 갈라졌으면 서버 판은 rounds, 이 기기 판은 conflicts에 넣는다. 어떤 회차도 바꾸거나 지우지 않는다.
+     * 반환: Promise<{ rounds, materials, conflicts, missing:[{ id, reason }], reasons } | null(그 사이 계정이 바뀜)>
+     */
+    function collectBackup() {
+      var ep = epoch, mine = st, conn = st.conn;
+      var out = { rounds: [], materials: [], conflicts: [], missing: [], reasons: [] };
+      if (!mine.uid) return Promise.resolve(out);
+      return mine.loading.then(async function () {
+        if (ep !== epoch) return null;
+        if (mine.loadError || !d.store) out.reasons.push("device_unreadable");
+        var cloud = readEnabled();
+        if (!cloudChecked()) out.reasons.push("cloud_unchecked");
+        var keys = {};
+        mine.remote.forEach(function (s, k) { keys[k] = true; });
+        mine.rounds.forEach(function (e, k) { if (e.rev >= 1) keys[k] = true; });
+        var ks = Object.keys(keys).sort();
+        var have = function (k) { var e = mine.rounds.get(k); return e && e.rev >= 1 ? e : null; };
+        var stale = function (e, s) { return e.synced && !!s && (e.rev < s.rev || (e.rev === s.rev && e.hash !== s.hash)); };
+        var diverged = function (e, s) { return !!e.conflict || (!e.synced && !!s && s.rev !== e.baseRev); };
+        var need = cloud ? ks.filter(function (k) { var e = have(k), s = mine.remote.get(k); return !e || stale(e, s) || diverged(e, s); }) : [];
+        var server = {};
+        var miss = function (k, reason) { out.missing.push({ id: k, reason: reason }); };
+        await pool(need, async function (k) {
+          var s = mine.remote.get(k) || null;
+          if (!conn || typeof conn.getRound !== "function") { miss(k, "offline"); return; }
+          var doc;
+          try { doc = await conn.getRound(k); } catch (err) { miss(k, "fetch_failed"); return; }
+          if (ep !== epoch) return;
+          if (!doc) { miss(k, s ? "no_detail" : "fetch_failed"); return; } // 색인에는 있는데 상세 문서가 없다
+          if (s && (doc.rev !== s.rev || doc.hash !== s.hash)) { miss(k, "mismatch"); return; }
+          server[k] = doc;
+        });
+        if (ep !== epoch) return null;
+        ks.forEach(function (k) {
+          var e = have(k), s = mine.remote.get(k), srv = server[k];
+          if (!e) { if (srv) out.rounds.push(docItem(srv)); return; }
+          if (!cloud) { out.rounds.push(backupItem(e)); return; }
+          if (stale(e, s) && srv) { out.rounds.push(docItem(srv)); return; }
+          if (diverged(e, s) && !(srv && srv.hash === e.hash)) {
+            if (srv) out.rounds.push(docItem(srv));
+            out.conflicts.push(backupItem(e));
+            return;
+          }
+          out.rounds.push(backupItem(e)); // 옛 판밖에 없으면 그 판이라도 넣는다(missing에 적혀 있다)
+        });
+        mine.mats.forEach(function (m, id) { if (m.material) out.materials.push({ materialId: id, material: clone(m.material), deleted: !!m.deleted }); });
+        return out;
+      });
+    }
+
+    /** 복구 판단용 지금 회차. 이 기기 사본이 최신이면 그 값, 클라우드 색인에만 있으면 서버 문서 하나를 읽는다. 반환: Promise<{ exists, verified, content?, hash? }> */
+    function lookup(key) {
+      var e = st.rounds.get(key), s = st.remote.get(key), ep = epoch, conn = st.conn;
+      if (e && e.rev >= 1 && (!s || !e.synced || e.rev > s.rev || (e.rev === s.rev && e.hash === s.hash))) return Promise.resolve({ exists: true, verified: true, content: contentOf(e), hash: e.hash });
+      if (!s) return Promise.resolve({ exists: !!(e && e.rev === 0), verified: !(e && e.rev === 0) && cloudChecked() });
+      if (!conn || typeof conn.getRound !== "function") return Promise.resolve({ exists: true, verified: false });
+      return Promise.resolve(conn.getRound(key)).then(function (doc) {
+        if (ep !== epoch || !doc || doc.rev !== s.rev || doc.hash !== s.hash) return { exists: true, verified: false };
+        return { exists: true, verified: true, content: doc.content, hash: doc.hash };
+      }, function () { return { exists: true, verified: false }; });
+    }
+    /** 복구 판단용 지금 자료 행. 자료가 회차 문서에만 실려 있으면 value 없이 exists다(따로 둘 행이 없다). */
+    function lookupMaterial(id) {
+      var m = st.mats.get(id);
+      if (m && (m.material || m.deleted)) return { exists: true, verified: true, value: { material: m.material, deleted: !!m.deleted } };
+      var inRounds = false;
+      st.rounds.forEach(function (e) { if (e.materialId === id && e.rev >= 1) inRounds = true; });
+      st.remote.forEach(function (s) { if (s.materialId === id) inRounds = true; });
+      if (inRounds || st.legacyMats.has(id)) return { exists: true, verified: true };
+      return { exists: false, verified: cloudChecked() };
+    }
+    /** 이 계정의 기기 사본·클라우드 색인이 아는 분리 회차 키와 분리 자료 id(기존 구조 키 제외). 복구가 본문에서 뺄 대상이다. */
+    function knownSplit() {
+      var keys = {}, mats = {};
+      st.rounds.forEach(function (e, k) { if (e.rev >= 1 && !st.legacyKeys.has(k)) keys[k] = true; });
+      st.remote.forEach(function (s, k) {
+        if (!st.legacyKeys.has(k)) keys[k] = true;
+        if (s.summary && s.summary.fileHash && !st.legacyMats.has(s.materialId)) mats[s.materialId] = true; // fileHash는 분리 자료에만 있다
+      });
+      splitMatSet().forEach(function (id) { mats[id] = true; });
+      return { roundKeys: Object.keys(keys), materialIds: Object.keys(mats) };
+    }
+    /** 분리 자료의 파일 해시 → 자료 id 목록(삭제 표시 포함). 같은 PDF의 다른 자료를 복구로 하나 더 만들지 않는 데 쓴다. */
+    function materialHashes() {
+      var out = {};
+      var add = function (h, id) { var k = String(h || "").trim().toLowerCase(); if (!k) return; out[k] = out[k] || []; if (out[k].indexOf(id) < 0) out[k].push(id); };
+      st.mats.forEach(function (m, id) { if (m.material) add(m.material.fileHash, id); });
+      st.rounds.forEach(function (e) { if (e.material) add(e.material.fileHash, e.materialId); });
+      st.remote.forEach(function (s) { if (s.summary) add(s.summary.fileHash, s.materialId); });
+      return out;
+    }
+
+    /**
+     * 복구: 이 기기·클라우드 색인·기존 구조에 없는 회차만 '미동기화 새 회차(바탕 판 없음)'로 기기에 넣고 기존 전송 경로로 올린다.
+     * 같은 키가 이미 있으면 건드리지 않는다. 올리는 사이 서버에 같은 키가 생겼으면 기존 판단 규칙이 충돌로 보존한다.
+     * 반환: Promise<{ added:[key], skipped:[key], failed:[key] }>
+     */
+    function importRounds(items) {
+      var ep = epoch, mine = st;
+      var list = arr(items);
+      var res = { added: [], skipped: [], failed: [] };
+      if (!usable()) { list.forEach(function (x) { res.failed.push(x.roundKey); }); return Promise.resolve(res); }
+      return list.reduce(function (p, x) {
+        return p.then(function () {
+          var k = x.roundKey;
+          if (ep !== epoch) { res.failed.push(k); return; }
+          if (mine.rounds.has(k) || mine.remote.has(k) || mine.legacyKeys.has(k)) { res.skipped.push(k); return; }
+          var content = { status: x.status, round: clone(x.round), questions: clone(x.questions), material: x.material ? clone(x.material) : null };
+          var s = stable(content);
+          var t = now();
+          var entry = {
+            key: k, materialId: x.materialId, roundId: x.roundId, rev: x.rev, status: content.status, round: content.round, questions: content.questions, material: content.material,
+            hash: AG.fallbackHash(s), synced: false, savedAt: t, baseRev: null, own: [], conflict: null, cloudBlocked: null, remoteSeq: 0, _stable: s,
+          };
+          var plan = SPLIT.planRoundWrite({ uid: mine.uid, key: k, materialId: x.materialId, roundId: x.roundId, rev: x.rev, hash: entry.hash, savedAt: t, content: content });
+          if (!plan.ok) entry.cloudBlocked = plan.reason;
+          mine.rounds.set(k, entry);
+          return persistNow(k).then(function (ok) {
+            if (ok) { mine.status.set(k, stateOf(entry)); res.added.push(k); return; }
+            mine.rounds.delete(k); mine.unsaved.delete(k); mine.status.delete(k);
+            res.failed.push(k);
+          });
+        });
+      }, Promise.resolve()).then(function () {
+        if (res.added.length && ep === epoch) { changed("import"); flush(); }
+        return res;
+      });
+    }
+    /** 복구: 회차 없는 분리 자료 레코드. 이 기기·기존 구조에 같은 id가 없을 때만 넣는다. 반환: Promise<{ added, skipped, failed }> */
+    function importMaterials(items) {
+      var ep = epoch, mine = st;
+      var list = arr(items);
+      var res = { added: [], skipped: [], failed: [] };
+      if (!usable()) { list.forEach(function (x) { res.failed.push(x.materialId); }); return Promise.resolve(res); }
+      return list.reduce(function (p, x) {
+        return p.then(function () {
+          var id = x.materialId;
+          if (ep !== epoch) { res.failed.push(id); return; }
+          if (mine.mats.has(id) || mine.legacyMats.has(id)) { res.skipped.push(id); return; }
+          mine.mats.set(id, { material: clone(x.material), deleted: !!x.deleted });
+          return persistMat(id).then(function (ok) {
+            if (ok) { res.added.push(id); return; }
+            mine.mats.delete(id);
+            res.failed.push(id);
+          });
+        });
+      }, Promise.resolve()).then(function () {
+        if (res.added.length && ep === epoch) changed("import");
+        return res;
+      });
+    }
+
+    /**
+     * 삭제 표시된 회차가 있는 자료 목록(이 기기 사본 + 클라우드 색인). 자료 행만 삭제 표시된 분리 자료도 넣는다.
+     * 반환: [{ materialId, title, keys:[roundKey], whole }] whole = 이 자료에 활성 회차가 없다.
+     */
+    function deletedMaterials() {
+      var by = {}, order = [], active = {};
+      var add = function (mid, key, title) {
+        if (!by[mid]) { by[mid] = { materialId: mid, title: "", keys: [], whole: true }; order.push(mid); }
+        if (key && by[mid].keys.indexOf(key) < 0) by[mid].keys.push(key);
+        if (title && !by[mid].title) by[mid].title = String(title);
+      };
+      st.rounds.forEach(function (e, k) {
+        if (e.rev < 1 || st.legacyKeys.has(k)) return;
+        if (e.status === "active") active[e.materialId] = true;
+        else add(e.materialId, k, (e.material && (e.material.title || e.material.fileName)) || "");
+      });
+      st.remote.forEach(function (s, k) {
+        if (st.legacyKeys.has(k)) return;
+        var e = st.rounds.get(k);
+        var local = e && e.rev >= 1 ? e.status : null;
+        if (s.status === "active" && local !== "deleted") active[s.materialId] = true;
+        if (s.status === "deleted" && local !== "active") add(s.materialId, k, s.summary && s.summary.materialTitle);
+      });
+      st.mats.forEach(function (m, id) { if (m.deleted && m.material && !st.legacyMats.has(id)) add(id, null, m.material.title || m.material.fileName); });
+      return order.map(function (id) {
+        var x = by[id];
+        x.whole = !active[id];
+        if (!x.title) { var m = effMaterial(id); x.title = (m && (m.title || m.fileName)) || ""; }
+        x.keys.sort();
+        return x;
+      });
+    }
+
+    /**
+     * 삭제 표시한 자료(또는 그 회차)를 복원한다(결정 D4 A). 내용은 그대로 두고 상태만 'active'인 새 판을 만든다.
+     * 자료·문항 id는 바뀌지 않는다. 상세·색인은 기존 전송 경로가 같은 판·해시로 함께 쓴다.
+     * 이 기기에 사본이 없는 회차는 서버 문서를 먼저 읽는다(색인과 판·해시가 같을 때만). 읽지 못한 회차는 복원하지 않는다.
+     * keys를 주면 그 회차만, 없으면 그 자료의 삭제 표시 회차 전부. 반환: Promise<{ ok, done:[key], failed:[key] }>
+     */
+    function restoreMaterial(materialId, keys) {
+      var ep = epoch, mine = st, conn = st.conn;
+      var item = deletedMaterials().filter(function (x) { return x.materialId === materialId; })[0];
+      var done = [], failed = [];
+      if (!usable() || !item) return Promise.resolve({ ok: false, done: done, failed: failed, reason: usable() ? "not_deleted" : "unavailable" });
+      var targets = Array.isArray(keys) ? item.keys.filter(function (k) { return keys.indexOf(k) >= 0; }) : item.keys;
+      return targets.reduce(function (p, k) {
+        return p.then(async function () {
+          if (ep !== epoch) { failed.push(k); return; }
+          var e = mine.rounds.get(k), s = mine.remote.get(k);
+          if (!e || e.rev < 1 || (e.synced && s && (e.rev < s.rev || (e.rev === s.rev && e.hash !== s.hash)))) {
+            var doc = null;
+            try { doc = s && conn && typeof conn.getRound === "function" ? await conn.getRound(k) : null; } catch (err) { doc = null; }
+            if (ep !== epoch) { failed.push(k); return; }
+            if (!doc || doc.rev !== s.rev || doc.hash !== s.hash) { failed.push(k); return; }
+            e = {
+              key: k, materialId: doc.materialId, roundId: doc.roundId, rev: doc.rev, status: doc.status, round: doc.content.round, questions: doc.content.questions, material: doc.content.material,
+              hash: doc.hash, synced: true, savedAt: now(), baseRev: doc.rev, own: [], conflict: null, cloudBlocked: null, remoteSeq: ++mine.remoteSeq,
+            };
+            mine.rounds.set(k, e);
+          }
+          if (e.status !== "deleted") { done.push(k); return; }
+          var prev = e;
+          saveEntry(k, e, { status: "active", round: e.round, questions: e.questions, material: e.material });
+          var ok = await persistNow(k);
+          if (ok) { done.push(k); return; }
+          mine.rounds.set(k, prev); mine.unsaved.delete(k); mine.status.set(k, stateOf(prev));
+          failed.push(k);
+        });
+      }, Promise.resolve()).then(async function () {
+        var m = mine.mats.get(materialId);
+        if (ep === epoch && m && m.deleted && (done.length || !item.keys.length)) {
+          mine.mats.set(materialId, { material: m.material, deleted: false });
+          if (!(await persistMat(materialId))) { mine.mats.set(materialId, m); failed.push("material"); }
+        }
+        if (ep === epoch) { changed("restore"); flush(); }
+        return { ok: !failed.length && (done.length > 0 || !item.keys.length), done: done, failed: failed };
+      });
+    }
 
     // ───────── 조회 ─────────
 
@@ -803,6 +1069,17 @@
       stateCounts: stateCounts,
       sizeReport: sizeReport,
       estimateRoundBytes: estimateRoundBytes,
+      cloudChecked: cloudChecked,
+      backupStamp: backupStamp,
+      collectBackup: collectBackup,
+      lookup: lookup,
+      lookupMaterial: lookupMaterial,
+      knownSplit: knownSplit,
+      materialHashes: materialHashes,
+      importRounds: importRounds,
+      importMaterials: importMaterials,
+      deletedMaterials: deletedMaterials,
+      restoreMaterial: restoreMaterial,
     };
   }
 
@@ -856,7 +1133,7 @@
         return o.onSnapshot(o.coll(SPLIT.libraryIndexCollectionPath(uid)), function (qs) {
           var docs = [];
           qs.forEach(function (doc) { docs.push(doc.data()); });
-          next(docs);
+          next(docs, { fromCache: !!(qs.metadata && qs.metadata.fromCache) });
         }, error);
       },
     };
