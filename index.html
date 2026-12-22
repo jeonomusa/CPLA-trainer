@@ -886,7 +886,20 @@
           <div class="space-y-2 md:space-y-3">
             <button onclick="exportFullBackup()" class="w-full p-3 md:p-4 bg-gray-50 rounded-xl text-left flex justify-between items-center font-bold text-xs md:text-sm text-slate-600 hover:bg-blue-50">백업 다운로드 <i class="ri-download-2-line"></i></button>
             <button onclick="importDB()" class="w-full p-3 md:p-4 bg-gray-50 rounded-xl text-left flex justify-between items-center font-bold text-xs md:text-sm text-slate-600 hover:bg-amber-50">복구 (업로드) <i class="ri-upload-2-line"></i></button>
-            <button onclick="resetDB()" class="w-full p-3 md:p-4 bg-gray-50 rounded-xl text-left flex justify-between items-center font-bold text-xs md:text-sm text-rose-500 hover:bg-rose-50">모든 기록 초기화 <i class="ri-delete-bin-line"></i></button>
+            <button onclick="startLocalReset()" class="w-full p-3 md:p-4 bg-gray-50 rounded-xl text-left flex justify-between items-center font-bold text-xs md:text-sm text-rose-500 hover:bg-rose-50">이 기기 데이터 초기화 <i class="ri-delete-bin-line"></i></button>
+            <button id="cloud-reset-btn" onclick="startCloudReset()" class="hidden w-full p-3 md:p-4 bg-gray-50 rounded-xl text-left flex justify-between items-center font-bold text-xs md:text-sm text-rose-600 hover:bg-rose-50">클라우드 포함 전체 초기화 <i class="ri-cloud-off-line"></i></button>
+            <label class="flex items-center gap-2 px-1 text-[11px] md:text-xs text-gray-500"><input type="checkbox" id="reset-delete-pdf" class="accent-rose-500"> 초기화할 때 이 기기의 원본 PDF·추출 텍스트도 삭제(기본: 보존, 백업에 들어 있지 않음)</label>
+            <div id="reset-status-section" class="hidden p-3 bg-rose-50 rounded-xl border border-rose-100" role="status"></div>
+          </div>
+          <div id="migrate-section" class="hidden mt-4 pt-4 border-t border-gray-100">
+            <p class="font-bold text-xs md:text-sm text-slate-700 mb-1">기존 데이터를 새 저장 구조로 옮기기(선택)</p>
+            <p class="text-[11px] md:text-xs text-gray-500 mb-3 leading-relaxed">백업 → 복사 → 서버에서 다시 읽어 확인한 뒤, 원래 위치 정리는 따로 확인합니다. 정리 전까지 원래 데이터는 그대로입니다.</p>
+            <div class="grid grid-cols-2 gap-2">
+              <button type="button" onclick="startMigration('records')" class="p-3 bg-gray-50 rounded-xl text-left font-bold text-xs text-slate-600 hover:bg-blue-50">응시 기록 옮기기</button>
+              <button type="button" onclick="startMigration('rounds')" class="p-3 bg-gray-50 rounded-xl text-left font-bold text-xs text-slate-600 hover:bg-blue-50">학습자료 옮기기</button>
+              <button type="button" onclick="startMigrationCleanup('records')" class="p-3 bg-gray-50 rounded-xl text-left font-bold text-xs text-slate-500 hover:bg-amber-50">옮긴 응시 기록 정리</button>
+              <button type="button" onclick="startMigrationCleanup('rounds')" class="p-3 bg-gray-50 rounded-xl text-left font-bold text-xs text-slate-500 hover:bg-amber-50">옮긴 학습자료 정리</button>
+            </div>
           </div>
           <input type="file" id="import-file-input" class="hidden" accept=".json" onchange="doImportDB(event)">
           <div id="legacy-data-section" class="hidden mt-4 pt-4 border-t border-gray-100">
@@ -919,18 +932,19 @@
   <script src="js/rubric-verify.js?v=20261216c"></script>
   <script src="js/study-core.js?v=20261222a"></script>
   <script src="js/storage-split.js?v=20261224a"></script>
-  <script src="js/study-idb.js?v=20261220a"></script>
+  <script src="js/study-idb.js?v=20261225a"></script>
   <script src="js/study-adapter.js?v=20261216f"></script>
   <script src="js/exam-session.js?v=20261218a"></script>
   <script src="js/account-guard.js?v=20261219b"></script>
-  <script src="js/attempt-store.js?v=20261224a"></script>
-  <script src="js/library-store.js?v=20261224a"></script>
-  <script src="js/app.js?v=20261224a"></script>
+  <script src="js/attempt-store.js?v=20261225a"></script>
+  <script src="js/library-store.js?v=20261225a"></script>
+  <script src="js/data-reset.js?v=20261226a"></script>
+  <script src="js/app.js?v=20261225a"></script>
   <script src="js/grading-pipeline.js?v=20261215f"></script>
   <script src="js/study-library.js?v=20261224a"></script>
   <script src="js/redpen-matcher.js?v=20261215g"></script>
   <script src="js/redpen.js?v=20261217a"></script>
 
-  <script type="module" src="js/firebase.js?v=20261221a"></script>
+  <script type="module" src="js/firebase.js?v=20261225a"></script>
 </body>
 </html>

@@ -338,6 +338,37 @@
     return remove(uid, "pdfs", materialId);
   }
 
+  /** 2F-2 이 기기 초기화: sessions 저장소의 지정한 행만 한 트랜잭션에서 지운다(전부 되거나 전부 안 된다). */
+  function removeSessions(uid, keys) {
+    var list = Array.isArray(keys) ? keys : [];
+    if (!list.length) return Promise.resolve(0);
+    return openDB(uid).then(function (db) {
+      return new Promise(function (resolve, reject) {
+        var transaction = db.transaction("sessions", "readwrite");
+        var store = transaction.objectStore("sessions");
+        list.forEach(function (k) { store.delete(k); });
+        transaction.oncomplete = function () { resolve(list.length); };
+        transaction.onerror = function () { reject(transaction.error || new Error("IndexedDB 삭제 실패")); };
+        transaction.onabort = function () { reject(transaction.error || new Error("IndexedDB 삭제 중단")); };
+      });
+    });
+  }
+
+  /** 2F-2 이 기기 초기화의 "원본 PDF도 삭제": 지정한 저장소를 한 트랜잭션에서 비운다. sessions는 받지 않는다(작업 행 보존). */
+  function clearStores(uid, names) {
+    var list = (Array.isArray(names) ? names : []).filter(function (n) { return n !== "sessions" && STORES.indexOf(n) >= 0; });
+    if (!list.length) return Promise.resolve(0);
+    return openDB(uid).then(function (db) {
+      return new Promise(function (resolve, reject) {
+        var transaction = db.transaction(list, "readwrite");
+        list.forEach(function (n) { transaction.objectStore(n).clear(); });
+        transaction.oncomplete = function () { resolve(list.length); };
+        transaction.onerror = function () { reject(transaction.error || new Error("IndexedDB 비우기 실패")); };
+        transaction.onabort = function () { reject(transaction.error || new Error("IndexedDB 비우기 중단")); };
+      });
+    });
+  }
+
   /** 브라우저 저장 공간 상태(가능하면) */
   function storageEstimate() {
     if (!root.navigator || !root.navigator.storage || !root.navigator.storage.estimate) {
@@ -380,6 +411,8 @@
     listSessions: listSessions,
     deleteMaterial: deleteMaterial,
     deleteOriginalOnly: deleteOriginalOnly,
+    removeSessions: removeSessions,
+    clearStores: clearStores,
     storageEstimate: storageEstimate,
   };
 

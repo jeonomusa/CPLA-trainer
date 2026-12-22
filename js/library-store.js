@@ -65,13 +65,19 @@
   }
   function stateOf(e) { return e.synced ? "synced" : e.conflict ? "conflict" : e.cloudBlocked ? "too_large" : "pending"; }
 
+  /** 2F-2: 행·문서의 초기화 세대. 없거나 0이면 0(세대 0 계정의 행·문서는 2F-1과 같은 모양이다). */
+  function genOf(v) { var g = v && v.gen; return Number.isSafeInteger(g) && g > 0 ? g : 0; }
+
   function toRow(e) {
-    return {
+    var row = {
       materialId: ROUND_PREFIX + e.key, v: 1, kind: "libround", key: e.key, matId: e.materialId, roundId: e.roundId,
       rev: e.rev, status: e.status, round: e.round, questions: e.questions, material: e.material, hash: e.hash,
       synced: !!e.synced, savedAt: e.savedAt, baseRev: e.baseRev == null ? null : e.baseRev, own: e.own || [],
       conflict: e.conflict || null, cloudBlocked: e.cloudBlocked || null,
     };
+    if (genOf(e)) row.gen = e.gen; // 만들어진(또는 받은) 세대. 이 모듈은 이 값을 바꾸지 않는다(2F-2 조건 3).
+    if (e.migrated) row.migrated = true; // 2F-2 선택형 이전으로 복사한 회차(원래 위치 정리 전)
+    return row;
   }
 
   /** 저장소 한 줄 → 회차. 형식이 틀리면 null(지우지 않고 무시한다). */
@@ -90,7 +96,9 @@
       own: Array.isArray(row.own) ? row.own.filter(function (k) { return typeof k === "string"; }) : [],
       conflict: row.conflict && typeof row.conflict === "object" ? row.conflict : null,
       cloudBlocked: typeof row.cloudBlocked === "string" ? row.cloudBlocked : null,
+      gen: genOf(row),
     };
+    if (row.migrated === true) e.migrated = true;
     if (!e.hash) e.hash = AG.fallbackHash(stableOf(e));
     return e;
   }
@@ -129,7 +137,17 @@
         baseOverride: new Map(), remoteSeq: 0,
         primed: false, createdFor: null, created: {}, conn: null, unwatch: null, flushing: null, again: false,
         remoteSeen: false, remoteFresh: false, // 이번 연결에서 색인을 받았는가, 마지막 색인이 서버 응답인가(2F-1 백업 완전성)
+        // 2F-2: 본문서의 초기화 세대·쓰기 차단, 서버 상태를 받았는가, 이 기기 초기화 진행 중, 세대로 거르기 전의 색인 문서
+        gen: 0, blocked: false, serverKnown: true, frozen: false, remoteDocs: [], remoteMeta: null,
       };
+    }
+    /** 이전 세대 회차(보류). 다른 기기의 초기화 뒤에도 지우지 않고 보관하며, 화면·전송·복원에서 뺀다. */
+    function held(e) { return !!e && e.rev >= 1 && genOf(e) < st.gen; }
+    // shortcut: 회차가 하나도 없는 분리 자료 행(libmat)에는 세대가 없어 다른 기기 초기화 뒤에도 보인다. 그런 자료가 실제로 남으면 자료 행에도 세대를 둔다.
+    function matHeld(id) {
+      var any = false, live = false;
+      st.rounds.forEach(function (e, k) { if (e.materialId === id && e.rev >= 1 && !st.legacyKeys.has(k)) { any = true; if (!held(e)) live = true; } });
+      return any && !live;
     }
     // 기기 저장소 쓰기는 한 줄로 세운다. 전송 결과 반영이 그 사이 저장된 새 판을 옛 판으로 덮지 않게 한다.
     var chain = Promise.resolve();
@@ -275,7 +293,7 @@
     function allRoundsDeleted(id) {
       var any = false, active = false;
       st.rounds.forEach(function (e, k) {
-        if (e.materialId !== id || e.rev < 1 || st.legacyKeys.has(k)) return;
+        if (e.materialId !== id || e.rev < 1 || st.legacyKeys.has(k) || held(e)) return;
         any = true;
         if (e.status === "active") active = true;
       });
@@ -287,8 +305,8 @@
       var out = { materials: [], rounds: [], questions: [] };
       var matIds = new Set();
       st.rounds.forEach(function (e, k) {
-        if (e.status !== "active" || !e.round) return;
-        if (st.legacyKeys.has(k)) { notice("shadowed", k, labelOf(e)); return; }
+        if (e.status !== "active" || !e.round || held(e)) return; // 보류 회차는 화면에 보이지 않는다(2F-2 P4)
+        if (st.legacyKeys.has(k)) { if (!e.migrated) notice("shadowed", k, labelOf(e)); return; } // 이전(복사) 중인 회차는 정리 전까지 기존 자료가 보인다(안내 없음)
         out.rounds.push(clone(e.round));
         e.questions.forEach(function (q) { out.questions.push(clone(q)); });
         if (e.material) matIds.add(e.materialId);
@@ -298,7 +316,7 @@
         if (st.legacyMats.has(id)) return;
         var row = st.mats.get(id);
         if (row && row.deleted) return;
-        if (allRoundsDeleted(id)) return; // 다른 기기가 모든 회차를 삭제 표시한 자료: 빈 자료 카드를 남기지 않는다
+        if (allRoundsDeleted(id) || matHeld(id)) return; // 다른 기기가 모든 회차를 삭제 표시한 자료·보류 회차만 남은 자료: 빈 자료 카드를 남기지 않는다
         var m = effMaterial(id);
         if (m) out.materials.push(clone(m));
       });
@@ -414,6 +432,7 @@
         own: (e.own || []).concat([versionKey(rev, h)]).slice(-OWN_KEEP),
         conflict: opt.conflict || e.conflict || null, // 서버가 이미 다른 내용으로 바뀐 회차는 고쳐도 여전히 충돌이다
         cloudBlocked: null, remoteSeq: e.remoteSeq || 0, _stable: s,
+        gen: e.rev >= 1 ? genOf(e) : st.gen, // 세대는 처음 만든 때의 값을 끝까지 지닌다
       };
       var plan = SPLIT.planRoundWrite({ uid: st.uid, key: k, materialId: e.materialId, roundId: e.roundId, rev: rev, hash: h, savedAt: t, content: content });
       if (!plan.ok) next.cloudBlocked = plan.reason;
@@ -619,12 +638,13 @@
       if (!plan.ok) { await mark(uid, ep, e, { cloudBlocked: plan.reason }); return; }
       var res;
       try {
-        res = await conn.commit(plan, { baseRev: e.baseRev, own: e.own });
+        res = await conn.commit(plan, { baseRev: e.baseRev, own: e.own, gen: genOf(e) });
       } catch (err) {
         if (ep === epoch) setStatus(e.key, "failed", errorCode(err));
         return;
       }
       var v = res && res.v;
+      if (v === "stale_gen") { if (ep === epoch) setStatus(e.key, "failed", "stale_gen"); return; } // 서버가 더 새 세대다. 본문서 수신이 이 회차를 보류로 바꾼다
       if (v === "write") await mark(uid, ep, e, { synced: true, baseRev: e.rev, own: [versionKey(e.rev, e.hash)] });
       else if (v === "already") await mark(uid, ep, e, { synced: true, rev: Math.max(e.rev, res.rev || 0), baseRev: Math.max(e.rev, res.rev || 0), own: [] });
       else if (v === "conflict") await mark(uid, ep, e, { conflict: { serverRev: res.rev == null ? null : res.rev, newer: !!res.newer, at: now() } });
@@ -632,8 +652,9 @@
     }
 
     /** 보낼 회차를 순서대로 보낸다. 충돌·용량 초과 회차는 다시 보내지 않는다. 연결이 없거나 쓰기가 꺼져 있으면 그대로 둔다. */
+    function sendable() { return !!st.conn && writeEnabled() && st.loaded && st.serverKnown && !st.blocked && !st.frozen; }
     function flush() {
-      if (!st.conn || !writeEnabled() || !st.loaded) return Promise.resolve();
+      if (!sendable()) return Promise.resolve();
       if (st.flushing) { st.again = true; return st.flushing.then(function () { return st.flushing; }); }
       var conn = st.conn, uid = st.uid, ep = epoch, mine = st;
       // 본문은 다음 틱에 시작한다(attempt-store와 같은 이유: 끝난 Promise가 st.flushing에 남지 않게).
@@ -642,12 +663,12 @@
           do {
             mine.again = false;
             var pending = [];
-            mine.rounds.forEach(function (e) { if (e.rev >= 1 && !e.synced && !e.conflict && !e.cloudBlocked) pending.push(e); });
+            mine.rounds.forEach(function (e) { if (e.rev >= 1 && !e.synced && !e.conflict && !e.cloudBlocked && !held(e)) pending.push(e); });
             pending.sort(function (a, b) { return a.savedAt - b.savedAt; });
             for (var i = 0; i < pending.length; i++) {
-              if (mine.conn !== conn || ep !== epoch || !conn.isCurrent()) return;
+              if (mine.conn !== conn || ep !== epoch || !conn.isCurrent() || !sendable()) return;
               var latest = mine.rounds.get(pending[i].key);
-              if (latest && latest.rev >= 1 && !latest.synced && !latest.conflict && !latest.cloudBlocked) await pushOne(conn, uid, ep, latest);
+              if (latest && latest.rev >= 1 && !latest.synced && !latest.conflict && !latest.cloudBlocked && !held(latest)) await pushOne(conn, uid, ep, latest);
             }
           } while (mine.again && mine.conn === conn && ep === epoch);
         } finally {
@@ -661,19 +682,22 @@
     /** 색인의 판이 이 기기 사본보다 새것일 때만 상세 문서 하나를 읽는다(요구 4.18). 이 기기의 미동기화 판(충돌 포함)은 덮지 않는다. */
     function fetchRound(s) {
       var k = s.roundKey, uid = st.uid, ep = epoch, conn = st.conn;
-      if (!conn || typeof conn.getRound !== "function" || st.fetching.has(k)) return Promise.resolve();
+      if (!conn || typeof conn.getRound !== "function" || st.fetching.has(k) || st.frozen) return Promise.resolve();
       st.fetching.add(k);
       var mine = st;
       return Promise.resolve(conn.getRound(k)).then(function (doc) {
-        if (ep !== epoch || !doc || doc.rev !== s.rev || doc.hash !== s.hash) return;
+        if (ep !== epoch || !doc || doc.rev !== s.rev || doc.hash !== s.hash || genOf(doc) < st.gen) return;
         return serial(async function () {
           var cur = st.rounds.get(k);
-          if (ep !== epoch || (cur && (!cur.synced || cur.rev >= doc.rev))) return;
+          // 보류(이전 세대) 사본은 동기화된 사본일 때만 새 세대 문서로 바꾼다. 보류된 미동기화 판은 덮지 않는다(보존).
+          var stale = cur && held(cur) && cur.synced;
+          if (ep !== epoch || st.frozen || (cur && !stale && (!cur.synced || cur.rev >= doc.rev || held(cur)))) return;
           var entry = {
             key: k, materialId: doc.materialId, roundId: doc.roundId, rev: doc.rev, status: doc.status,
             round: doc.content.round, questions: doc.content.questions, material: doc.content.material, hash: doc.hash,
             synced: true, savedAt: now(), baseRev: doc.rev, own: [], conflict: null, cloudBlocked: null,
             remoteSeq: ++st.remoteSeq, // 다른 기기 판을 받은 표지(열려 있는 편집 화면의 기준과 비교한다)
+            gen: genOf(doc),
           };
           st.rounds.set(k, entry);
           st.status.set(k, "synced");
@@ -685,30 +709,44 @@
     }
 
     function reconcile() {
-      if (!st.loaded || st.loadError) return;
+      if (!st.loaded || st.loadError || st.frozen) return;
       st.remote.forEach(function (s, k) {
         var e = st.rounds.get(k);
-        if (!e || e.rev < 1) { if (s.status === "active") fetchRound(s); return; }
-        if (e.synced && e.rev < s.rev) fetchRound(s);
+        if (!e || e.rev < 1 || (held(e) && e.synced)) { if (s.status === "active") fetchRound(s); return; }
+        if (e.synced && !held(e) && e.rev < s.rev) fetchRound(s);
       });
     }
 
     /** firebase.js가 로그인 계정의 Firestore 연결을 넘긴다. 열린 범위의 uid와 다르면 받지 않는다. */
+    /** 받은 색인 문서 중 현재 세대 것만 목록으로 쓴다(이전 세대 문서는 삭제가 끝나기 전에도 없는 것으로 본다). */
+    function applyRemote() {
+      var meta = st.remoteMeta;
+      var r = SPLIT.readLibraryIndexDocs(st.remoteDocs.filter(function (doc) { return genOf(doc) >= st.gen; }));
+      var m = new Map();
+      r.items.forEach(function (s) { m.set(s.roundKey, s); });
+      st.remote = m;
+      st.remoteFresh = !(meta && meta.fromCache) && !r.newer; // 읽지 못한 새 형식 문서가 있으면 목록을 다 확인한 것이 아니다
+      return r;
+    }
+
+    /**
+     * firebase.js가 로그인 계정의 Firestore 연결을 넘긴다. 열린 범위의 uid와 다르면 받지 않는다.
+     * adapter.awaitServerState가 참이면 본문서의 세대·차단 상태(setServerState)를 받기 전에는 보내지 않는다(2F-2).
+     */
     function connect(adapter) {
       if (!adapter || !st.uid || adapter.uid !== st.uid) return false;
       stopWatch();
       st.conn = adapter;
       st.remoteSeen = false; st.remoteFresh = false;
+      st.serverKnown = !adapter.awaitServerState;
       var ep = epoch;
       if (readEnabled() && typeof adapter.watchIndex === "function") {
         st.unwatch = adapter.watchIndex(function (docs, meta) {
           if (ep !== epoch || st.conn !== adapter) return;
-          var r = SPLIT.readLibraryIndexDocs(docs);
-          var m = new Map();
-          r.items.forEach(function (s) { m.set(s.roundKey, s); });
-          st.remote = m;
+          st.remoteDocs = Array.isArray(docs) ? docs : [];
+          st.remoteMeta = meta || null;
+          var r = applyRemote();
           st.remoteSeen = true;
-          st.remoteFresh = !(meta && meta.fromCache) && !r.newer; // 읽지 못한 새 형식 문서가 있으면 목록을 다 확인한 것이 아니다
           if (r.newer) notice("newer_version");
           st.loading.then(function () { if (ep === epoch) reconcile(); });
         }, function (err) { if (d.warn) d.warn("학습자료 색인 수신 오류:", errorCode(err)); });
@@ -716,6 +754,22 @@
       st.loading.then(function () { if (ep === epoch) flush(); });
       return true;
     }
+
+    /**
+     * 2F-2: 본문서 서버 응답에서 읽은 초기화 세대와 쓰기 차단(잠금·삭제 진행). 세대가 오르면 이전 세대 회차는 보류된다(지우지 않고 보내지 않는다).
+     * 세대를 이 기기 행에 다시 쓰지 않는다. 차단이 풀리면 현재 세대 회차만 보낸다.
+     */
+    function setServerState(s) {
+      var o = s || {};
+      var g = Number.isSafeInteger(o.gen) && o.gen > 0 ? o.gen : 0;
+      var genChanged = g !== st.gen;
+      st.gen = g; st.blocked = !!o.blocked; st.serverKnown = true;
+      if (genChanged) { applyRemote(); changed("generation"); var ep = epoch; st.loading.then(function () { if (ep === epoch) reconcile(); }); }
+      flush();
+    }
+    /** 이 기기가 초기화를 진행하는 동안 보내기와 서버 문서 사본 저장을 멈춘다. */
+    function setFrozen(on) { st.frozen = !!on; if (!st.frozen) { reconcile(); flush(); } }
+    function heldEntries() { var out = []; st.rounds.forEach(function (e, k) { if (held(e)) out.push({ key: k, gen: genOf(e), unsynced: !e.synced }); }); return out; }
 
     function disconnect() { stopWatch(); st.conn = null; st.remoteSeen = false; st.remoteFresh = false; }
 
@@ -734,7 +788,9 @@
     }
 
     function backupItem(e, sync) {
-      return { roundKey: e.key, materialId: e.materialId, roundId: e.roundId, rev: e.rev, hash: e.hash, status: e.status, round: e.round, questions: e.questions, material: e.material, sync: sync || (st.unsaved.has(e.key) ? "device_failed" : stateOf(e)) };
+      var x = { roundKey: e.key, materialId: e.materialId, roundId: e.roundId, rev: e.rev, hash: e.hash, status: e.status, round: e.round, questions: e.questions, material: e.material, sync: sync || (st.unsaved.has(e.key) ? "device_failed" : stateOf(e)) };
+      if (genOf(e)) x.gen = e.gen; // 2F-2: 만들어진 세대(복구 판단은 쓰지 않는 참고 값)
+      return x;
     }
     function docItem(doc) {
       return { roundKey: doc.roundKey, materialId: doc.materialId, roundId: doc.roundId, rev: doc.rev, hash: doc.hash, status: doc.status, round: doc.content.round, questions: doc.content.questions, material: doc.content.material, sync: "synced" };
@@ -779,7 +835,7 @@
           try { doc = await conn.getRound(k); } catch (err) { miss(k, "fetch_failed"); return; }
           if (ep !== epoch) return;
           if (!doc) { miss(k, s ? "no_detail" : "fetch_failed"); return; } // 색인에는 있는데 상세 문서가 없다
-          if (s && (doc.rev !== s.rev || doc.hash !== s.hash)) { miss(k, "mismatch"); return; }
+          if ((s && (doc.rev !== s.rev || doc.hash !== s.hash)) || genOf(doc) < mine.gen) { miss(k, "mismatch"); return; }
           server[k] = doc;
         });
         if (ep !== epoch) return null;
@@ -803,6 +859,8 @@
     /** 복구 판단용 지금 회차. 이 기기 사본이 최신이면 그 값, 클라우드 색인에만 있으면 서버 문서 하나를 읽는다. 반환: Promise<{ exists, verified, content?, hash? }> */
     function lookup(key) {
       var e = st.rounds.get(key), s = st.remote.get(key), ep = epoch, conn = st.conn;
+      // 2F-2: 보류(이전 세대) 회차는 현재 클라우드에 없는 것으로 본다. 다시 올릴지는 복구 화면이 따로 묻는다(held 표시).
+      if (held(e) && !s) return Promise.resolve({ exists: false, verified: cloudChecked(), held: true, content: contentOf(e), hash: e.hash });
       if (e && e.rev >= 1 && (!s || !e.synced || e.rev > s.rev || (e.rev === s.rev && e.hash === s.hash))) return Promise.resolve({ exists: true, verified: true, content: contentOf(e), hash: e.hash });
       if (!s) return Promise.resolve({ exists: !!(e && e.rev === 0), verified: !(e && e.rev === 0) && cloudChecked() });
       if (!conn || typeof conn.getRound !== "function") return Promise.resolve({ exists: true, verified: false });
@@ -847,23 +905,29 @@
      * 같은 키가 이미 있으면 건드리지 않는다. 올리는 사이 서버에 같은 키가 생겼으면 기존 판단 규칙이 충돌로 보존한다.
      * 반환: Promise<{ added:[key], skipped:[key], failed:[key] }>
      */
-    function importRounds(items) {
+    function importRounds(items, opts) {
       var ep = epoch, mine = st;
       var list = arr(items);
+      var replaceHeld = !!(opts && opts.replaceHeld); // 2F-2: 사용자가 따로 승인한 "이전 세대 데이터 다시 올리기"
+      var migrate = !!(opts && opts.migrate);         // 2F-2 선택형 이전: 기존 구조 회차를 같은 키로 복사한다(원본은 그대로)
       var res = { added: [], skipped: [], failed: [] };
       if (!usable()) { list.forEach(function (x) { res.failed.push(x.roundKey); }); return Promise.resolve(res); }
       return list.reduce(function (p, x) {
         return p.then(function () {
           var k = x.roundKey;
           if (ep !== epoch) { res.failed.push(k); return; }
-          if (mine.rounds.has(k) || mine.remote.has(k) || mine.legacyKeys.has(k)) { res.skipped.push(k); return; }
           var content = { status: x.status, round: clone(x.round), questions: clone(x.questions), material: x.material ? clone(x.material) : null };
           var s = stable(content);
+          var cur = mine.rounds.get(k);
+          // 보류 회차는 내용이 파일과 같을 때만 현재 세대의 새 회차로 바꾼다. 다르면 보류 회차를 그대로 둔다(덮지 않음).
+          var reup = replaceHeld && held(cur) && !mine.remote.has(k) && stableOf(cur) === s;
+          if (!reup && (mine.rounds.has(k) || mine.remote.has(k) || (mine.legacyKeys.has(k) && !migrate))) { res.skipped.push(k); return; }
           var t = now();
           var entry = {
             key: k, materialId: x.materialId, roundId: x.roundId, rev: x.rev, status: content.status, round: content.round, questions: content.questions, material: content.material,
-            hash: AG.fallbackHash(s), synced: false, savedAt: t, baseRev: null, own: [], conflict: null, cloudBlocked: null, remoteSeq: 0, _stable: s,
+            hash: AG.fallbackHash(s), synced: false, savedAt: t, baseRev: null, own: [], conflict: null, cloudBlocked: null, remoteSeq: 0, _stable: s, gen: mine.gen,
           };
+          if (migrate && mine.legacyKeys.has(k)) entry.migrated = true;
           var plan = SPLIT.planRoundWrite({ uid: mine.uid, key: k, materialId: x.materialId, roundId: x.roundId, rev: x.rev, hash: entry.hash, savedAt: t, content: content });
           if (!plan.ok) entry.cloudBlocked = plan.reason;
           mine.rounds.set(k, entry);
@@ -914,14 +978,14 @@
         if (title && !by[mid].title) by[mid].title = String(title);
       };
       st.rounds.forEach(function (e, k) {
-        if (e.rev < 1 || st.legacyKeys.has(k)) return;
+        if (e.rev < 1 || st.legacyKeys.has(k) || held(e)) return; // 보류 회차는 복원 대상이 아니다
         if (e.status === "active") active[e.materialId] = true;
         else add(e.materialId, k, (e.material && (e.material.title || e.material.fileName)) || "");
       });
       st.remote.forEach(function (s, k) {
         if (st.legacyKeys.has(k)) return;
         var e = st.rounds.get(k);
-        var local = e && e.rev >= 1 ? e.status : null;
+        var local = e && e.rev >= 1 && !held(e) ? e.status : null;
         if (s.status === "active" && local !== "deleted") active[s.materialId] = true;
         if (s.status === "deleted" && local !== "active") add(s.materialId, k, s.summary && s.summary.materialTitle);
       });
@@ -951,7 +1015,8 @@
         return p.then(async function () {
           if (ep !== epoch) { failed.push(k); return; }
           var e = mine.rounds.get(k), s = mine.remote.get(k);
-          if (!e || e.rev < 1 || (e.synced && s && (e.rev < s.rev || (e.rev === s.rev && e.hash !== s.hash)))) {
+          if (held(e) && !(e.synced && s)) { failed.push(k); return; } // 보류된 미동기화 회차는 복원하지 않는다(보존, 다시 올리지 않음)
+          if (!e || e.rev < 1 || held(e) || (e.synced && s && (e.rev < s.rev || (e.rev === s.rev && e.hash !== s.hash)))) {
             var doc = null;
             try { doc = s && conn && typeof conn.getRound === "function" ? await conn.getRound(k) : null; } catch (err) { doc = null; }
             if (ep !== epoch) { failed.push(k); return; }
@@ -990,8 +1055,21 @@
     }
     function activeCount() {
       var n = 0;
-      st.rounds.forEach(function (e, k) { if (e.status === "active" && e.round && isSplitKey(k)) n++; });
+      st.rounds.forEach(function (e, k) { if (e.status === "active" && e.round && isSplitKey(k) && !held(e)) n++; });
       return n;
+    }
+    /**
+     * 2F-2 선택형 이전 정리 뒤: 원래 위치(본문서)에서 뺀 회차 키를 기존 구조 키 목록에서 뺀다.
+     * 그래야 같은 키로 복사한 새 구조 회차가 화면에 보인다(정리 전에는 기존 자료가 우선이라 숨겨져 있다).
+     */
+    function releaseLegacy(keys) {
+      arr(keys).forEach(function (k) { st.legacyKeys.delete(k); });
+      changed("migrate");
+    }
+    /** 2F-2 선택형 이전 검증용: 이 기기 사본의 동기화 상태. 동기화 확인 전이면 synced:false. */
+    function entryState(key) {
+      var e = st.rounds.get(key);
+      return e && e.rev >= 1 ? { synced: !!e.synced, rev: e.rev, hash: e.hash, conflict: !!e.conflict, blocked: e.cloudBlocked || null } : null;
     }
     /** 화면 표시용. 분리 회차가 아니면 null. */
     function statusOf(materialId, roundId) {
@@ -1063,6 +1141,12 @@
       flush: flush,
       connect: connect,
       disconnect: disconnect,
+      setServerState: setServerState,
+      setFrozen: setFrozen,
+      heldEntries: heldEntries,
+      generation: function () { return st.gen; },
+      releaseLegacy: releaseLegacy,
+      entryState: entryState,
       pendingCount: pendingCount,
       activeCount: activeCount,
       statusOf: statusOf,
@@ -1095,6 +1179,7 @@
     var uid = SPLIT.safeUid(o && o.uid);
     return {
       uid: uid,
+      awaitServerState: !!(o && o.awaitServerState),
       isCurrent: function () { return !!uid && o.isCurrent(); },
       commit: function (plan, meta) {
         if (!uid || plan.roundPath !== SPLIT.roundPath(uid, plan.key) || plan.indexPath !== SPLIT.libraryIndexPath(uid, plan.key)) {
@@ -1102,6 +1187,10 @@
         }
         var m = meta || {};
         var own = Array.isArray(m.own) ? m.own : [];
+        // 2F-2: 회차가 만들어진 세대를 상세·색인에 함께 싣는다(0이면 싣지 않는다 = 2F-1과 같은 문서). 규칙이 현재 세대·짝 세대를 검사한다.
+        var gen = genOf(m);
+        var roundDoc = gen ? Object.assign({}, plan.roundDoc, { gen: gen }) : plan.roundDoc;
+        var indexDoc = gen ? Object.assign({}, plan.indexDoc, { gen: gen }) : plan.indexDoc;
         return o.runTransaction(async function (tx) {
           var iref = o.ref(plan.indexPath);
           var rref = o.ref(plan.roundPath);
@@ -1110,8 +1199,11 @@
           if (isnap.exists()) {
             var data = isnap.data();
             if (SPLIT.isNewerLibraryDoc(data)) return { v: "conflict", rev: Number(data.rev) || null, newer: true };
-            server = SPLIT.readLibraryIndexDoc(data);
-            if (!server) throw new Error("server_unreadable"); // 읽을 수 없는 서버 문서는 덮지 않는다
+            if (genOf(data) > gen) return { v: "stale_gen" }; // 서버가 이 회차보다 새 세대다. 쓰지 않는다
+            if (genOf(data) === gen) {
+              server = SPLIT.readLibraryIndexDoc(data);
+              if (!server) throw new Error("server_unreadable"); // 읽을 수 없는 서버 문서는 덮지 않는다
+            } // 이전 세대 문서(초기화 뒤 남은 것)는 없는 것으로 보고 대체한다
           }
           var decision = SPLIT.decideRoundWrite({
             serverRev: server ? server.rev : null,
@@ -1121,13 +1213,18 @@
             serverIsOwn: !!server && own.indexOf(versionKey(server.rev, server.hash)) >= 0,
           });
           if (decision !== "write") return { v: decision, rev: server.rev };
-          tx.set(rref, plan.roundDoc);
-          tx.set(iref, plan.indexDoc);
+          tx.set(rref, roundDoc);
+          tx.set(iref, indexDoc);
           return { v: "write" };
         });
       },
       getRound: function (key) {
-        return o.getDoc(o.ref(SPLIT.roundPath(uid, key))).then(function (s) { return s.exists() ? SPLIT.readRoundDoc(s.data()) : null; });
+        return o.getDoc(o.ref(SPLIT.roundPath(uid, key))).then(function (s) {
+          if (!s.exists()) return null;
+          var raw = s.data(), doc = SPLIT.readRoundDoc(raw);
+          if (doc && genOf(raw)) doc.gen = raw.gen;
+          return doc;
+        });
       },
       watchIndex: function (next, error) {
         return o.onSnapshot(o.coll(SPLIT.libraryIndexCollectionPath(uid)), function (qs) {

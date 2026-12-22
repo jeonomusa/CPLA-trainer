@@ -1224,7 +1224,8 @@ test("연결부 고정(8.7에서 실기 검증): firebase.js는 구키·setDoc·
   assert.doesNotMatch(fb, /nomusa_db_v4/, "구키를 읽거나 쓰지 않는다");
   assert.doesNotMatch(fb, /\bsetDoc\b/, "서버 기준값 비교 없는 쓰기가 남아 있다");
   assert.doesNotMatch(fb, /\.setAppDB\(/, "범위 교체·수신 반영에 얕은 병합을 쓰지 않는다");
-  for (const needle of ["runTransaction(", "includeMetadataChanges: true", "mergeFields: ['db']", "AG.decideFirstSync(", "AG.decideRemoteChange(", "AG.decideUploadWrite(",
+  // 2F-2(승인된 설계): 본문서 쓰기는 db와 함께 초기화 세대(dbGen)·서버 시각 표지(dbAt)를 쓴다. 여전히 그 밖의 최상위 필드는 건드리지 않는다.
+  for (const needle of ["runTransaction(", "includeMetadataChanges: true", "mergeFields: ['db', 'dbGen', 'dbAt']", "AG.decideFirstSync(", "AG.decideRemoteChange(", "AG.decideUploadWrite(",
     "AG.canUpload(", "AG.hasUnsynced(", "AG.isCurrent(", "AG.makeToken(", "s.fromCache === false && s.hasPendingWrites === false", "window.switchAppScope(", "window.markAuthUnavailable("]) {
     assert.ok(fb.includes(needle), "firebase.js에 없음: " + needle);
   }
@@ -1387,6 +1388,8 @@ function makeFirebaseHarness(opts = {}) {
     signInWithPopup: () => Promise.resolve(), signOut: () => { h.signedOut++; return Promise.resolve(); },
     onAuthStateChanged: (_a, cb) => { h.authCb = cb; },
     doc: (_fs, col, uid) => ({ path: col + "/" + uid }),
+    // 2F-2: 본문서 쓰기가 서버 시각 표지(dbAt)를 함께 쓴다. 가짜 Firestore에도 같은 이름의 함수를 둔다(값은 쓰지 않는다).
+    serverTimestamp: () => ({ __serverTimestamp: true }),
     onSnapshot: (_ref, _o, next) => { h.snapCb = next; return () => { h.snapCb = null; }; },
     runTransaction: async (_fs, fn) => {
       h.txCount++;
@@ -2266,10 +2269,11 @@ test("index.html(환경 분기): 환경 배지는 기본 숨김이며 헤더 안
   const hdr = html.slice(html.indexOf("<header"), html.indexOf("</header>"));
   assert.ok(hdr.includes('id="env-badge"'), "모든 화면에 공통인 헤더 안");
   // 2D(기록 분리)에서 firebase.js를 20261220a, app.js를 20261220b(충돌 보완)로, 2E(학습자료 분리)에서 둘 다 20261221a로 올렸다.
-  assert.match(html, /js\/account-guard\.js\?v=20261219b/); assert.match(html, /js\/firebase\.js\?v=20261221a/);
-  assert.ok(!/js\/(account-guard|firebase)\.js\?v=20261218/.test(html) && !/js\/firebase\.js\?v=(20261219a|20261220a)/.test(html), "이전 캐시 버전이 남지 않음");
+  // 2F-2(초기화 세대·잠금)에서 firebase.js·app.js를 20261225a로 올렸다.
+  assert.match(html, /js\/account-guard\.js\?v=20261219b/); assert.match(html, /js\/firebase\.js\?v=20261225a/);
+  assert.ok(!/js\/(account-guard|firebase)\.js\?v=20261218/.test(html) && !/js\/firebase\.js\?v=(20261219a|20261220a|20261221a)/.test(html), "이전 캐시 버전이 남지 않음");
   // 2E 보완(동시 수정 보호)에서 app.js를 20261222a로, 2F-1(백업·복구·삭제 자료 복원)에서 20261224a로 올렸다.
-  assert.match(html, /js\/app\.js\?v=20261224a/); assert.ok(!/js\/app\.js\?v=(2026121(8c|9a)|20261220a|20261220b|20261221a|20261222a)/.test(html), "app.js 이전 캐시 버전이 남지 않음");
+  assert.match(html, /js\/app\.js\?v=20261225a/); assert.ok(!/js\/app\.js\?v=(2026121(8c|9a)|20261220a|20261220b|20261221a|20261222a|20261224a)/.test(html), "app.js 이전 캐시 버전이 남지 않음");
 });
 
 // ───────────────────────── 충돌 해결 뒤 화면 갱신(실기 QA M5) ─────────────────────────

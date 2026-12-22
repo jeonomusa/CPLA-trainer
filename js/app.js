@@ -68,6 +68,7 @@
     let authGuard = AG.makeGuard();    // 인증 세대. 계정이 바뀔 때마다(같은 uid 재로그인 포함) 증가한다.
     let scopeGeneration = NaN;         // 메모리 DB를 불러온 때의 인증 세대
     let dbRev = 0;                     // 메모리 DB가 바뀔 때마다 증가(해시 계산 중 변경 감지용)
+    let resetFrozen = false;           // 2F-2 초기화 진행 중: saveDB가 쓰지 않는다(지운 키를 다시 만들지 않게, 백업 뒤 변경이 끼어들지 않게)
     const authWaitStartedAt = Date.now();
 
     /** 인증 확인 중 화면. 이 동안은 클릭이 막혀 저장·수정이 일어나지 않는다. */
@@ -245,6 +246,7 @@
     /** 저장 성공 여부를 반환한다(2B §2.1). 기존 호출부는 반환값을 무시해도 동작이 같다. 항상 메모리 DB가 속한 범위의 키에 쓴다(계약 C3). */
     function saveDB() {
       if (!appScopeReady || scopeSwitching || appScope == null) { console.warn('saveDB: 범위가 열리지 않았거나 전환 중이라 저장하지 않았습니다.'); return false; }
+      if (resetFrozen) { showMsg('초기화를 진행하는 동안에는 저장하지 않습니다. 초기화를 마치거나 취소한 뒤 다시 시도해 주세요.'); return false; } // 2F-2
       if (LIBRARY) LIBRARY.capture(db); // 2E: 분리 자료의 변경은 이 계정의 기기 저장소 → 회차 문서로 간다(본문서로 가지 않는다). localStorage 실패와 무관하다.
       try { localStorage.setItem(AG.dbKey(appScope), JSON.stringify(getAppDB())); } catch(e) {
         // 저장 실패(용량 초과 등)를 조용히 넘기면 사용자가 데이터를 잃은 줄 모른다.
@@ -5472,6 +5474,14 @@
       });
       const plan = SPLIT.planImport({ prepared: prep, hash: fileHashOf, lookup, materialsByHash: byHash, account: !!targetUid });
       if (!plan.ok) { showMsg(IMPORT_REJECT.bad_format); return; }
+      // 2F-2: 다른 기기의 초기화로 보류된(이전 세대) 항목은 자동으로 다시 올리지 않는다. 따로 승인한 경우에만 현재 세대의 새 항목으로 올린다.
+      const isHeld = (m, k) => !!(m[String(k)] && m[String(k)].held);
+      plan.heldAdd = { attempts: plan.add.attempts.filter((x) => isHeld(lookup.attempts, x.id)), rounds: plan.add.rounds.filter((x) => isHeld(lookup.rounds, x.roundKey)) };
+      plan.add.attempts = plan.add.attempts.filter((x) => !isHeld(lookup.attempts, x.id));
+      plan.add.rounds = plan.add.rounds.filter((x) => !isHeld(lookup.rounds, x.roundKey));
+      const heldN = plan.heldAdd.attempts.length + plan.heldAdd.rounds.length;
+      plan.heldApproved = heldN ? await ask(`이 파일에는 다른 기기에서 클라우드를 초기화하기 전의(이전 세대) 데이터 ${heldN}개가 있습니다. 이 기기에는 보관만 되어 있고 클라우드에는 없습니다.<br>지금 클라우드에 <b>새로 올릴까요?</b><br>올리지 않으면 그 항목은 지금처럼 이 기기에 보관만 됩니다(나머지 복구는 그대로 진행할 수 있습니다).`, { okLabel: '새로 올리기', cancelLabel: '올리지 않음' }) : false;
+      if (stale()) { showMsg('계정이 바뀌어 복구하지 않았습니다. 다시 시도해 주세요.'); return; }
       const addN = plan.add.attempts.length + plan.add.rounds.length + plan.add.materials.length;
       const moved = prep.fromMain.attempts.length + prep.fromMain.rounds.length;
       const ok = await ask(`백업 데이터를 복구하시겠습니까?<br>대상: <b>${escapeHtml(scopeLabel())}</b><br>(이 대상의 현재 데이터는 덮어씌워집니다)` + (targetUid ? '<br>복구한 데이터는 동기화 규칙에 따라 이 계정의 클라우드에도 올라갑니다.' : '') +
@@ -5503,6 +5513,10 @@
         if (LIBRARY && plan.add.materials.length) tally(await LIBRARY.importMaterials(plan.add.materials));
         if (LIBRARY && plan.add.rounds.length) tally(await LIBRARY.importRounds(plan.add.rounds));
         if (ATTEMPTS && plan.add.attempts.length) tally(await ATTEMPTS.importRecords(plan.add.attempts));
+        if (plan.heldApproved && plan.heldAdd) { // 2F-2: 따로 승인한 이전 세대 항목만. 보관 중인 내용과 다르면 바꾸지 않는다(건너뜀으로 센다)
+          if (LIBRARY && plan.heldAdd.rounds.length) tally(await LIBRARY.importRounds(plan.heldAdd.rounds, { replaceHeld: true }));
+          if (ATTEMPTS && plan.heldAdd.attempts.length) tally(await ATTEMPTS.importRecords(plan.heldAdd.attempts, { replaceHeld: true }));
+        }
         if (plan.copies.length) r.copies = await saveBackupCopies(targetUid, plan.copies);
       }
       if (targetGeneration === authGuard.generation) renderDashboard();
@@ -5531,6 +5545,202 @@
       });
     }
     
+    /* ===== 2F-2 초기화·선택형 이전(js/data-reset.js) =====
+       설정 화면의 [이 기기 데이터 초기화]·[클라우드 포함 전체 초기화]·[기존 데이터 옮기기]가 여기로 온다. 위의 resetDB는 2F-1까지의 동작으로 남아 있고 화면에서 부르지 않는다.
+       판단·순서·서버 쓰기는 data-reset.js, 여기서는 지금 상태 제공·확인창·파일 저장 확인·화면 표시만 한다. */
+    const DR = window.CPLADataReset || null;
+    const askConfirm = (msg, opts) => new Promise((resolve) => {
+      let done = false;
+      customConfirm(msg, () => { done = true; resolve(true); }, opts);
+      const cancel = document.getElementById('confirm-cancel');
+      if (cancel) { const prev = cancel.onclick; cancel.onclick = () => { if (prev) prev(); if (!done) resolve(false); }; }
+    });
+    /** 파일을 내려받게 하고 [저장했습니다]를 눌렀을 때만 true. 다운로드를 시작하지 못했거나 [취소]면 false. */
+    const saveFileConfirmed = (file, prefix, message) => new Promise((resolve) => {
+      let done = false;
+      const started = confirmBackupSaved(() => downloadBackupFile(file, prefix), () => { done = true; resolve(true); }, message);
+      if (!started) { resolve(false); return; }
+      const cancel = document.getElementById('confirm-cancel');
+      if (cancel) { const prev = cancel.onclick; cancel.onclick = () => { if (prev) prev(); if (!done) resolve(false); }; }
+    });
+    async function resetLocalState() {
+      const st = window.CPLACloudStatus ? window.CPLACloudStatus.state : 'local_only';
+      let session = null;
+      try { session = examSession || JSON.parse(localStorage.getItem(EXAM_SESSION.draftKey(appScopeUid || null)) || 'null'); } catch (e) { session = null; }
+      const copies = appScopeUid ? await listBackupCopies(appScopeUid) : { attempts: [], rounds: [], materials: [] };
+      return {
+        scope: appScopeUid ? 'account' : 'local', online: typeof navigator === 'undefined' || navigator.onLine !== false,
+        examActive: !!session && !session.pendingResult, pendingResult: !!pendingExamSave || !!(session && session.pendingResult), pendingResultExported: false,
+        unsyncedMain: st === 'pending' || st === 'failed' || st === 'too_large', conflictMain: st === 'conflict',
+        attemptsPending: ATTEMPTS ? ATTEMPTS.pendingCount() : 0, libraryPending: LIBRARY ? LIBRARY.pendingCount() : 0,
+        copies: copies.attempts.length + copies.rounds.length + copies.materials.length,
+        held: (ATTEMPTS ? ATTEMPTS.heldEntries().length : 0) + (LIBRARY ? LIBRARY.heldEntries().length : 0),
+      };
+    }
+    function resetCountsText(c) {
+      return `본문 1, 응시 기록 ${c.attempts}건, 월별 기록 목록 ${c.attemptIndex}개, 학습자료 회차 ${c.rounds}개(색인 ${c.libraryIndex}개)` + (c.localOnly ? `, 이 기기에만 있던 항목 ${c.localOnly}개(백업 파일에 담김)` : '');
+    }
+    const RESET = DR ? DR.create({
+      uid: () => appScopeUid || null,
+      token: () => AG.makeToken(authGuard),
+      isCurrent: (t) => AG.isCurrent(t, authGuard),
+      env: () => { const e = window.CPLAFirebaseEnv; return e && !e.blocked ? e.env : null; },
+      newId: () => 'r' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8),
+      serverMain: () => (typeof window.CPLAServerMain === 'function' ? window.CPLAServerMain() : null),
+      stores: [ATTEMPTS, LIBRARY].filter(Boolean),
+      idb: {
+        list: (uid) => window.CPLAStudyStore.listSessions(uid),
+        remove: (uid, keys) => window.CPLAStudyStore.removeSessions(uid, keys),
+        clearStores: (uid, names) => window.CPLAStudyStore.clearStores(uid, names),
+        put: (uid, row) => window.CPLAStudyStore.saveSession(uid, row),
+      },
+      app: {
+        freeze: (on) => { resetFrozen = !!on; },
+        localState: resetLocalState,
+        stamp: () => dbRev + '|' + (ATTEMPTS ? ATTEMPTS.backupStamp() : '') + '|' + (LIBRARY ? LIBRARY.backupStamp() : ''),
+        buildFullBackup: () => buildFullBackup(),
+        saveFile: saveFileConfirmed,
+        ask: askConfirm,
+        getMain: () => getAppDB(),
+        defaultDb: () => DEFAULT_DB(),
+        clearLocalKeys: (uid) => {
+          appScopeReady = false; // 새로고침 전에 저장이 끼어들어 지운 키를 다시 만들지 않게 한다
+          const keys = [AG.dbKey(appScope), EXAM_SESSION.draftKey(uid || null)];
+          if (uid) keys.push(AG.syncKey(uid));
+          keys.forEach((k) => { localStorage.removeItem(k); });
+        },
+        reload: () => location.reload(),
+        localResetSummary: (s) => `이 기기의 학습 데이터를 지웁니다.<br>대상: <b>${escapeHtml(scopeLabel())}</b><br>지우는 저장 항목 ${s.removeRows}개와 이 범위의 앱 데이터·임시 답안.` +
+          (s.keepPdf ? '<br>원본 PDF·추출 텍스트·이미지·검토 초안은 남깁니다.' : '<br><b>원본 PDF·추출 텍스트·이미지·검토 초안도 지웁니다.</b> 백업에 들어 있지 않으므로 같은 PDF를 다시 첨부해야 합니다.') +
+          (appScopeUid ? '<br>클라우드 데이터는 지우지 않습니다. 다시 불러올 때 클라우드의 데이터가 이 기기로 돌아옵니다.' : '') +
+          '<br>이전 버전에서 저장한 데이터와 다른 계정의 데이터는 지우지 않습니다.<br><b>이 작업은 되돌릴 수 없습니다.</b>',
+        cloudResetSummary: (s) => (s.adopted ? '다른 기기에서 시작한 클라우드 초기화의 남은 항목을 지웁니다. 끝나면 이 기기의 데이터도 정리합니다(방금 저장한 백업 파일에 담겨 있습니다).' : '<b>클라우드 데이터를 포함해 이 계정의 학습 데이터를 모두 지웁니다.</b>') +
+          `<br>대상: <b>${escapeHtml(scopeLabel())}</b><br>지울 클라우드 항목: ${resetCountsText(s.counts)}.` +
+          (s.lockUntil ? `<br>백업 준비 잠금은 ${new Date(s.lockUntil).toLocaleTimeString()}까지 유효합니다(기기 시계 기준).` : '') +
+          (s.keepPdf ? '<br>이 기기의 원본 PDF·추출 텍스트는 남깁니다.' : '<br><b>이 기기의 원본 PDF·추출 텍스트도 지웁니다.</b>') +
+          '<br>다른 기기에서 아직 올라오지 않은 변경은 이 백업에 들어 있지 않습니다. 그 데이터는 그 기기에 보존됩니다.' +
+          '<br><br><b>[클라우드 삭제 시작]을 누르면 취소할 수 없습니다.</b> 되돌리려면 방금 저장한 백업 파일로 복구해야 합니다.',
+        migrateCleanupSummary: (s) => `옮긴 ${s.kind === 'records' ? '응시 기록' : '학습자료 회차'} ${s.count}개를 원래 위치(기존 저장 구조)에서 뺍니다.` +
+          '<br>새 저장 구조에서 서버 내용과 다시 비교해 같은 것만 뺍니다.' + (s.kept ? `<br>확인되지 않은 ${s.kept}개는 원래 위치에 그대로 둡니다.` : '') +
+          `<br>정리 뒤에는 이전 버전 앱(${s.kind === 'records' ? '2D 이전' : '2E 이전'})에서 이 항목이 보이지 않습니다.`,
+      },
+      migrate: {
+        knownIds: () => (ATTEMPTS ? ATTEMPTS.entries().map((x) => x.record.id).concat(ATTEMPTS.summaries().map((s) => s.id)) : []),
+        knownKeys: () => (LIBRARY ? LIBRARY.knownSplit().roundKeys : []),
+        copy: (kind, items) => (kind === 'records' ? ATTEMPTS.importRecords(items) : LIBRARY.importRounds(items, { migrate: true })),
+        settle: async (kind) => { const s = kind === 'records' ? ATTEMPTS : LIBRARY; if (s) await s.flush(); },
+        applyCleanup: (kind, ids) => {
+          if (kind === 'rounds' && LIBRARY) LIBRARY.releaseLegacy(ids);
+          const next = DR.cleanupMigrated(kind, db, ids);
+          db.history = next.history; db.studyRounds = next.studyRounds; db.questions = next.questions;
+          if (kind === 'rounds') mergeLibrary(null);
+          saveDB();
+        },
+      },
+    }) : null;
+    window.CPLAResetRunner = RESET;
+
+    const RESET_FAIL_EXTRA = { pending_result: ' 시험 화면의 [결과 내보내기]를 쓰세요.' };
+    function showResetResult(r) {
+      if (!r || r.ok) { renderResetStatus(); return; }
+      let msg = (r.message || '진행하지 않았습니다.') + (RESET_FAIL_EXTRA[r.reason] || '');
+      if (r.reason === 'data_issue' && Array.isArray(r.issues)) msg += ' 이상 ' + r.issues.length + '건: ' + r.issues.slice(0, 5).map((x) => x.coll + '/' + x.id + '(' + x.type + ')').join(', ') + (r.issues.length > 5 ? ' 외' : '');
+      if (r.state === 'deleting') msg += (r.remaining != null ? ` 남은 삭제 대상 ${r.remaining}개` : '') + (r.leftovers ? `, 백업에 없는 이전 세대 항목 ${r.leftovers}개(지우지 않음)` : '') + '.';
+      showMsg(msg);
+      renderResetStatus();
+    }
+    const resetPdfChoice = () => { const el = document.getElementById('reset-delete-pdf'); return !(el && el.checked); };
+
+    async function startLocalReset() {
+      if (!appScopeReady || !RESET) { showMsg('데이터를 불러오는 중입니다. 잠시 후 다시 시도해 주세요.'); return; }
+      showResetResult(await RESET.localReset({ keepPdf: resetPdfChoice() }));
+    }
+    async function startCloudReset() {
+      if (!appScopeReady || !RESET) { showMsg('데이터를 불러오는 중입니다. 잠시 후 다시 시도해 주세요.'); return; }
+      const ok = await askConfirm('<b>클라우드 포함 전체 초기화</b>를 준비합니다.<br>먼저 이 계정의 클라우드 쓰기를 최대 30분 잠그고(모든 기기), 서버의 모든 데이터를 받아 완전한 백업 파일을 만듭니다.<br>잠금 동안 다른 기기의 변경은 그 기기에만 저장됩니다.<br>백업 저장과 최종 확인 전에는 아무것도 지우지 않으며, 그 전에는 언제든 취소할 수 있습니다.<br>이 계정으로 열린 다른 탭은 닫아 주세요.', { okLabel: '준비 시작', cancelLabel: '취소' });
+      if (!ok) return;
+      showResetResult(await RESET.cloudReset({ keepPdf: resetPdfChoice() }));
+    }
+    async function resumeReset() { if (RESET) showResetResult(await RESET.resume()); }
+    async function cancelResetPrep() { if (RESET) showResetResult(await RESET.cancelPrep()); }
+    async function restartCloudReset() {
+      if (!RESET) return;
+      const c = await RESET.cancelPrep();
+      if (!c.ok) { showResetResult(c); return; }
+      await startCloudReset();
+    }
+    async function unlockOtherReset() {
+      if (!RESET) return;
+      if (!(await askConfirm('다른 기기에서 준비 중인 클라우드 초기화를 취소하고 잠금을 풉니다. 삭제는 시작되지 않았고 데이터는 바뀌지 않습니다.', { okLabel: '잠금 해제', cancelLabel: '취소' }))) return;
+      if (!(await askConfirm('정말 잠금을 풀까요? 그 기기의 초기화 준비는 처음부터 다시 해야 합니다.', { okLabel: '잠금 해제', cancelLabel: '취소' }))) return;
+      showResetResult(await RESET.unlockOther());
+    }
+    async function adoptOtherPurge() { if (RESET) showResetResult(await RESET.adoptPurge({ keepPdf: resetPdfChoice() })); }
+
+    async function startMigration(kind) {
+      if (!appScopeReady || !RESET) { showMsg('데이터를 불러오는 중입니다. 잠시 후 다시 시도해 주세요.'); return; }
+      const label = kind === 'records' ? '기존 응시 기록' : '기존 학습자료 회차';
+      if (!(await askConfirm(`${label}을(를) 새 저장 구조로 복사합니다.<br>먼저 완전한 백업 파일을 저장하고, 복사한 뒤 서버에서 다시 읽어 내용이 같은지 확인합니다.<br>원래 위치의 데이터는 이 단계에서 바뀌지 않습니다. 정리는 따로 확인을 받습니다.`, { okLabel: '복사 시작', cancelLabel: '취소' }))) return;
+      const r = await RESET.migrateCopy(kind);
+      if (!r.ok) { showResetResult(r); return; }
+      showMsg(`복사 결과: 확인됨 ${r.verified.length}개, 내용 다름 ${r.mismatched.length}개, 아직 확인하지 못함 ${r.unread.length}개` + (r.skipped.length ? `, 옮기지 않음 ${r.skipped.length}개` : '') +
+        '. 원래 위치의 데이터는 그대로입니다.' + (r.verified.length ? ' 원래 위치에서 정리하려면 [옮긴 항목 정리]를 따로 누르세요.' : '') + (r.unread.length ? ' 확인하지 못한 항목은 온라인에서 다시 [옮기기]를 누르면 다시 확인합니다.' : ''));
+    }
+    async function startMigrationCleanup(kind) {
+      if (!appScopeReady || !RESET) return;
+      const r = await RESET.migrateCleanup(kind);
+      if (!r.ok) { showResetResult(r); return; }
+      showMsg(r.cleaned.length ? `원래 위치에서 ${r.cleaned.length}개를 정리했습니다.` + (r.kept.length ? ` ${r.kept.length}개는 서버 내용과 달라 그대로 두었습니다.` : '') : '정리할 확인된 항목이 없습니다. 원래 위치의 데이터는 그대로입니다.');
+    }
+
+    /** 설정 화면의 초기화 상태 줄. 중단된 작업은 자동으로 이어서 하지 않고, 여기서 사용자가 고른다(P6). */
+    async function renderResetStatus() {
+      const el = document.getElementById('reset-status-section');
+      if (!el || !RESET) return;
+      const cloudBtn = document.getElementById('cloud-reset-btn');
+      if (cloudBtn) cloudBtn.classList.toggle('hidden', !appScopeUid || !RESET.flags().cloudReset);
+      const migWrap = document.getElementById('migrate-section');
+      if (migWrap) migWrap.classList.toggle('hidden', !appScopeUid || !RESET.flags().migrate);
+      let s = null;
+      try { s = await RESET.status(); } catch (e) { s = null; }
+      const btn = (fn, label) => `<button type="button" onclick="${fn}()" class="mt-2 mr-2 px-3 py-2 bg-white border border-gray-200 rounded-lg text-xs font-bold text-slate-700 hover:bg-slate-50">${label}</button>`;
+      const text = {
+        prep_locked: '클라우드 초기화 준비가 중단되었습니다. 클라우드 데이터는 바뀌지 않았습니다. 이 계정의 클라우드 쓰기는 준비 잠금이 풀릴 때까지(최대 30분) 막혀 있습니다.',
+        prep_dead: '클라우드 초기화 준비가 중단되었습니다. 데이터는 바뀌지 않았습니다.',
+        deleting: '클라우드 초기화 진행 중: 본문은 초기화됐고 남은 클라우드 항목을 지워야 합니다. 이 단계는 취소할 수 없습니다(저장한 백업 파일로 복구할 수 있습니다). 끝날 때까지 이 계정의 클라우드 저장은 멈춰 있습니다.',
+        local_cleanup: '클라우드 초기화가 끝났습니다. 이 기기 정리가 남았습니다.',
+        other_locked: '다른 기기에서 클라우드 초기화를 준비하고 있습니다. 그동안 이 기기의 변경은 이 기기에만 저장됩니다.',
+        other_purging: '다른 기기에서 시작한 클라우드 초기화의 삭제가 끝나지 않았습니다. 그동안 이 계정의 클라우드 저장은 멈춰 있습니다.',
+      };
+      if (!s) { el.classList.add('hidden'); el.innerHTML = ''; return; }
+      const j = s.job;
+      const detail = j ? (j.counts ? ' 대상: ' + resetCountsText(j.counts) + '.' : '') + (j.deleted ? ` 지운 항목 ${j.deleted}개.` : '') + (j.remaining != null ? ` 남은 삭제 대상 ${j.remaining}개.` : '') + (j.leftovers ? ` 백업에 없는 이전 세대 항목 ${j.leftovers}개(지우지 않음).` : '') : '';
+      const buttons = {
+        prep_locked: btn('cancelResetPrep', '초기화 취소(잠금 해제)') + btn('restartCloudReset', '처음부터 다시'),
+        prep_dead: btn('cancelResetPrep', '닫기(작업 기록 삭제)') + btn('restartCloudReset', '처음부터 다시'),
+        deleting: btn('resumeReset', '이어서 삭제'),
+        local_cleanup: btn('resumeReset', '이 기기 정리 이어서 하기'),
+        other_locked: btn('unlockOtherReset', '그 초기화 취소(잠금 해제)'),
+        other_purging: btn('adoptOtherPurge', '이 기기에서 이어서 끝내기'),
+      };
+      el.innerHTML = `<p class="text-[11px] md:text-xs text-rose-700 font-bold leading-relaxed">${escapeHtml((text[s.state] || '') + detail)}</p>` + (buttons[s.state] || '');
+      el.classList.remove('hidden');
+    }
+    let resetSeenGen = null;
+    window.addEventListener('cpla-reset-state', (e) => {
+      const d = (e && e.detail) || {};
+      renderResetStatus();
+      if (resetSeenGen != null && d.gen > resetSeenGen) {
+        const held = (ATTEMPTS ? ATTEMPTS.heldEntries().length : 0) + (LIBRARY ? LIBRARY.heldEntries().length : 0);
+        showScopeNotice('다른 기기에서 클라우드 데이터를 초기화했습니다.' + (held ? ` 이 기기에 이전 데이터 ${held}개가 보관되어 있습니다(클라우드에 올리지 않고 화면에서 숨김). 설정 화면에서 백업한 뒤 이 기기를 정리할 수 있습니다.` : ''));
+      } else if (d.locked && !(RESET && RESET.busy())) {
+        showScopeNotice('다른 기기에서 클라우드 초기화를 준비하고 있습니다. 그동안 이 기기의 변경은 이 기기에만 저장됩니다.');
+      }
+      resetSeenGen = d.gen;
+    });
+    window.addEventListener('cpla-scope-changed', () => { resetSeenGen = null; renderResetStatus(); });
+    Object.assign(window, { startLocalReset, startCloudReset, resumeReset, cancelResetPrep, restartCloudReset, unlockOtherReset, adoptOtherPurge, startMigration, startMigrationCleanup, renderResetStatus });
+
     /* ===== 이전 버전 공용 데이터(2C 8.5, 설계 §3.5·D1~D3) =====
        소유자를 알 수 없는 데이터라 어느 범위에도 자동으로 불러오거나 올리지 않는다. 이 키에 대해 이 파일이 하는 일은
        존재 확인·원문 읽기(내보내기, 가져오기 원본)와, 사용자가 두 번 확인한 정리(removeItem 한 곳)뿐이다. 쓰기(setItem)는 없다.

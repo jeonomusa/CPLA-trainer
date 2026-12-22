@@ -1,6 +1,6 @@
     import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
     import { getAuth, signInWithPopup, GoogleAuthProvider, onAuthStateChanged, signOut } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
-    import { getFirestore, doc, onSnapshot, runTransaction, getDoc, collection } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+    import { getFirestore, doc, onSnapshot, runTransaction, getDoc, collection, getDocFromServer, getDocsFromServer, query, orderBy, limit, startAfter, documentId, writeBatch, serverTimestamp, deleteField } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
 
     // 운영 Firebase 설정(값은 그대로). 운영 hostname에서만 쓰인다.
     const prodFirebaseConfig = {
@@ -70,6 +70,16 @@
       let uploadAgain = false;
       let snapQueue = Promise.resolve(); // 수신 처리는 도착 순서대로 하나씩
       const ownHashes = [];      // 이 탭이 이번 세대에서 보낸 해시. 내 업로드가 되돌아온 수신을 다른 기기 변경으로 오판하지 않기 위한 목록
+      // 2F-2 초기화 세대: baseGen = 이 기기 본문(db)이 기반한 세대(마지막으로 동기화한 세대). 본문 쓰기에 dbGen으로 싣고, 규칙이 현재 세대와 비교한다.
+      // serverMain = 본문서 서버 응답의 gen·lock·purge·reset. resetBlocked = 백업 준비 잠금 또는 삭제 진행 중(이때는 본문·분리 저장 모두 올리지 않는다).
+      let baseGen = 0;
+      let serverMain = null;
+      let resetBlocked = false;
+      let lockTimer = null;
+      const LOCK_MS = 30 * 60 * 1000; // 규칙과 같은 값(js/data-reset.js LOCK_MS)
+      const genOf = (v) => (v && Number.isSafeInteger(v.gen) && v.gen > 0 ? v.gen : 0);
+      const lockMillis = (lk) => (lk && lk.at && typeof lk.at.toMillis === 'function' ? lk.at.toMillis() : NaN);
+      const lockActiveNow = (lk) => !!lk && Number.isFinite(lockMillis(lk)) && Date.now() < lockMillis(lk) + LOCK_MS; // 기기 시계 기준 근사값(최종 판단은 규칙)
 
       const cur = (token) => AG.isCurrent(token, window.getAuthGuard());
 
@@ -106,13 +116,43 @@
           return v && typeof v.baseHash === 'string' ? v.baseHash : null;
         } catch (e) { return null; }
       };
-      const setBase = (uid, hash) => {
+      const readBaseGen = (uid) => {
+        try { return genOf({ gen: (JSON.parse(localStorage.getItem(AG.syncKey(uid))) || {}).baseGen }); } catch (e) { return 0; }
+      };
+      /** gen을 주면 그 세대도 기준으로 삼는다(클라우드 값을 채택·확인한 때만). 세대 0이면 저장 모양은 2F-1과 같다. */
+      const setBase = (uid, hash, gen) => {
         baseHash = hash;
+        if (gen !== undefined) baseGen = gen;
         try {
           if (hash == null) localStorage.removeItem(AG.syncKey(uid));
-          else localStorage.setItem(AG.syncKey(uid), JSON.stringify({ baseHash: hash, baseAt: new Date().toISOString() }));
+          else {
+            const v = { baseHash: hash, baseAt: new Date().toISOString() };
+            if (baseGen > 0) v.baseGen = baseGen;
+            localStorage.setItem(AG.syncKey(uid), JSON.stringify(v));
+          }
         } catch (e) {}
       };
+
+      /**
+       * 2F-2: 본문서 서버 응답의 초기화 상태를 기록하고 저장소에 넘긴다(세대가 오르면 이전 세대 항목은 보류, 잠금·삭제 진행 중이면 보내지 않음).
+       * 잠금은 30분 뒤 만료되므로, 만료 시각에 다시 판단한다. 차단이 풀리면 미뤄 둔 본문 업로드를 다시 시도한다.
+       */
+      const applyServerState = (token, s) => {
+        serverMain = { gen: s.gen, lock: s.lock, purge: s.purge, reset: s.reset };
+        const wasBlocked = resetBlocked;
+        resetBlocked = !!s.purge || lockActiveNow(s.lock);
+        const st = { gen: genOf(s), blocked: resetBlocked };
+        if (window.CPLAAttemptStore) window.CPLAAttemptStore.setServerState(st);
+        if (window.CPLALibraryStore) window.CPLALibraryStore.setServerState(st);
+        if (lockTimer) { clearTimeout(lockTimer); lockTimer = null; }
+        if (!s.purge && lockActiveNow(s.lock)) {
+          lockTimer = setTimeout(() => { if (cur(token) && serverMain) applyServerState(token, Object.assign({}, s, serverMain)); }, Math.max(1000, lockMillis(s.lock) + LOCK_MS - Date.now() + 1000));
+        }
+        try { window.dispatchEvent(new CustomEvent('cpla-reset-state', { detail: { gen: st.gen, blocked: resetBlocked, locked: !s.purge && lockActiveNow(s.lock), lockId: s.lock ? s.lock.id : null, purgeId: s.purge ? s.purge.id : null, resetId: s.reset ? s.reset.id : null } })); } catch (e) {}
+        if (wasBlocked && !resetBlocked && window.CPLASync) window.CPLASync.retry();
+      };
+      /** data-reset.js가 읽는 최근 본문서 상태(서버 응답). */
+      window.CPLAServerMain = () => serverMain;
 
       /** 계정 전환의 (a)(b)단계: 수신 해제, 첫 수신 완료·충돌 표시 초기화. app.js의 switchAppScope가 가장 먼저 부른다. */
       window.resetCloudSync = () => {
@@ -122,13 +162,16 @@
         seq = 0; confirmedSeq = 0; uploading = false; uploadAgain = false;
         ownHashes.length = 0;
         snapQueue = Promise.resolve();
+        baseGen = 0; serverMain = null; resetBlocked = false;
+        if (lockTimer) { clearTimeout(lockTimer); lockTimer = null; }
         if (window.CPLAAttemptStore) window.CPLAAttemptStore.disconnect(); // 2D 기록 저장소도 이전 계정 연결을 끊는다
         if (window.CPLALibraryStore) window.CPLALibraryStore.disconnect(); // 2E 학습자료 저장소도 같다
+        if (window.CPLAResetRunner) window.CPLAResetRunner.disconnect(); // 2F-2 초기화 연결도 끊는다
       };
 
       /** 충돌: 이 기기 데이터를 그대로 두고 업로드를 멈춘다(C5). 서버에서 확인한 클라우드 값을 기억해 해결 화면(app.js)이 쓰게 한다. */
-      const markConflict = (cloudDb, cloudHash) => {
-        conflictInfo = { cloudDb: hasData(cloudDb) ? cloudDb : null, cloudHash: cloudHash == null ? null : cloudHash };
+      const markConflict = (cloudDb, cloudHash, cloudGen) => {
+        conflictInfo = { cloudDb: hasData(cloudDb) ? cloudDb : null, cloudHash: cloudHash == null ? null : cloudHash, cloudGen: cloudGen == null ? baseGen : cloudGen };
         syncConflict = true;
         window.isFirstSyncDone = false;
         setCloudState('conflict', { lastError: null });
@@ -160,9 +203,9 @@
       const hasData = (v) => v && typeof v === 'object' && Object.keys(v).length > 0;
 
       /** 클라우드 값을 채택한다(미동기화 변경이 없을 때만 호출된다). 업로드를 시작하지 않는다. */
-      const adoptCloud = (uid, cloudDb, cloudHash) => {
+      const adoptCloud = (uid, cloudDb, cloudHash, cloudGen) => {
         window.replaceAppDB(cloudDb);
-        setBase(uid, cloudHash);
+        setBase(uid, cloudHash, cloudGen);
         window.rerenderAppPage(false);
       };
 
@@ -170,6 +213,9 @@
       const processSnapshot = async (token, uid, s) => {
         const cloudDb = hasData(s.db) ? s.db : null;
         const fromServer = s.fromCache === false && s.hasPendingWrites === false; // 계약 C2
+        const cloudGen = genOf(s);
+        if (!cur(token)) return;
+        if (fromServer) applyServerState(token, s); // 2F-2: 저장소는 이 서버 상태를 받은 뒤에만 보낸다(awaitServerState)
         for (let attempt = 0; attempt < 20; attempt++) {
           if (!cur(token)) return;
           const rev = window.getAppDbRev();
@@ -180,12 +226,15 @@
           if (rev !== window.getAppDbRev()) continue; // 계산하는 사이 이 기기 데이터가 바뀜 → 다시 계산
 
           if (!window.isFirstSyncDone) {
-            const d = AG.decideFirstSync({ localExists, localHash, baseHash, cloudExists: !!cloudDb, cloudHash, fromServer });
+            let d = AG.decideFirstSync({ localExists, localHash, baseHash, cloudExists: !!cloudDb, cloudHash, fromServer });
+            // 2F-2: 다른 기기가 클라우드를 초기화했다(세대가 이 기기 기준보다 크다). 이 기기 본문 변경은 올리지 않고 충돌로 보존한다.
+            if (d === 'upload_local' && cloudDb && cloudGen > baseGen) d = 'conflict';
             if (d === 'wait_server') return;        // 캐시·pending 응답은 서버 최신값이 아니다. 아무것도 바꾸지 않고 서버 확인을 기다린다.
-            if (d === 'conflict') { markConflict(cloudDb, cloudHash); return; }
-            if (d === 'adopt_cloud') adoptCloud(uid, cloudDb, cloudHash);
-            else if (d === 'in_sync') setBase(uid, cloudHash);
-            else if (d === 'upload_local' && !cloudDb) setBase(uid, null); // 서버에 문서가 없음을 확인했다
+            if (d === 'conflict') { markConflict(cloudDb, cloudHash, cloudGen); return; }
+            if (d === 'adopt_cloud') adoptCloud(uid, cloudDb, cloudHash, cloudGen);
+            else if (d === 'in_sync') setBase(uid, cloudHash, cloudGen);
+            else if (d === 'upload_local' && !cloudDb) setBase(uid, null, cloudGen); // 서버에 문서가 없음을 확인했다
+            else if (d === 'idle') baseGen = cloudGen;
             syncReadyUid = uid;
             syncConflict = false; conflictInfo = null;
             window.isFirstSyncDone = true;
@@ -198,8 +247,15 @@
 
           const own = cloudHash != null && cloudHash !== localHash && ownHashes.indexOf(cloudHash) >= 0;
           const d = own ? 'ignore' : AG.decideRemoteChange({ hasPendingWrites: s.hasPendingWrites, fromServer, localHash, baseHash, cloudHash });
-          if (d === 'adopt_cloud') adoptCloud(uid, cloudDb, cloudHash);
-          else if (d === 'conflict') markConflict(cloudDb, cloudHash);
+          if (fromServer && cloudGen > baseGen && d !== 'adopt_cloud') {
+            // 2F-2: 다른 기기의 초기화. 같은 값이면 기준 세대만 올리고, 이 기기에 변경이 없으면 채택, 있으면 충돌(올리지 않고 보존)
+            if (cloudHash != null && cloudHash === localHash) setBase(uid, cloudHash, cloudGen);
+            else if (localHash == null) adoptCloud(uid, cloudDb, cloudHash, cloudGen);
+            else markConflict(cloudDb, cloudHash, cloudGen);
+            return;
+          }
+          if (d === 'adopt_cloud') adoptCloud(uid, cloudDb, cloudHash, cloudGen);
+          else if (d === 'conflict') markConflict(cloudDb, cloudHash, cloudGen);
           else if (fromServer && cloudHash != null && cloudHash === localHash && cloudHash !== baseHash) setBase(uid, cloudHash);
           return;
         }
@@ -209,22 +265,25 @@
       const startSync = (user) => {
         const token = AG.makeToken(window.getAuthGuard());
         baseHash = readBase(user.uid);
+        baseGen = readBaseGen(user.uid);
         const docRef = doc(firestore, 'users', user.uid);
         // includeMetadataChanges: 서버 응답이 데이터 변경 없이 캐시 → 서버로 바뀌는 순간도 받아야 첫 수신 판단을 끝낼 수 있다.
         unsubSnapshot = onSnapshot(docRef, { includeMetadataChanges: true }, (docSnap) => {
           const data = docSnap.exists() ? docSnap.data() : null;
-          const s = { db: data ? data.db : null, fromCache: docSnap.metadata.fromCache, hasPendingWrites: docSnap.metadata.hasPendingWrites };
+          const s = { db: data ? data.db : null, fromCache: docSnap.metadata.fromCache, hasPendingWrites: docSnap.metadata.hasPendingWrites,
+            gen: data ? data.gen : 0, lock: data ? data.lock || null : null, purge: data ? data.purge || null : null, reset: data ? data.reset || null : null };
           snapQueue = snapQueue.then(() => processSnapshot(token, user.uid, s)).catch((e) => console.error('Firestore 수신 처리 오류:', e));
         }, (error) => {
           console.error("Firestore onSnapshot Error:", error);
         });
         // 2D: 응시 기록 문서·월 색인 연결. 경로는 이 계정 uid로만 만들고, 계정이 바뀌면 resetCloudSync가 끊는다(세대 토큰으로도 확인).
+        // 2F-2 awaitServerState: 본문서 서버 응답으로 초기화 세대·잠금을 확인하기 전에는 보내지 않는다(applyServerState가 풀어 준다).
         const AS = window.CPLAAttemptStore;
         if (AS) AS.connect(AS.firestoreAdapter({
           uid: user.uid, isCurrent: () => cur(token),
           runTransaction: (fn) => runTransaction(firestore, fn),
           ref: (path) => doc(firestore, path), coll: (path) => collection(firestore, path),
-          getDoc, onSnapshot,
+          getDoc, onSnapshot, awaitServerState: true,
         }));
         // 2E: 학습자료 회차 문서·색인 연결. 같은 규칙(이 계정 uid로만 경로를 만들고, 세대 토큰으로 확인)을 따른다.
         const LS = window.CPLALibraryStore;
@@ -232,7 +291,16 @@
           uid: user.uid, isCurrent: () => cur(token),
           runTransaction: (fn) => runTransaction(firestore, fn),
           ref: (path) => doc(firestore, path), coll: (path) => collection(firestore, path),
-          getDoc, onSnapshot,
+          getDoc, onSnapshot, awaitServerState: true,
+        }));
+        // 2F-2: 초기화·선택형 이전 연결. 같은 규칙(이 계정 uid로만 경로를 만들고, 세대 토큰으로 확인)을 따른다. 서버 쓰기는 data-reset.js 안에서만 한다.
+        const DR = window.CPLADataReset, RR = window.CPLAResetRunner;
+        if (DR && RR) RR.connect(DR.firestoreAdapter({
+          uid: user.uid, isCurrent: () => cur(token),
+          runTransaction: (fn) => runTransaction(firestore, fn),
+          ref: (path) => doc(firestore, path), coll: (path) => collection(firestore, path),
+          getDocFromServer, getDocsFromServer, query, orderBy, limit, startAfter, documentId,
+          writeBatch: () => writeBatch(firestore), serverTimestamp, deleteField, hashDb: (v) => window.hashAppDb(v),
         }));
       };
 
@@ -274,11 +342,13 @@
 
       const uploadGate = () => {
         const info = window.getAppScopeInfo();
-        return AG.canUpload({
+        const gate = AG.canUpload({
           currentUid: window.currentUser ? window.currentUser.uid : null,
           syncReadyUid, dataScope: info.scope, conflict: syncConflict,
           authGeneration: window.getAuthGuard().generation, scopeGeneration: info.generation,
         });
+        if (gate.ok && resetBlocked) return { ok: false, reason: 'reset_blocked' }; // 2F-2: 백업 준비 잠금·삭제 진행 중에는 올리지 않는다(규칙도 거부)
+        return gate;
       };
 
       /**
@@ -289,10 +359,14 @@
       const guardedWrite = (uid, sanitizedDB, expectedServerHash, localHash) => runTransaction(firestore, async (tx) => {
         const ref = doc(firestore, 'users', uid);
         const snap = await tx.get(ref);
-        const sd = snap.exists() ? snap.data().db : null;
+        const data = snap.exists() ? snap.data() : null;
+        const sd = data ? data.db : null;
         const serverHash = hasData(sd) ? await window.hashAppDb(sd) : null;
+        // 2F-2: 서버 세대가 이 기기 기준 세대와 다르거나 잠금·삭제 진행 중이면 쓰지 않는다(규칙도 같은 조건으로 거부한다).
+        if (data && (genOf(data) !== baseGen || data.purge || lockActiveNow(data.lock))) return { v: 'blocked', serverDb: hasData(sd) ? sd : null, serverHash };
         const v = AG.decideUploadWrite({ serverHash, baseHash: expectedServerHash, localHash });
-        if (v === 'write') tx.set(ref, { db: sanitizedDB }, { mergeFields: ['db'] });
+        // db와 함께 이 본문이 기반한 세대(dbGen)와 서버 시각 표지(dbAt)를 쓴다. 다른 최상위 필드(gen·reset·lock·purge)는 건드리지 않는다.
+        if (v === 'write') tx.set(ref, { db: sanitizedDB, dbGen: baseGen, dbAt: serverTimestamp() }, { mergeFields: ['db', 'dbGen', 'dbAt'] });
         return { v, serverDb: hasData(sd) ? sd : null, serverHash };
       });
 
@@ -329,6 +403,7 @@
         try {
           const verdict = await guardedWrite(uid, sanitizedDB, sentBase, localHash);
           if (!cur(token)) return false;                  // 응답 반영 직전 확인(C4): 이전 계정의 응답은 상태·기준값을 바꾸지 않는다.
+          if (verdict.v === 'blocked') { setCloudState('pending', { bytes, lastError: null, pendingReason: 'reset' }); return false; } // 초기화 준비·진행 중. 다음 서버 상태에서 다시 판단한다
           if (verdict.v === 'conflict') { markConflict(verdict.serverDb, verdict.serverHash); return false; } // 서버가 이 탭이 아는 값과 다르다. 쓰지 않았다.
           if (mySeq > confirmedSeq) { confirmedSeq = mySeq; setBase(uid, localHash); }
           // 업로드하는 사이 이 기기 데이터가 더 바뀌었으면 아직 동기화 완료가 아니다. 뒤따르는 업로드가 이어서 처리한다.
@@ -363,6 +438,7 @@
           // 첫 수신 전·충돌·세대 불일치·로컬 범위. 로컬 저장은 이미 끝났고, 첫 수신 판단이 끝나면 필요한 업로드를 한다.
           // 첫 서버 확인 전(오프라인 시작 포함)의 저장은 클라우드에 없는 변경이므로 "대기"로 보인다. 확인이 끝나면 첫 수신 처리가 되돌린다.
           if (gate.reason === 'sync_not_ready' && window.CPLACloudStatus.state === 'unknown') setCloudState('pending', { lastError: null, pendingReason: 'first_sync' });
+          if (gate.reason === 'reset_blocked') setCloudState('pending', { lastError: null, pendingReason: 'reset' }); // 초기화 준비·진행이 끝나면 applyServerState가 다시 올린다
           return;
         }
         if (uploading) { uploadAgain = true; return; }
@@ -400,6 +476,8 @@
       const resolveKeepLocal = async (ticket, opts) => {
         const d = AG.decideConflictResolution(resolveInput('keep_local', ticket, opts));
         if (d !== 'proceed') return { ok: false, reason: d };
+        // 2F-2: 다른 기기가 초기화한 뒤의 충돌이면 이 기기의 이전 세대 본문을 올리지 않는다(백업 파일 복구로만 다시 올린다).
+        if (conflictInfo && conflictInfo.cloudGen > baseGen) return { ok: false, reason: 'reset_generation' };
         const { uid, token } = ticket;
         const currentDB = window.getAppDB();
         if (!currentDB || Object.keys(currentDB).length === 0) return { ok: false, reason: 'no_local_data' };
@@ -415,6 +493,7 @@
           if (ownHashes.length > 20) ownHashes.shift();
           const verdict = await guardedWrite(uid, sanitizedDB, ticket.cloudHash, localHash);
           if (!cur(token)) return { ok: false, reason: 'stale' };
+          if (verdict.v === 'blocked') return { ok: false, reason: 'reset_generation' }; // 충돌 상태 유지
           if (verdict.v === 'conflict') { markConflict(verdict.serverDb, verdict.serverHash); return { ok: false, reason: 'cloud_changed' }; }
           const o = AG.conflictOutcome({ choice: 'keep_local', result: 'applied', localHash, cloudHash: ticket.cloudHash, baseHash });
           confirmedSeq = ++seq;
@@ -444,6 +523,7 @@
         window.replaceAppDB(conflictInfo.cloudDb);
         if (window.getAppDbRev() === before) return { ok: false, reason: 'failed' }; // 메모리 DB를 바꾸지 못했다. 충돌 상태 유지
         const o = AG.conflictOutcome({ choice: 'use_cloud', result: 'applied', cloudHash: conflictInfo.cloudHash, baseHash });
+        baseGen = conflictInfo.cloudGen == null ? baseGen : conflictInfo.cloudGen; // 클라우드 값을 채택했으니 그 세대가 기준이다
         applyOutcome(ticket.uid, o);
         setCloudState(o.cloudState, { lastError: null, lastSavedAt: new Date().toISOString() });
         window.rerenderAppPage(false);

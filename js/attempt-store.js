@@ -33,12 +33,17 @@
   function versionKey(rev, record) { return rev + ":" + AG.fallbackHash(AG.stableStringify(record)); }
   function sameContent(a, b) { return AG.stableStringify(a) === AG.stableStringify(b); }
 
+  /** 2F-2: 행·문서의 초기화 세대. 없거나 0이면 0(세대 0 계정의 행·문서는 2F-1과 같은 모양이다). */
+  function genOf(v) { var g = v && v.gen; return Number.isSafeInteger(g) && g > 0 ? g : 0; }
+
   function toRow(e) {
-    return {
+    var row = {
       materialId: KEY_PREFIX + e.attemptId, v: 1, kind: "attempt", id: e.id, attemptId: e.attemptId, rev: e.rev, record: e.record,
       synced: !!e.synced, savedAt: e.savedAt, baseRev: e.baseRev == null ? null : e.baseRev, own: e.own || [],
       conflict: e.conflict || null, cloudBlocked: e.cloudBlocked || null,
     };
+    if (genOf(e)) row.gen = e.gen; // 만들어진(또는 받은) 세대. 이 모듈은 이 값을 바꾸지 않는다(2F-2 조건 3).
+    return row;
   }
 
   /** 저장소 한 줄 → 기록. 형식이 틀리면 null(지우지 않고 무시한다). */
@@ -54,6 +59,7 @@
       own: Array.isArray(row.own) ? row.own.filter(function (k) { return typeof k === "string"; }) : [],
       conflict: row.conflict && typeof row.conflict === "object" ? row.conflict : null,
       cloudBlocked: typeof row.cloudBlocked === "string" ? row.cloudBlocked : null,
+      gen: genOf(row),
     };
   }
 
@@ -75,6 +81,11 @@
     var d = deps || {};
     // remoteSeen·remoteFresh: 이번 연결에서 색인을 받았는가, 마지막 색인이 서버 응답인가(캐시 응답이 아닌가). 백업 완전성 판단에 쓴다(2F-1).
     var st = { uid: null, epoch: 0, loading: Promise.resolve(), loadError: null, local: new Map(), remote: new Map(), status: new Map(), conn: null, unwatch: null, flushing: null, again: false, remoteSeen: false, remoteFresh: false };
+    // 2F-2: 본문서에서 받은 초기화 세대·쓰기 차단(잠금·삭제 진행). serverKnown=false면 서버 상태를 받기 전이라 보내지 않는다.
+    // frozen: 이 기기가 초기화를 진행하는 동안 보내기·서버 문서 사본 저장을 멈춘다. remoteDocs: 세대로 거르기 전의 색인 문서.
+    st.gen = 0; st.blocked = false; st.serverKnown = true; st.frozen = false; st.remoteDocs = [];
+    /** 이전 세대 항목(보류). 다른 기기의 초기화 뒤에도 지우지 않고 보관하며, 화면·전송에서 뺀다. */
+    function held(e) { return genOf(e) < st.gen; }
     // 기기 저장소 쓰기는 한 줄로 세운다. 전송 결과 반영이 그 사이 저장된 새 판을 옛 판으로 덮지 않게 한다.
     var chain = Promise.resolve();
     function serial(fn) { var p = chain.then(fn); chain = p.catch(function () {}); return p; }
@@ -102,6 +113,7 @@
       st.uid = SPLIT.safeUid(uid);
       st.local = new Map(); st.remote = new Map(); st.status = new Map();
       st.conn = null; st.loadError = null; st.remoteSeen = false; st.remoteFresh = false;
+      st.gen = 0; st.blocked = false; st.serverKnown = true; st.frozen = false; st.remoteDocs = [];
       var epoch = st.epoch;
       if (!st.uid) { st.loading = Promise.resolve(); return st.loading; }
       if (!d.store) { st.loadError = new Error("no_store"); st.loading = Promise.resolve(); return st.loading; }
@@ -161,6 +173,7 @@
             own: (prev ? prev.own : []).concat([versionKey(rev, rec)]).slice(-OWN_KEEP),
             conflict: prev ? prev.conflict : null, // 서버가 이미 다른 내용으로 바뀐 기록은 고쳐도 여전히 충돌이다
             cloudBlocked: plan.ok ? null : plan.reason,
+            gen: prev ? genOf(prev) : st.gen, // 세대는 처음 만든 때의 값을 끝까지 지닌다
           };
           return Promise.resolve()
             .then(function () { return d.store.put(uid, toRow(entry)); })
@@ -198,12 +211,13 @@
       if (!plan.ok) { await mark(uid, epoch, e, { cloudBlocked: plan.reason }); return; }
       var res;
       try {
-        res = await conn.commit(plan, { baseRev: e.baseRev, own: e.own });
+        res = await conn.commit(plan, { baseRev: e.baseRev, own: e.own, gen: genOf(e) });
       } catch (err) {
         if (epoch === st.epoch) setStatus(e.id, "failed", errorCode(err));
         return;
       }
       var v = res && res.v;
+      if (v === "stale_gen") { if (epoch === st.epoch) setStatus(e.id, "failed", "stale_gen"); return; } // 서버가 더 새 세대다. 본문서 수신이 이 기록을 보류로 바꾼다
       if (v === "write") await mark(uid, epoch, e, { synced: true, baseRev: e.rev, own: [versionKey(e.rev, e.record)] });
       else if (v === "already") await mark(uid, epoch, e, { synced: true, rev: res.rev, baseRev: res.rev, own: [] });
       else if (v === "conflict") await mark(uid, epoch, e, { conflict: { serverRev: res.rev, at: now() } });
@@ -212,8 +226,9 @@
     }
 
     /** 보낼 기록을 순서대로 보낸다. 충돌·용량 초과 기록은 다시 보내지 않는다(무한 재시도 방지). 연결이 없거나 쓰기가 꺼져 있으면 그대로 둔다. */
+    function sendable() { return !!st.conn && writeEnabled() && st.serverKnown && !st.blocked && !st.frozen; }
     function flush() {
-      if (!st.conn || !writeEnabled()) return Promise.resolve();
+      if (!sendable()) return Promise.resolve();
       if (st.flushing) { st.again = true; return st.flushing.then(function () { return st.flushing; }); }
       var conn = st.conn, uid = st.uid, epoch = st.epoch;
       // 본문은 다음 틱에 시작한다. 바로 실행하면 보낼 것이 없을 때 finally의 `st.flushing = null`이
@@ -223,10 +238,11 @@
           do {
             st.again = false;
             var pending = [];
-            st.local.forEach(function (e) { if (!e.synced && !e.conflict && !e.cloudBlocked) pending.push(e); });
+            st.local.forEach(function (e) { if (!e.synced && !e.conflict && !e.cloudBlocked && !held(e)) pending.push(e); });
             pending.sort(function (a, b) { return a.id - b.id; });
             for (var i = 0; i < pending.length; i++) {
-              if (st.conn !== conn || epoch !== st.epoch || !conn.isCurrent()) return;
+              if (st.conn !== conn || epoch !== st.epoch || !conn.isCurrent() || !sendable()) return;
+              if (held(pending[i])) continue; // 보내는 사이 세대가 올랐다
               await pushOne(conn, uid, epoch, pending[i]);
             }
           } while (st.again && st.conn === conn && epoch === st.epoch);
@@ -240,18 +256,29 @@
     }
 
     /** firebase.js가 로그인 계정의 Firestore 연결을 넘긴다. 열린 범위의 uid와 다르면 받지 않는다. */
+    /** 받은 색인 문서 중 현재 세대 것만 목록으로 쓴다(이전 세대 문서는 삭제가 끝나기 전에도 없는 것으로 본다). */
+    function applyRemote() {
+      var m = new Map();
+      SPLIT.readIndexDocs(st.remoteDocs.filter(function (doc) { return genOf(doc) >= st.gen; })).forEach(function (s) { m.set(String(s.id), s); });
+      st.remote = m;
+    }
+
+    /**
+     * firebase.js가 로그인 계정의 Firestore 연결을 넘긴다. 열린 범위의 uid와 다르면 받지 않는다.
+     * adapter.awaitServerState가 참이면 본문서의 세대·차단 상태(setServerState)를 받기 전에는 보내지 않는다(2F-2).
+     */
     function connect(adapter) {
       if (!adapter || !st.uid || adapter.uid !== st.uid) return false;
       stopWatch();
       st.conn = adapter;
       st.remoteSeen = false; st.remoteFresh = false;
+      st.serverKnown = !adapter.awaitServerState;
       var epoch = st.epoch;
       if (readEnabled() && typeof adapter.watchIndex === "function") {
         st.unwatch = adapter.watchIndex(function (docs, meta) {
           if (epoch !== st.epoch || st.conn !== adapter) return;
-          var m = new Map();
-          SPLIT.readIndexDocs(docs).forEach(function (s) { m.set(String(s.id), s); });
-          st.remote = m;
+          st.remoteDocs = Array.isArray(docs) ? docs : [];
+          applyRemote();
           st.remoteSeen = true;
           st.remoteFresh = !(meta && meta.fromCache);
           changed();
@@ -260,6 +287,22 @@
       flush();
       return true;
     }
+
+    /**
+     * 2F-2: 본문서 서버 응답에서 읽은 초기화 세대와 쓰기 차단(잠금·삭제 진행). 세대가 오르면 이전 세대 기록은 보류된다(지우지 않고 보내지 않는다).
+     * 세대를 이 기기 행에 다시 쓰지 않는다. 차단이 풀리면 현재 세대 기록만 보낸다.
+     */
+    function setServerState(s) {
+      var o = s || {};
+      var g = Number.isSafeInteger(o.gen) && o.gen > 0 ? o.gen : 0;
+      var genChanged = g !== st.gen;
+      st.gen = g; st.blocked = !!o.blocked; st.serverKnown = true;
+      if (genChanged) { applyRemote(); changed(); }
+      flush();
+    }
+    /** 이 기기가 초기화를 진행하는 동안 보내기와 서버 문서 사본 저장을 멈춘다. */
+    function setFrozen(on) { st.frozen = !!on; if (!st.frozen) flush(); }
+    function heldEntries() { var out = []; st.local.forEach(function (e) { if (held(e)) out.push({ id: e.id, gen: genOf(e), unsynced: !e.synced }); }); return out; }
 
     function disconnect() { stopWatch(); st.conn = null; st.remoteSeen = false; st.remoteFresh = false; }
 
@@ -276,7 +319,11 @@
       return parts.sort().join(",");
     }
 
-    function backupItem(e, sync) { return { attemptId: e.attemptId, id: e.id, rev: e.rev, record: e.record, sync: sync || stateOf(e) }; }
+    function backupItem(e, sync) {
+      var x = { attemptId: e.attemptId, id: e.id, rev: e.rev, record: e.record, sync: sync || stateOf(e) };
+      if (genOf(e)) x.gen = e.gen; // 2F-2: 만들어진 세대(복구 판단은 쓰지 않는 참고 값)
+      return x;
+    }
 
     /** 동시에 n개까지 비동기 작업을 돌린다. */
     function pool(items, fn) {
@@ -319,12 +366,12 @@
           try { doc = await conn.getAttempt((e || s).attemptId); } catch (err) { miss(k, "fetch_failed"); return; }
           if (epoch !== st.epoch) return;
           if (!doc) { miss(k, s ? "no_detail" : "fetch_failed"); return; } // 색인에는 있는데 상세 문서가 없다
-          if (s && doc.rev !== s.rev) { miss(k, "mismatch"); return; }
+          if ((s && doc.rev !== s.rev) || genOf(doc) < st.gen) { miss(k, "mismatch"); return; }
           server[k] = doc;
           await serial(async function () {
             var cur = st.local.get(k);
-            if (epoch !== st.epoch || (cur && (!cur.synced || cur.rev >= doc.rev))) return;
-            var entry = { id: doc.id, attemptId: doc.attemptId, rev: doc.rev, record: doc.record, synced: true, savedAt: now(), baseRev: doc.rev, own: [], conflict: null, cloudBlocked: null };
+            if (epoch !== st.epoch || st.frozen || (cur && (!cur.synced || cur.rev >= doc.rev))) return;
+            var entry = { id: doc.id, attemptId: doc.attemptId, rev: doc.rev, record: doc.record, synced: true, savedAt: now(), baseRev: doc.rev, own: [], conflict: null, cloudBlocked: null, gen: genOf(doc) };
             try { await d.store.put(uid, toRow(entry)); } catch (err) { return; } // 사본 저장 실패는 백업을 막지 않는다
             if (epoch !== st.epoch) return;
             st.local.set(k, entry);
@@ -357,6 +404,8 @@
     function lookup(id) {
       var k = String(id), epoch = st.epoch, conn = st.conn;
       var e = st.local.get(k), s = st.remote.get(k);
+      // 2F-2: 보류(이전 세대) 기록은 현재 클라우드에 없는 것으로 본다. 다시 올릴지는 복구 화면이 따로 묻는다(held 표시).
+      if (e && held(e) && !s) return Promise.resolve({ exists: false, verified: cloudChecked(), held: true, record: e.record });
       if (e && (!s || !e.synced || e.rev >= s.rev)) return Promise.resolve({ exists: true, verified: true, record: e.record });
       if (!s) return Promise.resolve({ exists: false, verified: cloudChecked() });
       if (!conn || typeof conn.getAttempt !== "function") return Promise.resolve({ exists: true, verified: false });
@@ -372,9 +421,10 @@
      * 올리는 사이 서버에 같은 ID가 생겼으면 기존 판단 규칙이 덮지 않고 충돌로 보존한다.
      * 반환: Promise<{ added:[id], skipped:[id], failed:[id] }>
      */
-    function importRecords(items) {
+    function importRecords(items, opts) {
       var uid = st.uid, epoch = st.epoch;
       var list = Array.isArray(items) ? items : [];
+      var replaceHeld = !!(opts && opts.replaceHeld); // 2F-2: 사용자가 따로 승인한 "이전 세대 데이터 다시 올리기"
       var res = { added: [], skipped: [], failed: [] };
       if (!uid || !d.store) { list.forEach(function (x) { res.failed.push(x.id); }); return Promise.resolve(res); }
       return st.loading.then(function () {
@@ -382,8 +432,11 @@
           for (var i = 0; i < list.length; i++) {
             var x = list[i], k = String(x.id);
             if (epoch !== st.epoch || st.loadError) { res.failed.push(x.id); continue; }
-            if (st.local.has(k) || st.remote.has(k)) { res.skipped.push(x.id); continue; }
-            var entry = { id: x.id, attemptId: x.attemptId, rev: x.rev, record: x.record, synced: false, savedAt: now(), baseRev: null, own: [], conflict: null, cloudBlocked: null };
+            var cur = st.local.get(k);
+            // 보류 기록은 내용이 파일과 같을 때만 현재 세대의 새 기록으로 바꾼다. 다르면 보류 기록을 그대로 둔다(덮지 않음).
+            var reup = replaceHeld && cur && held(cur) && !st.remote.has(k) && sameContent(cur.record, x.record);
+            if (!reup && (st.local.has(k) || st.remote.has(k))) { res.skipped.push(x.id); continue; }
+            var entry = { id: x.id, attemptId: x.attemptId, rev: x.rev, record: x.record, synced: false, savedAt: now(), baseRev: null, own: [], conflict: null, cloudBlocked: null, gen: st.gen };
             try { await d.store.put(uid, toRow(entry)); } catch (err) { res.failed.push(x.id); continue; }
             if (epoch !== st.epoch) { res.failed.push(x.id); continue; }
             st.local.set(k, entry);
@@ -399,11 +452,11 @@
 
     function entries() {
       var out = [];
-      st.local.forEach(function (e) { out.push({ rev: e.rev, record: e.record, unsynced: !e.synced }); });
+      st.local.forEach(function (e) { if (!held(e)) out.push({ rev: e.rev, record: e.record, unsynced: !e.synced }); }); // 보류 기록은 화면에 보이지 않는다(2F-2 P4)
       return out;
     }
     function summaries() { return Array.from(st.remote.values()); }
-    function has(id) { return st.local.has(String(id)); }
+    function has(id) { var e = st.local.get(String(id)); return !!e && !held(e); }
     /** 이 기기에만 있는 기록 수(충돌·용량 초과 포함). 로그아웃 확인에 쓴다. */
     function pendingCount() { var n = 0; st.local.forEach(function (e) { if (!e.synced) n++; }); return n; }
     function statusOf(id) { return st.status.get(String(id)) || null; }
@@ -415,15 +468,18 @@
     function fetchFull(id) {
       var k = String(id), uid = st.uid, epoch = st.epoch, conn = st.conn;
       var loc = st.local.get(k), sum = st.remote.get(k);
+      if (loc && held(loc)) loc = null; // 보류 기록은 열지 않는다
       if (loc && (!loc.synced || !sum || loc.rev >= sum.rev)) return Promise.resolve(loc.record);
       if (!sum || !conn || typeof conn.getAttempt !== "function") return Promise.resolve(loc ? loc.record : null);
       return Promise.resolve(conn.getAttempt(sum.attemptId)).then(function (doc) {
         if (epoch !== st.epoch) return null;
-        if (!doc || String(doc.id) !== k) return loc ? loc.record : null;
+        if (!doc || String(doc.id) !== k || genOf(doc) < st.gen) return loc ? loc.record : null;
+        if (st.frozen) return doc.record; // 초기화 진행 중에는 사본을 만들지 않는다
         return serial(async function () {
           var cur = st.local.get(k);
-          if (cur && (!cur.synced || cur.rev >= doc.rev)) return cur.record;
-          var entry = { id: doc.id, attemptId: doc.attemptId, rev: doc.rev, record: doc.record, synced: true, savedAt: now(), baseRev: doc.rev, own: [], conflict: null, cloudBlocked: null };
+          if (cur && held(cur) && !cur.synced) return doc.record; // 보류된 미동기화 기록은 덮지 않는다(보존). 화면에는 서버 기록을 보인다
+          if (cur && !held(cur) && (!cur.synced || cur.rev >= doc.rev)) return cur.record;
+          var entry = { id: doc.id, attemptId: doc.attemptId, rev: doc.rev, record: doc.record, synced: true, savedAt: now(), baseRev: doc.rev, own: [], conflict: null, cloudBlocked: null, gen: genOf(doc) };
           try { await d.store.put(uid, toRow(entry)); } catch (e) {} // 사본 저장 실패는 화면 표시를 막지 않는다(다음에 다시 읽는다)
           if (epoch !== st.epoch) return null;
           st.local.set(k, entry);
@@ -447,6 +503,10 @@
       flush: flush,
       connect: connect,
       disconnect: disconnect,
+      setServerState: setServerState,
+      setFrozen: setFrozen,
+      heldEntries: heldEntries,
+      generation: function () { return st.gen; },
       entries: entries,
       summaries: summaries,
       has: has,
@@ -474,6 +534,7 @@
     var uid = SPLIT.safeUid(o && o.uid);
     return {
       uid: uid,
+      awaitServerState: !!(o && o.awaitServerState),
       isCurrent: function () { return !!uid && o.isCurrent(); },
       commit: function (plan, meta) {
         if (!uid || plan.attemptPath !== SPLIT.attemptPath(uid, plan.attemptId) || plan.indexPath !== SPLIT.indexPath(uid, plan.month)) {
@@ -481,6 +542,10 @@
         }
         var m = meta || {};
         var own = Array.isArray(m.own) ? m.own : [];
+        // 2F-2: 기록이 만들어진 세대를 그대로 싣는다(0이면 싣지 않는다 = 2F-1과 같은 문서). 규칙이 현재 세대와 같은지 검사한다.
+        var gen = genOf(m);
+        var attemptDoc = gen ? Object.assign({}, plan.attemptDoc, { gen: gen }) : plan.attemptDoc;
+        var indexPatch = gen ? Object.assign({}, plan.indexPatch, { gen: gen }) : plan.indexPatch;
         return o.runTransaction(async function (tx) {
           var aref = o.ref(plan.attemptPath);
           var iref = o.ref(plan.indexPath);
@@ -488,9 +553,16 @@
           var isnap = await tx.get(iref);
           var server = null;
           if (snap.exists()) {
-            server = SPLIT.readAttemptDoc(snap.data());
-            if (!server) throw new Error("server_unreadable"); // 읽을 수 없는 서버 문서는 덮지 않는다
+            var raw = snap.data();
+            if (genOf(raw) > gen) return { v: "stale_gen" }; // 서버가 이 기록보다 새 세대다. 쓰지 않는다
+            if (genOf(raw) === gen) {
+              server = SPLIT.readAttemptDoc(raw);
+              if (!server) throw new Error("server_unreadable"); // 읽을 수 없는 서버 문서는 덮지 않는다
+            } // 이전 세대 문서(초기화 뒤 남은 것)는 없는 것으로 보고 대체한다
           }
+          var idata = isnap.exists() ? isnap.data() : null;
+          if (idata && genOf(idata) > gen) return { v: "stale_gen" };
+          var replaceIndex = !!idata && genOf(idata) < gen; // 이전 세대 월 색인에는 병합하지 않고 교체한다(이전 항목이 새 세대 문서에 남지 않게)
           var decision = SPLIT.decideAttemptWrite({
             serverRev: server ? server.rev : null,
             baseRev: m.baseRev == null ? null : m.baseRev,
@@ -498,15 +570,21 @@
             serverIsOwn: !!server && own.indexOf(versionKey(server.rev, server.record)) >= 0,
           });
           if (decision === "already" || decision === "conflict") return { v: decision, rev: server.rev };
-          var cap = SPLIT.projectIndex(isnap.exists() ? isnap.data() : null, plan);
+          var cap = SPLIT.projectIndex(replaceIndex ? null : idata, plan);
           if (!cap.ok) return { v: "index_full", bytes: cap.bytes, count: cap.count };
-          tx.set(aref, plan.attemptDoc);
-          tx.set(iref, plan.indexPatch, { merge: true });
+          tx.set(aref, attemptDoc);
+          if (replaceIndex) tx.set(iref, indexPatch);
+          else tx.set(iref, indexPatch, { merge: true });
           return { v: "write" };
         });
       },
       getAttempt: function (attemptId) {
-        return o.getDoc(o.ref(SPLIT.attemptPath(uid, attemptId))).then(function (s) { return s.exists() ? SPLIT.readAttemptDoc(s.data()) : null; });
+        return o.getDoc(o.ref(SPLIT.attemptPath(uid, attemptId))).then(function (s) {
+          if (!s.exists()) return null;
+          var raw = s.data(), doc = SPLIT.readAttemptDoc(raw);
+          if (doc && genOf(raw)) doc.gen = raw.gen;
+          return doc;
+        });
       },
       watchIndex: function (next, error) {
         return o.onSnapshot(o.coll(SPLIT.indexCollectionPath(uid)), function (qs) {

@@ -1036,8 +1036,9 @@ test("연결부 고정(firebase.js·index.html·study-library.js): 계정 uid로
   const html = readFileSync(new URL("../index.html", import.meta.url), "utf8");
   const pos = (s) => { const i = html.indexOf(s); assert.ok(i >= 0, s); return i; };
   // 2F-1(백업·복구·삭제 자료 복원)에서 storage-split.js·library-store.js·app.js·study-library.js를 20261224a로 올렸다. 순서 조건은 그대로다.
-  assert.ok(pos("js/storage-split.js?v=20261224a") < pos("js/account-guard.js") && pos("js/account-guard.js") < pos("js/library-store.js?v=20261224a"));
-  assert.ok(pos("js/library-store.js") < pos("js/app.js?v=20261224a") && pos("js/app.js") < pos("js/study-library.js?v=20261224a") && pos("js/study-library.js") < pos("js/firebase.js?v=20261221a"));
+  // 2F-2(초기화 세대)에서 library-store.js·app.js·firebase.js를 20261225a로 올렸다. 순서 조건은 그대로다.
+  assert.ok(pos("js/storage-split.js?v=20261224a") < pos("js/account-guard.js") && pos("js/account-guard.js") < pos("js/library-store.js?v=20261225a"));
+  assert.ok(pos("js/library-store.js") < pos("js/app.js?v=20261225a") && pos("js/app.js") < pos("js/study-library.js?v=20261224a") && pos("js/study-library.js") < pos("js/firebase.js?v=20261225a"));
   assert.ok(!/(storage-split|app|study-library)\.js\?v=20261222a|library-store\.js\?v=20261223a/.test(html), "2E 캐시 버전이 남지 않음");
   assert.ok(html.includes("js/study-core.js?v=20261222a"), "2E 보완에서 고친 study-core.js의 캐시 버전을 올렸다");
   const lib = strip(SRC("study-library.js"));
