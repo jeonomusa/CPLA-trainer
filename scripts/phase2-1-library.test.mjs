@@ -1039,11 +1039,13 @@ test("연결부 고정(firebase.js·index.html·study-library.js): 계정 uid로
   // 2F-2(초기화 세대)에서 library-store.js·app.js·firebase.js를 20261225a로 올렸다. 순서 조건은 그대로다.
   // 3단계(배점표·추출 완전성)에서 study-core.js를 20261227c, study-library.js를 20261227f(QA 결함 수정·직접 입력·제외 결정·초안 보호)로 올렸다. 순서 조건은 그대로다.
   assert.ok(pos("js/storage-split.js?v=20261224a") < pos("js/account-guard.js") && pos("js/account-guard.js") < pos("js/library-store.js?v=20261225a"));
-  assert.ok(pos("js/library-store.js") < pos("js/app.js?v=20261225a") && pos("js/app.js") < pos("js/study-library.js?v=20261227f") && pos("js/study-library.js") < pos("js/firebase.js?v=20261225a"));
-  assert.ok(!/study-library\.js\?v=20261227[abcde]/.test(html), "study-library.js 이전 캐시 버전이 남지 않음");
+  // 4단계(계층 구조)에서 study-core.js·study-adapter.js·study-library.js를 20261228a로 올리고 study-structure.js를 study-core 뒤·study-adapter 앞에 더했다. 순서 조건은 그대로다.
+  assert.ok(pos("js/library-store.js") < pos("js/app.js?v=20261225a") && pos("js/app.js") < pos("js/study-library.js?v=20261228a") && pos("js/study-library.js") < pos("js/firebase.js?v=20261225a"));
+  assert.ok(!/study-library\.js\?v=20261227[a-f]/.test(html), "study-library.js 이전 캐시 버전이 남지 않음");
   assert.ok(html.includes("js/rubric-verify.js?v=20261227c"), "고친 rubric-verify.js의 캐시 버전을 올렸다");
   assert.ok(!/(storage-split|app|study-library)\.js\?v=20261222a|library-store\.js\?v=20261223a/.test(html), "2E 캐시 버전이 남지 않음");
-  assert.ok(html.includes("js/study-core.js?v=20261227c") && !/study-core\.js\?v=(20261222a|20261227[ab])/.test(html), "고친 study-core.js의 캐시 버전을 올렸다");
+  assert.ok(html.includes("js/study-core.js?v=20261228a") && !/study-core\.js\?v=(20261222a|20261227[abc])/.test(html), "고친 study-core.js의 캐시 버전을 올렸다");
+  assert.ok(pos("js/study-core.js") < pos("js/study-structure.js?v=20261228a") && pos("js/study-structure.js") < pos("js/study-adapter.js?v=20261228a"), "구조 모듈은 study-core 뒤, study-adapter 앞(작업 4.10)");
   const lib = strip(SRC("study-library.js"));
   const pm = lib.slice(lib.indexOf("async function persistMaterial("), lib.indexOf("async function editRoundRange("));
   assert.ok(pm.indexOf("libStore().claimMaterial(w.materialId)") < pm.indexOf("list.push(record)"));

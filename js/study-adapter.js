@@ -334,6 +334,17 @@
   }
 
   /**
+   * 사용자가 정한 공통 지문 적용 문항 번호 목록(round.commonTextScope, 4단계). 결정은 지정할 때 공통 지문의 지문값(mark)에 묶여,
+   * 공통 지문이 바뀌었거나 결정이 없으면 null이다(기존 확인 경로로 돌아간다).
+   */
+  function commonScopeOf(round, common) {
+    var sc = round && round.commonTextScope;
+    var c = core();
+    if (!sc || !Array.isArray(sc.questionNos) || !sc.mark || !c || !c.gapMark) return null;
+    return c.gapMark(String(common == null ? "" : common).trim()) === sc.mark ? sc.questionNos.map(Number) : null;
+  }
+
+  /**
    * 응시 화면(examState.question)과 채점 요청(question)이 함께 쓰는 문제 문자열을 한 곳에서 만든다(작업 2.25, 요구 8.8~8.13).
    * 공통 지문 + 구분선 + 문제 본문. 공통 지문이 없거나 붙이지 않으면 baseText 를 그대로 돌려준다(기존과 같음).
    * @param {object} question db.questions 레코드
@@ -341,7 +352,7 @@
    * @param {string} baseText 문제 본문(응시 준비 화면의 문제 입력값)
    * @param {object} opts {questions: db.questions, confirmCommon: true|false|undefined(미확인)}
    * @returns {{text,base,status,attached,needsConfirm,length,exceeded,redpenLimited,message,redpenMessage}}
-   *   status: none | duplicate | needs_confirm | declined | applied
+   *   status: none | duplicate | needs_confirm | declined | applied | not_applicable(사용자가 적용 문항에서 뺐음)
    */
   function composeQuestionText(question, round, baseText, opts) {
     var o = opts || {};
@@ -357,7 +368,15 @@
       out.status = "duplicate";
       return out;
     }
-    if (!commonTextBelongsToQuestion(question, round, o.questions)) {
+    var scoped = commonScopeOf(round, common);
+    if (scoped) {
+      // 4단계(요구 11.2·11.6): 사용자가 적용 문항을 정한 지문은 확인창 없이 그 문항에만 붙인다.
+      if (scoped.indexOf(Number(question.sourceQuestionNo)) < 0) {
+        out.status = "not_applicable";
+        return out;
+      }
+      out.status = "applied";
+    } else if (!commonTextBelongsToQuestion(question, round, o.questions)) {
       if (o.confirmCommon === true) out.status = "applied";
       else if (o.confirmCommon === false) {
         out.status = "declined";
@@ -409,6 +428,7 @@
     describeAttachments: describeAttachments,
     composeForQuestion: composeForQuestion,
     composeQuestionText: composeQuestionText,
+    commonScopeOf: commonScopeOf,
     commonConfirmMessage: commonConfirmMessage,
     COMMON_SEPARATOR: COMMON_SEPARATOR,
     selectScoreBlock: selectScoreBlock,

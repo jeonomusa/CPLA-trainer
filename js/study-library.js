@@ -1439,6 +1439,7 @@
         review.scoreVerify = stored.gradingRubric && stored.gradingRubric.verify ? stored.gradingRubric.verify : null;
         review.visuals = stored.figureNotes || [];
         review.otherAssignments = restoreExclusions(stored.excludedSegments, review.segments, composed.documentText);
+        review.commonScope = stored.commonTextScope; // 4단계: 공통 지문 적용 문항 결정(지문값이 같을 때만 효력)
         // 미등록 회차는 임시저장 초안(문제·모범답안 수정 포함)을 되살린다. 저장 상태가 그때와 같을 때만 쓴다.
         if (!review.approved) {
           var saved = null;
@@ -1502,6 +1503,7 @@
           modelAnswerPages: q.sourceModelAnswerPages || [],
           warnings: recovered ? [{ code: "grading_rubric_recovered", message: "이 문항의 배점표를 이 기기에 남은 검토 구간에서 복구했습니다. 확인 후 저장해 주세요." }] : [],
           edited: !!q.edited,
+          structure: q.structure || undefined, // 4단계 구조(물음·공통 지문 범위)
         };
       })
       .sort(function (a, b) {
@@ -1759,6 +1761,7 @@
     return CORE.validateCompleteness({
       documentText: r.documentText || "", segments: r.segments || [], questions: r.drafts.questions || [], shared: r.drafts.shared || {},
       otherAssignments: r.otherAssignments || {}, round: r.roundMeta || {}, reviewedGaps: r.reviewedGaps || {},
+      commonQuestionNos: validCommonScope(r) || undefined,
     });
   }
 
@@ -2277,8 +2280,14 @@
       var prev = q[kind];
       q[kind] = value;
       markFieldEdited(q, kind);
-      if (kind === "question") CORE.dropScoreConfirm(q, prev, "scoreConfirmed");
+      if (kind === "question") afterQuestionEdit(q, prev);
     }
+  }
+
+  /** 문제 초안이 바뀐 뒤: 배점 표기가 바뀌었으면 배점 확인을 풀고(3.8), 구조 범위를 다시 찾는다(작업 4.12) */
+  function afterQuestionEdit(q, prev) {
+    CORE.dropScoreConfirm(q, prev, "scoreConfirmed");
+    if (q.structure) q.structure = CORE.carryStructure(q.structure, q.question);
   }
 
   /** 수정한 필드를 기록한다(§6.4·6.5 재추출 병합이 필드별로 보존할 수 있게). */
@@ -2362,6 +2371,7 @@
         : "") +
       completenessHtml(r, comp) +
       otherSegmentsHtml(r) +
+      commonScopeHtml(r) +
       '<div class="grid grid-cols-1 md:grid-cols-2 gap-4 items-start">' +
       '<div class="rank-1">' + leftPaneHtml() + viewerHtml() + "</div>" +
       '<div id="lib-review-right" class="min-w-0">' + rightPaneHtml() + "</div>" +
@@ -2570,6 +2580,7 @@
       '<div class="flex flex-wrap gap-1 mb-2">' + tabs + "</div>" +
       '<textarea id="lib-tab-text" oninput="CPLAStudyLibrary.onTextEdit(\'' + kind + '\',' + (sel.kind === "question" ? sel.no : "null") + ',this)" class="w-full h-56 md:h-72 p-3 rounded-xl border border-slate-200 bg-white text-[12px] leading-relaxed outline-none focus:ring-1 focus:ring-emerald-400 resize-y" placeholder="이 자료가 비어 있습니다. 직접 입력할 수 있습니다.">' + esc(text) + "</textarea>" +
       '<div class="flex items-center justify-between mt-1"><span class="text-[10px] text-slate-400">원문 ' + (text || "").length + '자 · 고친 내용은 승인본으로 저장, 원문은 보존</span><span id="lib-tab-count" class="text-[10px] text-slate-400">' + (text || "").length + "자</span></div>" +
+      (kind === "question" && q ? structureHtml(r, q.questionNo) : "") +
       scoreHtml +
       stateHtml +
       tailHtml +
@@ -2687,7 +2698,7 @@
         var prev = q.question;
         q.question = (q.question + "\n" + gap).trim();
         markFieldEdited(q, "question");
-        CORE.dropScoreConfirm(q, prev, "scoreConfirmed");
+        afterQuestionEdit(q, prev);
       }
     }
     persistDrafts(r);
@@ -2785,6 +2796,7 @@
         rec.commonText = keptOtherText(r) || undefined;
         rec.excludedSegments = excludedMarks(r);
       }
+      rec.commonTextScope = r.commonScope || undefined;
       rec.segments = (r.segments || []).map(function (s) {
         return { type: s.type, questionNo: s.questionNo, start: s.start, end: s.end, page: s.page, chars: s.chars, anchorsVerified: s.anchorsVerified !== false, repaired: !!s.repaired };
       });
@@ -2800,6 +2812,265 @@
     } catch (e) {
       r.draftSaveFailed = true; // 화면을 벗어나기 전에 알린다(leaveWarning)
     }
+  }
+
+  // ---------------------------------------------------------------- 4단계: 문항 구조·공통 지문 적용 범위 (작업 4.11, 요구 9·10·11)
+
+  function structApi() {
+    return root.CPLAStudyStructure || null;
+  }
+
+  /**
+   * 구조를 붙일 문항과 기준 텍스트. 미등록 회차는 검토 초안(등록 때 함께 저장), 등록한 회차는 등록 문항 레코드다.
+   * 등록 문항의 구조는 바로 저장하고 문제 본문은 바꾸지 않는다(검토 초안에서 고친 문제는 등록 문항에 반영되지 않으므로 레코드 본문을 기준으로 한다).
+   */
+  function structTarget(r, no) {
+    var d = r && draftFor(no);
+    if (!d) return null;
+    if (!r.approved) return { holder: d, text: String(d.question || ""), record: false };
+    var rec = (db().questions || []).filter(function (q) {
+      return q && q.sourceRoundId === r.roundId && (!q.sourceMaterialId || q.sourceMaterialId === r.materialId) && q.sourceQuestionNo === no;
+    })[0];
+    return rec ? { holder: rec, text: String(rec.question || ""), record: true } : null;
+  }
+
+  async function saveStructure(r, t, structure) {
+    if (structure) t.holder.structure = structure;
+    else delete t.holder.structure;
+    if (t.record) saveDbFor(r); // 2E 분리 회차는 화면을 연 때의 판을 넘겨 다른 기기의 수정을 덮지 않는다
+    else await persistDrafts(r);
+    renderReviewPanes();
+  }
+
+  function structOf(t) {
+    var st = t.holder.structure;
+    return st && st.status === "confirmed" && !st.single ? JSON.parse(JSON.stringify(st)) : { v: 1, status: "confirmed", passage: null, parts: [] };
+  }
+
+  function nextPartId(st) {
+    var n = 1;
+    var ids = (st.parts || []).map(function (p) { return p.partId; });
+    while (ids.indexOf("p" + n) >= 0) n++;
+    return "p" + n;
+  }
+
+  /** [제안대로 확인] 결정론 제안을 사용자가 확인한다(요구 10.9). 확인 전에는 응시 단위가 아니다 */
+  async function structConfirm(no) {
+    var r = S.review, SA = structApi(), t = structTarget(r, no);
+    if (!SA || !t) return;
+    var p = SA.proposeStructure(t.text);
+    if (!p.parts.length) return toast("확인할 물음 후보가 없습니다. 물음이 있으면 직접 지정해 주세요.");
+    await saveStructure(r, t, { v: 1, status: "confirmed", passage: p.passage, parts: p.parts });
+  }
+
+  /** [물음 없는 하나의 문제] 문항 전체만 응시 단위로 쓴다(요구 10.3) */
+  async function structSingle(no) {
+    var r = S.review, t = structTarget(r, no);
+    if (t) await saveStructure(r, t, { v: 1, status: "confirmed", single: true, parts: [] });
+  }
+
+  async function structClear(no) {
+    var r = S.review, t = structTarget(r, no);
+    if (t) await saveStructure(r, t, null);
+  }
+
+  /** 읽기 전용 원문에서 고른 영역(앞뒤 공백 제외). 화면 값이 기준 텍스트와 다르면(줄바꿈 형식 등) 위치를 믿을 수 없어 쓰지 않는다 */
+  function structSelection(t) {
+    var ta = el("lib-struct-src");
+    if (!ta || ta.value !== t.text) return null;
+    var s = ta.selectionStart, e = ta.selectionEnd;
+    if (typeof s !== "number" || typeof e !== "number") return null;
+    while (s < e && /\s/.test(t.text.charAt(s))) s++;
+    while (e > s && /\s/.test(t.text.charAt(e - 1))) e--;
+    return e > s ? { s: s, e: e } : null;
+  }
+
+  /** 직접 경계 지정(요구 10.10): kind = passage(공통 지문·사례) | part(물음 추가) | facts(선택한 물음의 추가 사실관계) */
+  async function structFromSelection(no, kind) {
+    var r = S.review, SA = structApi(), t = structTarget(r, no);
+    if (!SA || !t) return;
+    var sel = structSelection(t);
+    if (!sel) return toast("아래 원문에서 지정할 영역을 먼저 드래그해 선택해 주세요.");
+    var ref = SA.makeRangeRef(t.text, sel.s, sel.e);
+    if (!ref) return toast("선택한 영역을 범위로 만들 수 없습니다.");
+    var st = structOf(t);
+    if (kind === "passage") st.passage = ref;
+    else if (kind === "part") {
+      var overlap = st.parts.some(function (p) { return p.stem && p.stem.s < ref.e && ref.s < p.stem.e; });
+      if (overlap) return toast("이미 지정한 물음과 겹칩니다. 겹치는 물음을 빼고 다시 지정해 주세요.");
+      // 물음 이름은 원문 그대로 쓴다(요구 10.6): 선택 영역 첫 줄의 앞부분
+      var label = t.text.slice(sel.s, sel.e).split("\n")[0].trim().slice(0, 20);
+      st.parts.push({ partId: nextPartId(st), label: label, stem: ref, dependsOn: null, independent: null });
+      st.parts.sort(function (a, b) { return (a.stem ? a.stem.s : 0) - (b.stem ? b.stem.s : 0); });
+    } else if (kind === "facts") {
+      var pid = (el("lib-struct-part") || {}).value;
+      var part = st.parts.filter(function (p) { return p.partId === pid; })[0];
+      if (!part) return toast("추가 사실관계를 연결할 물음을 먼저 고르세요.");
+      part.extraFacts = ref;
+    } else return;
+    await saveStructure(r, t, st);
+  }
+
+  /** 선행 물음 의존(요구 10 설계 dependsOn): 값이 없으면 독립 물음이다 */
+  async function structSetDepends(no, partId, value) {
+    var r = S.review, t = structTarget(r, no);
+    if (!t || !t.holder.structure) return;
+    var st = structOf(t);
+    st.parts.forEach(function (p) {
+      if (p.partId !== partId) return;
+      p.dependsOn = value && value !== partId ? value : null;
+      p.independent = !p.dependsOn;
+    });
+    await saveStructure(r, t, st);
+  }
+
+  async function structRemovePart(no, partId) {
+    var r = S.review, t = structTarget(r, no);
+    if (!t || !t.holder.structure) return;
+    var st = structOf(t);
+    st.parts = st.parts.filter(function (p) { return p.partId !== partId; });
+    st.parts.forEach(function (p) {
+      if (p.dependsOn === partId) { p.dependsOn = null; p.independent = null; }
+    });
+    await saveStructure(r, t, st.parts.length || st.passage ? st : null);
+  }
+
+  /** 원문 위에 공통 지문·물음·추가 사실관계를 색으로 구분해 보인다. 겹치는 표시는 앞의 것만 칠한다 */
+  function structPreviewHtml(text, st) {
+    var marks = [];
+    if (st.passage) marks.push({ r: st.passage, cls: "bg-amber-100", tag: "공통 지문" });
+    (st.parts || []).forEach(function (p) {
+      if (p.stem) marks.push({ r: p.stem, cls: "bg-indigo-100", tag: p.label || p.partId });
+      if (p.extraFacts) marks.push({ r: p.extraFacts, cls: "bg-emerald-100", tag: "추가 사실관계" });
+    });
+    marks.sort(function (a, b) { return a.r.s - b.r.s; });
+    var out = "", at = 0;
+    marks.forEach(function (m) {
+      if (m.r.s < at || m.r.e > text.length) return;
+      out += esc(text.slice(at, m.r.s)) + '<mark class="' + m.cls + ' rounded px-0.5" title="' + esc(m.tag) + '">' + esc(text.slice(m.r.s, m.r.e)) + "</mark>";
+      at = m.r.e;
+    });
+    return out + esc(text.slice(at));
+  }
+
+  function structureHtml(r, no) {
+    var SA = structApi();
+    var t = SA && structTarget(r, no);
+    if (!t || !t.text.trim()) return "";
+    var st = t.holder.structure || null;
+    var confirmed = SA.isConfirmed(st);
+    var prop = SA.proposeStructure(t.text);
+    var shown = confirmed ? st : prop;
+    var head = !st
+      ? "미지정 · 문항 전체를 하나의 문제로 응시합니다"
+      : confirmed
+        ? st.single ? "확인됨 · 물음 없는 하나의 문제" : "확인됨 · 물음 " + (st.parts || []).length + "개"
+        : "확인 필요 · 문제가 바뀌어 지정한 범위를 다시 찾지 못했습니다. 다시 지정해 주세요(그 전에는 물음 단위로 쓰지 않습니다)";
+    var btn = function (on, label, cls) {
+      return '<button onclick="' + on + '" class="px-2 py-1 rounded-lg text-[10px] font-bold ' + (cls || "bg-white border border-slate-200 text-slate-700 hover:bg-slate-50") + '">' + esc(label) + "</button>";
+    };
+    var parts = confirmed && !st.single ? st.parts || [] : [];
+    var partRows = parts.map(function (p) {
+      var opts = '<option value="">선행 물음 없음</option>' + parts.filter(function (x) { return x.partId !== p.partId; }).map(function (x) {
+        return '<option value="' + esc(x.partId) + '"' + (p.dependsOn === x.partId ? " selected" : "") + ">" + esc(x.label || x.partId) + " 이후</option>";
+      }).join("");
+      return '<li class="flex flex-wrap items-center gap-1.5 text-[11px]">' +
+        '<span class="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-800 font-bold">' + esc(p.label || p.partId) + "</span>" +
+        '<span class="text-slate-500">' + (p.stem ? p.stem.e - p.stem.s : 0) + "자" + (typeof p.maxScore === "number" ? " · " + p.maxScore + "점" : "") + (p.extraFacts ? " · 추가 사실관계 있음" : "") + "</span>" +
+        '<select onchange="CPLAStudyLibrary.structSetDepends(' + no + ",'" + esc(p.partId) + "',this.value)\" class=\"px-1 py-0.5 rounded border border-slate-200 text-[10px]\">" + opts + "</select>" +
+        btn("CPLAStudyLibrary.structRemovePart(" + no + ",'" + esc(p.partId) + "')", "빼기") +
+        "</li>";
+    }).join("");
+    return (
+      '<div class="mt-3 p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2">' +
+      '<div class="flex flex-wrap items-center justify-between gap-2"><p class="text-[11px] font-extrabold text-slate-800">문항 구조(물음·공통 지문)</p>' +
+      '<span class="text-[10px] ' + (confirmed ? "text-emerald-700" : st ? "text-rose-700" : "text-slate-500") + ' font-bold">' + esc(head) + "</span></div>" +
+      (t.record ? '<p class="text-[10px] text-slate-500">등록된 문항의 본문 기준입니다. 지정하면 바로 저장되고 문제 본문은 바뀌지 않습니다.</p>' : "") +
+      (!confirmed && prop.parts.length ? '<p class="text-[10px] text-slate-600">자동 제안(원문 표지 기준, 확인 전): 물음 ' + prop.parts.length + "개" + (prop.passage ? " · 공통 지문 " + (prop.passage.e - prop.passage.s) + "자" : "") + "</p>" : "") +
+      (confirmed ? "" : prop.reasons.map(function (x) { return '<p class="text-[10px] text-amber-800">· ' + esc(x.message) + "</p>"; }).join("")) +
+      '<div class="max-h-40 overflow-y-auto p-2 rounded-lg bg-white border border-slate-200 text-[11px] leading-relaxed whitespace-pre-wrap">' + structPreviewHtml(t.text, shown) + "</div>" +
+      '<p class="text-[10px] text-slate-400"><span class="px-1 rounded bg-amber-100">공통 지문</span> <span class="px-1 rounded bg-indigo-100">물음</span> <span class="px-1 rounded bg-emerald-100">추가 사실관계</span></p>' +
+      '<div class="flex flex-wrap gap-1.5">' +
+      (!confirmed && prop.parts.length ? btn("CPLAStudyLibrary.structConfirm(" + no + ")", "제안대로 확인", "bg-emerald-600 text-white border border-emerald-600") : "") +
+      btn("CPLAStudyLibrary.structSingle(" + no + ")", "물음 없는 하나의 문제로 확인") +
+      (st ? btn("CPLAStudyLibrary.structClear(" + no + ")", "구조 지정 취소") : "") +
+      "</div>" +
+      (partRows ? '<ul class="space-y-1">' + partRows + "</ul>" : "") +
+      '<details class="text-[11px]"><summary class="cursor-pointer font-bold text-slate-700">직접 경계 지정</summary>' +
+      '<p class="text-[10px] text-slate-500 mt-1">아래 원문에서 영역을 드래그한 뒤 버튼을 누르세요. 원문은 바뀌지 않고 위치만 저장됩니다.</p>' +
+      '<textarea id="lib-struct-src" readonly class="w-full h-32 mt-1 p-2 rounded-lg border border-slate-200 bg-white text-[11px] leading-relaxed">' + esc(t.text) + "</textarea>" +
+      '<div class="flex flex-wrap items-center gap-1.5 mt-1">' +
+      btn("CPLAStudyLibrary.structFromSelection(" + no + ",'passage')", "선택 영역 → 공통 지문") +
+      btn("CPLAStudyLibrary.structFromSelection(" + no + ",'part')", "선택 영역 → 물음 추가") +
+      (parts.length
+        ? '<select id="lib-struct-part" class="px-1 py-0.5 rounded border border-slate-200 text-[10px]">' + parts.map(function (p) { return '<option value="' + esc(p.partId) + '">' + esc(p.label || p.partId) + "</option>"; }).join("") + "</select>" +
+          btn("CPLAStudyLibrary.structFromSelection(" + no + ",'facts')", "선택 영역 → 이 물음의 추가 사실관계")
+        : "") +
+      "</div></details>" +
+      "</div>"
+    );
+  }
+
+  /** 지금 회차의 공통 지문(등록 때 저장할 값과 같다) */
+  function currentCommon(r) {
+    if ((r.segments || []).length) return keptOtherText(r);
+    return String((findRound(r.roundId, r.materialId) || {}).commonText || "").trim();
+  }
+
+  /** 효력이 있는 공통 지문 적용 문항 번호 목록. 지정할 때와 공통 지문이 다르면 null */
+  function validCommonScope(r) {
+    var sc = r && r.commonScope;
+    var common = sc ? currentCommon(r) : "";
+    return sc && Array.isArray(sc.questionNos) && common && sc.mark === CORE.gapMark(common) ? sc.questionNos.slice() : null;
+  }
+
+  /** 공통 지문을 붙일 문항을 정한다(요구 11.2·11.6). 문항 텍스트에 사본을 만들지 않고, 결정은 공통 지문의 지문값에 묶는다 */
+  async function setCommonScope(no, on) {
+    var r = S.review;
+    var common = r && currentCommon(r);
+    if (!common) return;
+    var nos = validCommonScope(r) || [];
+    if (no === "all") nos = (r.drafts.questions || []).map(function (q) { return q.questionNo; });
+    else {
+      nos = nos.filter(function (n) { return n !== no; });
+      if (on) nos.push(no);
+    }
+    r.commonScope = { questionNos: nos.sort(function (a, b) { return a - b; }), mark: CORE.gapMark(common) };
+    await persistDrafts(r);
+    renderStep3();
+  }
+
+  async function clearCommonScope() {
+    var r = S.review;
+    if (!r) return;
+    r.commonScope = undefined;
+    await persistDrafts(r);
+    renderStep3();
+  }
+
+  function commonScopeHtml(r) {
+    var common = currentCommon(r);
+    if (!common || !r.drafts) return "";
+    var nos = validCommonScope(r);
+    var status = nos
+      ? "지정함 · 체크한 문항에만 붙이고, 시험을 시작할 때 다시 묻지 않습니다."
+      : r.commonScope
+        ? "공통 지문이 바뀌어 이전 지정은 쓰지 않습니다. 다시 지정해 주세요."
+        : "미지정 · 이 회차의 문항이 둘 이상이면 시험을 시작할 때마다 포함 여부를 묻습니다.";
+    var boxes = (r.drafts.questions || []).map(function (q) {
+      var on = !!nos && nos.indexOf(q.questionNo) >= 0;
+      return '<label class="flex items-center gap-1 text-[11px] font-bold text-slate-700"><input type="checkbox" ' + (on ? "checked" : "") + ' onchange="CPLAStudyLibrary.setCommonScope(' + q.questionNo + ',this.checked)"> 제' + q.questionNo + "문</label>";
+    }).join("");
+    return (
+      '<div class="p-3 rounded-xl bg-amber-50 border border-amber-100 space-y-1.5">' +
+      '<p class="text-[12px] font-extrabold text-slate-800">공통 지문 적용 문항 <span class="text-[10px] font-bold text-slate-500">' + common.length.toLocaleString() + "자</span></p>" +
+      '<p class="text-[10px] ' + (nos ? "text-emerald-700" : "text-amber-800") + '">' + esc(status) + "</p>" +
+      '<p class="text-[10px] text-slate-500 max-h-16 overflow-y-auto whitespace-pre-wrap">' + esc(common.slice(0, 200)) + (common.length > 200 ? "…" : "") + "</p>" +
+      '<div class="flex flex-wrap items-center gap-3">' + boxes +
+      '<button onclick="CPLAStudyLibrary.setCommonScope(\'all\',true)" class="px-2 py-1 rounded-lg bg-white border border-slate-200 text-[10px] font-bold">모든 문항</button>' +
+      (r.commonScope ? '<button onclick="CPLAStudyLibrary.clearCommonScope()" class="px-2 py-1 rounded-lg bg-white border border-slate-200 text-[10px] font-bold">지정 취소</button>' : "") +
+      "</div></div>"
+    );
   }
 
   // ---------------------------------------------------------------- STEP 4 · 등록
@@ -2865,6 +3136,7 @@
       // 공통 지문으로 유지한 미배정 구간(H7, §8.6). 구간이 없으면 저장된 지문을 지우지 않는다.
       commonText: (r.segments || []).length ? keptOtherText(r) || undefined : (findRound(r.roundId, r.materialId) || {}).commonText,
       excludedSegments: (r.segments || []).length ? excludedMarks(r) : (findRound(r.roundId, r.materialId) || {}).excludedSegments,
+      commonTextScope: r.commonScope || undefined, // 4단계: 공통 지문 적용 문항
     };
     var questions = (r.drafts.questions || [])
       .map(function (q, i) {
@@ -2905,6 +3177,7 @@
           sourceOriginalQuestion: CORE.originalCopyFor(q.question, q.originalQuestion),
           sourceOriginalModelAnswer: CORE.originalCopyFor(q.modelAnswer, q.originalModelAnswer),
           edited: !!q.edited,
+          structure: q.structure || undefined, // 4단계: 사용자가 확인·지정한 물음 구조(범위 참조만, 텍스트 사본 없음)
           createdAt: nowIso(),
         };
       })
@@ -3216,6 +3489,14 @@
     confirmScore: confirmScore,
     unconfirmScore: unconfirmScore,
     assignOtherSegment: assignOtherSegment,
+    structConfirm: structConfirm,
+    structSingle: structSingle,
+    structClear: structClear,
+    structFromSelection: structFromSelection,
+    structSetDepends: structSetDepends,
+    structRemovePart: structRemovePart,
+    setCommonScope: setCommonScope,
+    clearCommonScope: clearCommonScope,
     viewerStep: viewerStep,
     viewerZoom: viewerZoom,
     jumpToPage: jumpToPage,

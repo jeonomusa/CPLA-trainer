@@ -719,6 +719,41 @@ PO 결정(3단계 착수 지시)을 반영했다. 서버리스 함수·의존성
 - 분리 회차(2E)는 회차 내용 전체를 비교하므로 이 필드가 바뀌면 새 판이 된다(자동 테스트로 확인). 규칙은 `round`를 map으로만 검사하므로 규칙 변경은 필요 없다고 판단했지만 실제 규칙 요청으로는 확인하지 않았다.
 - 늘어나는 크기는 합성 측정에서 회차 문서당 1KiB 미만이다. 실제 PDF 회차 크기는 측정하지 않았다.
 
+## 4단계: 계층 구조 구현 설계 (PO 승인, 작업 4.1~4.12)
+
+PO가 3단계를 조건부 승인하고 4단계 착수를 승인했다. 서버리스 함수·의존성·Firestore 규칙·채점 엔진·보호 대상 파일·`js/app.js`는 바꾸지 않았다. AI 호출은 없다.
+
+### 순수 모듈 `js/study-structure.js` (4.1·4.3·4.6)
+
+- `makeRangeRef(text, s, e)`: `RangeRef = { s, e, startQuote, endQuote, hash }`. 인용은 공백을 뺀 구간의 앞·뒤 16자, `hash`는 공백을 뺀 구간의 FNV-1a 8자(`CPLARubricVerify.textHash`) + `.` + 그 길이다. 공백 규칙은 `CPLAPdfExtract.buildNormIndex`와 같다.
+- `resolveRangeRef(text, ref)`: 같은 위치의 해시가 같으면 `ok`, 시작 인용 위치 중 해시가 같은 구간이 정확히 하나면 `moved`(새 위치), 그 밖은 `needs_review`. 둘 이상이면 고르지 않는다.
+- `shiftRanges(refs, {from, by, removed})`: 편집의 위치 이동값으로 범위를 옮긴다. `insertScoreLine`의 `shift`를 그대로 받는다. 편집이 범위 안쪽에 걸리면 `needs_review`.
+- `proposeStructure(questionText)`: 설계 "물음·설문 판별" 표의 1·2단계 규칙. 명시적 표지는 줄 맨 앞에 있을 때만 쓴다(줄 중간의 "물음 1에서"는 표지가 아님). 숫자 표지는 줄 맨 앞·사례 본문 이후·블록마다 "(N점)" 또는 질문 어미·1부터 연속·2개 이상을 모두 만족하는 형식만 후보로 내고, 둘 이상 형식이 만족하면 먼저 나오는 형식을 쓴다. 조건을 일부만 만족하면 후보 없이 `needsReview`와 사유를 돌려준다. 물음 이름(`label`)은 원문 표지 그대로다. 블록의 "(N점)"이 하나일 때만 `maxScore`를 둔다.
+- `revalidateStructure(structure, text)`: 모든 범위를 다시 찾아 `moved`는 갱신하고, 하나라도 못 찾으면 `status: 'needs_review'`와 `lost`(물음 id 목록)로 잠근다. 확인 필요는 자동으로 확인됨이 되지 않는다.
+- `buildExamTree(db)`: `{ rounds: [회차 > 문항 > 물음], legacy: [직접 등록 문제] }`. 물음 노드는 `status: 'confirmed'`이고 `single`이 아닌 구조의 물음만 만든다. 배점은 레코드 값(없으면 null)이다. 주제 필드는 레코드에 없어 만들지 않는다. 화면 연결은 6.14·7.1이다.
+
+### 데이터 (모두 선택 필드, 기존 레코드는 그대로 읽는다)
+
+- 문항 `structure = { v: 1, status: 'confirmed'|'needs_review', single?: true, passage?: RangeRef|null, parts: [{ partId, label, stem: RangeRef, extraFacts?: RangeRef, maxScore?, dependsOn: partId|null, independent: true|false|null }], lost?: string[] }`. 범위는 모두 그 문항의 `question` 텍스트를 가리킨다. 텍스트 사본은 없다(Property 30).
+- 회차 `commonTextScope = { questionNos: number[], mark }`: 회차 공통 지문(`commonText`)을 붙일 문항. `mark`는 지정할 때 공통 지문의 `gapMark`이고, 공통 지문이 바뀌면 지정은 효력이 없다(기존 확인창 경로로 돌아간다). 이 필드는 처음 데이터 모델에 없었다. `commonText`에는 소속 문항 표시가 없어서(2.25 `commonTextBelongsToQuestion`) 정확한 연결에 필요해 더했다.
+- 기존 회차·문항은 열기만 해서는 바뀌지 않는다. 구조를 자동으로 만들거나 기존 데이터를 옮기지 않는다(요구 9.5). 구조가 없으면 기존처럼 문항 전체를 하나의 문제로 응시한다(요구 9.4).
+
+### 연결
+
+- **검토 화면(4.11):** 문제 탭에 '문항 구조' 패널. 자동 제안(확인 전)과 확정 구조를 색으로 구분해 보이고, [제안대로 확인]·[물음 없는 하나의 문제로 확인]·[구조 지정 취소], 읽기 전용 원문에서 선택한 영역으로 공통 지문·물음·추가 사실관계 지정, 물음별 선행 물음을 고른다. 화면 값이 기준 텍스트와 다르면(줄바꿈 형식) 선택 위치를 쓰지 않는다. 회차에 공통 지문이 있으면 '공통 지문 적용 문항' 체크 목록을 보인다.
+- **저장:** 미등록 회차는 검토 초안(임시저장 포함)에 두고 등록 때 문항 레코드에 넣는다. 등록한 회차는 등록 문항 레코드의 본문을 기준으로 지정해 바로 저장하고 본문은 바꾸지 않는다(검토 초안의 본문 수정은 등록 문항에 반영되지 않으므로). 공통 지문 적용 문항은 회차 레코드에 바로 저장한다. 2E 분리 회차는 화면을 연 때의 판을 넘겨 저장하며, 내용 비교로 새 판이 된다.
+- **응시(문항 단위):** `composeQuestionText`가 유효한 `commonTextScope`를 보면 지정 문항에는 확인창 없이 붙이고(`applied`), 뺀 문항에는 붙이지 않는다(`not_applicable`). 지정이 없거나 무효면 기존과 같다. `app.js`는 그대로다.
+- **완전성(3.6 보완):** `validateCompleteness`가 `commonQuestionNos`를 받으면 지정에서 뺀 문항의 앞 지문 참조만 경고한다.
+- **편집 재검증(4.12):** 문제 텍스트가 바뀌는 경로마다 `CPLAStudyCore.carryStructure`(= `revalidateStructure`)를 부른다. 문제 관리 수정(`markEdited`, `app.js saveExamEdit`가 이미 부름), 검토 화면 입력, 미배정 구간의 문항 포함, AI 재분리 병합(`mergeReextraction`, 이전 구조를 이어 씀), 재등록 병합(`mergeRegisteredQuestionsDetailed`, 새 등록에 구조가 없으면 기존 문항의 구조를 이어 씀). 구조 모듈이 없으면 확인 필요로 잠근다.
+
+### 이번에 하지 않은 것 (설계와의 차이)
+
+- **교차 문항 지문 참조(`roundPassageRef`, 요구 11.6):** 응시 문자열에 넣으려면 참조 범위를 못 찾을 때 응시를 막는 경로가 필요하다. 지금 `startExam`은 `exceeded`만 막으므로 `app.js` 변경 또는 5단계 `resolveScope`가 필요해 5단계로 넘긴다. 같은 회차의 여러 문항에 붙는 공통 지문은 `commonTextScope`로 처리했다.
+- **물음별 모범답안 범위(`parts[].modelAnswer`), 강사 자료 범위 맵(`scopeMap`):** 5단계(5.3·5.10). `shiftRanges`는 준비돼 있다.
+- **물음 단위 응시:** 5·6단계. 지금은 구조를 저장·표시·재검증만 하고 채점 요청은 바뀌지 않는다.
+- **물음 표지 규칙의 실제 PDF 확인:** 4단계 승인 조건이지만 작업 환경에 실제 PDF가 없다. 합성 데이터로만 검증했다.
+- Firestore 규칙: 새 필드는 `round` map·`questions` list 안에 있어 규칙 변경이 필요 없다고 판단했다. 실제 요청으로는 확인하지 않았다.
+
 ## 상세 설계
 
 ### 범위 참조 무결성 (Requirement 25)

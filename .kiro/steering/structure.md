@@ -25,6 +25,7 @@ description: CPLA TRAINER의 디렉터리와 파일별 역할, 모듈 연결 방
 ## 학습자료실
 - `js/study-library.js`: 화면과 4단계 등록 마법사. 앱 DB의 `studyMaterials`, `studyRounds`를 읽고 쓴다.
 - `js/study-core.js`: 순수 규칙(용량 한도, 해시 중복 방지, 회차 범위, 상태 문구).
+- `js/study-structure.js`(4단계): 회차·문항·물음 계층의 순수 규칙. 물음 후보 제안(`proposeStructure`), 범위 참조(`makeRangeRef`·`resolveRangeRef`·`shiftRanges`), 구조 재검증(`revalidateStructure`), 모의고사 트리(`buildExamTree`). `window.CPLAStudyStructure`.
 - `js/study-idb.js`: IndexedDB 저장소(계정별 DB 이름).
 - `js/study-adapter.js`: 학습자료를 채점 요청의 `rubric` 문자열로 조합. 28,000자를 넘으면 자르지 않고 초과로 알린다.
 - `js/rubric-verify.js`: 배점표 숫자를 코드로 검증.
@@ -49,4 +50,4 @@ description: CPLA TRAINER의 디렉터리와 파일별 역할, 모듈 연결 방
 `grounding.test.mjs`, `redpen.test.mjs`, `study-library.test.mjs`, `study-library-phase2.test.mjs`. 브라우저 배포 파일을 `vm`으로 그대로 읽어 검증한다. 보조: `aggregate-grounding-log.mjs`.
 
 ## 스크립트 로드 순서
-`config` → `sheet-layout` → `pdf-extract` → `rubric-verify` → `study-core` → `storage-split` → `study-idb` → `study-adapter` → `exam-session` → `account-guard` → `attempt-store` → `library-store` → `data-reset` → `app` → `grading-pipeline` → `study-library` → `redpen-matcher` → `redpen` → `firebase`(모듈). 순서를 바꾸면 전역 객체 참조가 깨질 수 있다.
+`config` → `sheet-layout` → `pdf-extract` → `rubric-verify` → `study-core` → `study-structure` → `storage-split` → `study-idb` → `study-adapter` → `exam-session` → `account-guard` → `attempt-store` → `library-store` → `data-reset` → `app` → `grading-pipeline` → `study-library` → `redpen-matcher` → `redpen` → `firebase`(모듈). 순서를 바꾸면 전역 객체 참조가 깨질 수 있다.

@@ -243,8 +243,21 @@
     if (r[originalField] == null) r[originalField] = r[field];
     r[field] = nextValue;
     r.edited = true;
-    if (field === "question") dropScoreConfirm(r, record[field], "originalMaxScoreConfirmed");
+    if (field === "question") {
+      dropScoreConfirm(r, record[field], "originalMaxScoreConfirmed");
+      if (r.structure) r.structure = carryStructure(r.structure, nextValue); // 작업 4.12: 문제가 바뀌면 물음 범위를 다시 찾는다
+    }
     return r;
+  }
+
+  /**
+   * 문제 텍스트가 바뀐 레코드의 구조(4단계)를 새 텍스트에 맞춰 다시 검증한다(요구 25.2~25.4).
+   * 구조 모듈(js/study-structure.js)이 없으면 범위를 확인할 수 없으므로 확인 필요로 잠근다.
+   */
+  function carryStructure(structure, text) {
+    var S = root.CPLAStudyStructure;
+    if (S && S.revalidateStructure) return S.revalidateStructure(structure, text);
+    return Object.assign({}, structure, { status: "needs_review" });
   }
 
   /**
@@ -354,6 +367,9 @@
           if (nq[f] !== dup[f]) conflicts.push({ id: dup.id, questionNo: dup.sourceQuestionNo, field: f });
         });
         dropScoreConfirm(merged, nq.question, "originalMaxScoreConfirmed"); // 유지한 사용자 수정본의 배점 표기가 확인한 지문과 다르면 확인 해제
+        // 4단계 구조: 새 등록에 없으면 기존 문항의 결정을 이어 쓰고, 어느 쪽이든 최종 문제 텍스트에서 범위를 다시 찾는다.
+        var st = merged.structure !== undefined ? merged.structure : dup.structure;
+        if (st) merged.structure = carryStructure(st, merged.question);
         next[idx] = merged;
       } else {
         next.push(nq);
@@ -383,6 +399,7 @@
       });
       out.edited = !!(prior.edited || editedFields.length);
       out.editedFields = editedFields.slice();
+      if (prior.structure) out.structure = carryStructure(prior.structure, out.question); // 작업 4.12: 재추출 뒤 범위 재검증
       return out;
     });
   }
@@ -909,10 +926,12 @@
       }
       keptPassage += t;
     });
+    // 4단계: 사용자가 공통 지문의 적용 문항을 정했으면(commonQuestionNos) 그 밖의 문항에는 공통 지문이 없는 것으로 본다.
+    var scopeNos = Array.isArray(o.commonQuestionNos) ? o.commonQuestionNos : null;
     qs.forEach(function (q) {
       var text = String(q.question || "");
       var m = PASSAGE_REF_RE.exec(text);
-      if (m && m.index < 100 && !keptPassage)
+      if (m && m.index < 100 && !(keptPassage && (!scopeNos || scopeNos.indexOf(q.questionNo) >= 0)))
         add("passage", "warn", "passage_reference_unresolved", "제" + q.questionNo + "문이 '" + m[0] + "'을(를) 가리키지만 함께 등록할 공통 지문이 없습니다. 지문 구간을 확인해 주세요.", q.questionNo);
     });
 
@@ -1202,6 +1221,7 @@
     originalOf: originalOf,
     markEdited: markEdited,
     dropScoreConfirm: dropScoreConfirm,
+    carryStructure: carryStructure,
     normalizeHash: normalizeHash,
     findDuplicateMaterial: findDuplicateMaterial,
     findDuplicateQuestion: findDuplicateQuestion,
