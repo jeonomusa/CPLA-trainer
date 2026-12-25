@@ -243,7 +243,25 @@
     if (r[originalField] == null) r[originalField] = r[field];
     r[field] = nextValue;
     r.edited = true;
+    if (field === "question") dropScoreConfirm(r, record[field], "originalMaxScoreConfirmed");
     return r;
+  }
+
+  /**
+   * 배점 표기("N점", "총 N점") 목록. 확인 뒤의 수정이 배점에 영향을 주는지 가리는 비교 키다.
+   * shortcut: "점"이 없는 배점 표기(예: "배점 30")의 변경은 알아채지 못한다. 그런 자료가 나오면 표기를 더한다.
+   */
+  function scoreMarks(text) {
+    var s = String(text || "").replace(/[０-９]/g, function (ch) { return String("０１２３４５６７８９".indexOf(ch)); });
+    return (s.match(/(?:총\s*)?\d+(?:\.\d+)?\s*점/g) || []).join("|").replace(/\s/g, "");
+  }
+
+  /** 배점을 확인한 뒤 문제의 배점 표기가 바뀌었으면 확인을 푼다. 값은 새 지문의 확정 판독값(없으면 null)으로 되돌린다 */
+  function dropScoreConfirm(record, prevQuestion, flag) {
+    if (!record[flag] || scoreMarks(prevQuestion) === scoreMarks(record.question)) return;
+    var d = detectOriginalScore(record.question);
+    record.originalMaxScore = d.status === "determined" ? d.value : null;
+    record[flag] = false;
   }
 
   // ---------------------------------------------------------------- 2. 원본 해시 중복
@@ -335,6 +353,7 @@
           merged.edited = true;
           if (nq[f] !== dup[f]) conflicts.push({ id: dup.id, questionNo: dup.sourceQuestionNo, field: f });
         });
+        dropScoreConfirm(merged, nq.question, "originalMaxScoreConfirmed"); // 유지한 사용자 수정본의 배점 표기가 확인한 지문과 다르면 확인 해제
         next[idx] = merged;
       } else {
         next.push(nq);
@@ -539,6 +558,66 @@
   }
 
   /**
+   * 원본 배점 판독(작업 3.8, 요구 29.1·29.2·29.4, 기술 검토 N9).
+   *  - "총 N점"이 한 값으로만 있으면 그 값(determined).
+   *  - 총점 표기 없이 "(N점)"이 하나뿐이고 문항 머리(제N문 바로 뒤)나 문항 끝에 있으면 그 값(determined).
+   *  - 총점 표기 없이 물음 배점만 여러 개 있거나 위치가 애매하면 확인 필요(needs_review). 첫 물음 배점·합계를 문항 배점으로 쓰지 않는다.
+   *  - 물음 배점 합이 총점과 다르면 경고만 한다(값은 고치지 않는다).
+   * determined도 등록 전에 사용자 확인을 받는다(originalMaxScoreConfirmed). 이 함수는 판독만 한다.
+   * @returns {{status:'determined'|'needs_review'|'none', value:number|null, source:string|null, parts:number[], partSum:number|null, warnings:Array}}
+   */
+  function detectOriginalScore(text) {
+    var s = String(text || "")
+      .replace(/[０-９]/g, function (ch) { return String("０１２３４５６７８９".indexOf(ch)); })
+      .replace(/（/g, "(")
+      .replace(/）/g, ")");
+    var totals = [];
+    var m;
+    var totalRe = /총\s*(\d+(?:\.\d+)?)\s*점/g;
+    while ((m = totalRe.exec(s)) !== null) totals.push(toNum(m[1]));
+    var marks = [];
+    var markRe = /\(\s*(\d+(?:\.\d+)?)\s*점\s*\)/g;
+    while ((m = markRe.exec(s)) !== null) marks.push({ points: toNum(m[1]), index: m.index, end: m.index + m[0].length });
+    var parts = marks.map(function (x) { return x.points; });
+    var partSum = parts.length ? Math.round(parts.reduce(function (a, b) { return a + b; }, 0) * 100) / 100 : null;
+    var out = { status: "none", value: null, source: null, parts: parts, partSum: partSum, warnings: [] };
+    var distinct = totals.filter(function (v, i, a) { return a.indexOf(v) === i; });
+    if (distinct.length === 1) {
+      out.status = "determined";
+      out.value = distinct[0];
+      out.source = "total";
+      if (parts.length && partSum !== out.value)
+        out.warnings.push({ code: "part_sum_mismatch", message: "물음 배점의 합(" + partSum + "점)이 문항 배점(" + out.value + "점)과 다릅니다. 자동으로 보정하지 않습니다. 원문을 확인해 주세요." });
+      return out;
+    }
+    if (distinct.length > 1) {
+      out.status = "needs_review";
+      out.source = "total";
+      out.warnings.push({ code: "multiple_totals", message: "총점 표기가 여러 값(" + distinct.join("점, ") + "점)으로 있어 문항 배점을 하나로 정하지 못했습니다." });
+      return out;
+    }
+    if (!marks.length) return out;
+    if (marks.length === 1) {
+      var only = marks[0];
+      var head = /^\s*제\s*\d+\s*문[.\s]*$/.test(s.slice(0, only.index)) || only.index === 0;
+      var tail = /^[\s.\])】>]*(?:\[[^\]]*\]\s*)*$/.test(s.slice(only.end));
+      if (head || tail) {
+        out.status = "determined";
+        out.value = only.points;
+        out.source = head ? "question_head" : "question_end";
+        return out;
+      }
+    }
+    out.status = "needs_review";
+    out.source = "parts";
+    out.warnings.push({
+      code: "parts_only",
+      message: "총점 표기 없이 물음 배점(" + parts.join("점, ") + "점)만 있습니다. 첫 물음 배점이나 합계를 문항 배점으로 자동 적용하지 않습니다. 원본 배점을 확인해 주세요.",
+    });
+    return out;
+  }
+
+  /**
    * 회차 구간(문제·모범답안·채점평·배점표·수험생 답안) → 등록용 문항 초안.
    *
    * 핵심 규칙(§10.2 STEP4, δ): 강사 채점평과 회차 전체 배점표는 **문항별로 복사하지 않는다.**
@@ -627,7 +706,8 @@
           modelAnswer: modelAnswer,
           instructorFeedback: feedback,
           gradingRubric: scoreTable,
-          originalMaxScore: parseStatedScore(question),
+          // N9: 판독이 확정되지 않으면(물음 배점만 있음 등) 값을 두지 않는다. 확정값도 등록 전에 사용자 확인을 받는다.
+          originalMaxScore: (function (d) { return d.status === "determined" ? d.value : null; })(detectOriginalScore(question)),
           questionChars: question.length,
           modelAnswerChars: modelAnswer.length,
           warnings: ownWarnings,
@@ -661,6 +741,223 @@
       warnings: warnings,
       segmentCount: segs.length,
     };
+  }
+
+  // ---------------------------------------------------------------- 4-1. 추출 완전성 검사 (작업 3.6·3.10, 요구 8.1~8.5·2.5·2.6)
+
+  var SEGMENT_KIND_LABELS = { question: "문제", model_answer: "모범답안", instructor_feedback: "강사 채점평", score_table: "강사 배점표", student_answer: "수험생 답안", other: "미배정" };
+  var CHECK_LABELS = { textMatch: "원문 일치", coverage: "추출 범위 완전성", classification: "자료 유형 분류", membership: "문항 소속", passage: "공통 지문 포함" };
+  /** 선택 자료 상태 문구(요구 8.5, 2.6): 원본에 없는 정상 상태와 추출 오류를 구분한다 */
+  var MATERIAL_STATE_LABELS = { present: "등록됨", absent_in_source: "원본에 없음", check_range: "추출 범위를 확인해 주세요", unknown: "미등록" };
+
+  var SCORE_LIKE_RE = /\d+(?:\.\d+)?\s*점/;
+  var QUESTION_HEAD_RE = /(^|\n)\s*제\s*\d+\s*문/;
+  var FEEDBACK_HINT_RE = /채점\s*평|총\s*평|채점\s*소감/;
+  var ANSWER_HINT_RE = /모범\s*답안|예시\s*답안|답안\s*예시/;
+  // shortcut: 앞 지문을 가리키는 표현을 몇 가지 문구로만 찾는다(경고만 하고 차단하지 않음). 4단계 구조(structure.passage)가 생기면 그 값으로 판정한다.
+  var PASSAGE_REF_RE = /(?:위|앞)의?\s*(?:사례|사실관계|지문)|공통\s*(?:사례|지문|사실관계)/;
+
+  function isFieldEdited(q, field) {
+    if (Array.isArray(q.editedFields)) return q.editedFields.indexOf(field) >= 0;
+    return !!q.edited;
+  }
+
+  /**
+   * 추출 결과의 완전성을 서로 다른 검사로 나눠 판정한다(요구 8.1). 입력은 바꾸지 않고, AI 호출이나 원문 보정을 하지 않는다.
+   *  - block: 문제 지문 누락, 사용자가 지정한 공통 지문이 원문에서 비어 있음 → 해당 범위의 등록·응시 차단(요구 8.3)
+   *  - warn: 경계 인용 미확인, 원문과 다른 초안·절단, 구간 중첩(모범답안 포함), 범위 밖 구간, 구간에 들지 않은 배점·문항 표기,
+   *          미배정 구간 미지정, 수험생 답안 혼입, 회차 범위 밖 페이지, 앞 지문 참조 미해결 → 사용자 확인 전에는 검증 완료가 아님(요구 8.2)
+   *  - 선택 자료(모범답안·채점평·배점표)가 없는 것은 오류가 아니다. 원본에 없음과 추출 범위 확인을 구분한다(요구 8.4·8.5).
+   * @param {{documentText, segments, questions, shared, otherAssignments, round:{startPage,endPage}}} input
+   * @returns {{status:'ok'|'needs_review'|'blocked'|'unchecked', verified:boolean, checks:object, issues:Array, blockedQuestions:number[], allBlocked:boolean, materials:object, uncoveredChars:number}}
+   */
+  function validateCompleteness(input) {
+    var o = input || {};
+    var doc = typeof o.documentText === "string" ? o.documentText : "";
+    var hasDoc = doc.length > 0;
+    var segs = (Array.isArray(o.segments) ? o.segments : []).filter(function (s) { return s && typeof s === "object"; });
+    var qs = (Array.isArray(o.questions) ? o.questions : []).filter(Boolean);
+    var shared = o.shared || {};
+    var assign = o.otherAssignments || {};
+    var reviewed = o.reviewedGaps || {}; // 사용자가 확인했다고 표시한 '구간 밖 원문'(시작 위치 → 처리 방법)
+    var issues = [];
+    function add(check, level, code, message, questionNo, range) {
+      var it = { check: check, level: level, code: code, message: message, questionNo: questionNo == null ? null : questionNo };
+      if (range) it.range = range;
+      issues.push(it);
+    }
+    function textOf(s) {
+      return s.text != null ? String(s.text) : doc.slice(toNum(s.start), toNum(s.end));
+    }
+    function kind(s) {
+      return (SEGMENT_KIND_LABELS[s.type] || "구간") + (s.questionNo ? "(제" + s.questionNo + "문)" : "");
+    }
+    function where(s) {
+      return toNum(s.start) + "~" + toNum(s.end);
+    }
+
+    // 1. 원문 일치: 경계 인용 확인, 구간 텍스트와 원문 슬라이스, 고치지 않은 초안과 원문 구간
+    segs.forEach(function (s) {
+      if (s.anchorsVerified === false) add("textMatch", "warn", "anchor_unverified", kind(s) + " 구간(" + where(s) + ")의 경계 인용을 원문에서 찾지 못했습니다. 원문과 대조해 주세요.", s.questionNo);
+      else if (hasDoc && s.text != null && String(s.text) !== doc.slice(toNum(s.start), toNum(s.end)))
+        add("textMatch", "warn", "segment_text_mismatch", kind(s) + " 구간(" + where(s) + ")의 텍스트가 원문 위치의 글자와 다릅니다.", s.questionNo);
+    });
+    if (hasDoc && segs.length) {
+      var fresh = buildQuestionDrafts(segs.map(function (s) { return Object.assign({}, s, { text: textOf(s) }); })).questions;
+      qs.forEach(function (q) {
+        var f = fresh.filter(function (x) { return x.questionNo === q.questionNo; })[0];
+        if (!f) return;
+        [["question", "문제"], ["modelAnswer", "모범답안"]].forEach(function (pair) {
+          if (isFieldEdited(q, pair[0])) return; // 사용자가 고친 승인본은 원문과 달라도 정상이다(원문은 따로 보존)
+          var cur = String(q[pair[0]] || "");
+          var src = String(f[pair[0]] || "");
+          if (cur === src) return;
+          var cut = cur.length < src.length && src.indexOf(cur) === 0;
+          add("textMatch", "warn", cut ? "draft_truncated" : "draft_text_mismatch",
+            "제" + q.questionNo + "문 " + pair[1] + (cut ? "이 원문 구간보다 짧게 잘려 있습니다(원문 " + src.length + "자, 현재 " + cur.length + "자)." : "이 원문 구간과 다릅니다(원문 " + src.length + "자, 현재 " + cur.length + "자)."), q.questionNo);
+        });
+      });
+    }
+
+    // 2. 추출 범위 완전성: 범위 밖 구간, 구간 중첩, 구간에 들지 않은 텍스트
+    var len = doc.length;
+    var inRange = [];
+    segs.forEach(function (s) {
+      var a = toNum(s.start), b = toNum(s.end);
+      if (!(b > a) || a < 0 || (hasDoc && b > len)) add("coverage", "warn", "segment_out_of_range", kind(s) + " 구간(" + where(s) + ")이 회차 원문 범위(0~" + len + ")를 벗어났거나 비어 있습니다.", s.questionNo);
+      else inRange.push({ s: s, a: a, b: b });
+    });
+    inRange.sort(function (x, y) { return x.a - y.a || x.b - y.b; });
+    for (var i = 0; i < inRange.length; i++) {
+      for (var j = i + 1; j < inRange.length && inRange[j].a < inRange[i].b; j++) {
+        var both = inRange[i].s.type === "model_answer" && inRange[j].s.type === "model_answer";
+        add("coverage", "warn", both ? "model_answer_overlap" : "segment_overlap", kind(inRange[i].s) + "(" + where(inRange[i].s) + ")와 " + kind(inRange[j].s) + "(" + where(inRange[j].s) + ") 구간이 겹칩니다.", inRange[j].s.questionNo);
+      }
+    }
+    var uncoveredChars = 0;
+    var gapScore = false;
+    var gapFeedback = false;
+    var gapAnswer = false;
+    if (hasDoc) {
+      var gaps = [];
+      var cursor = 0;
+      inRange.forEach(function (x) {
+        if (x.a > cursor) gaps.push([cursor, x.a]);
+        cursor = Math.max(cursor, x.b);
+      });
+      if (cursor < len) gaps.push([cursor, len]);
+      gaps.forEach(function (g) {
+        var t = doc.slice(g[0], g[1]);
+        if (!t.trim()) return;
+        uncoveredChars += t.replace(/\s/g, "").length;
+        if (reviewed[g[0]]) return; // 사용자가 처리·확인한 구간은 다시 경고하지 않는다(글자 수는 위에서 셌다)
+        if (FEEDBACK_HINT_RE.test(t)) gapFeedback = true;
+        if (ANSWER_HINT_RE.test(t)) gapAnswer = true;
+        if (QUESTION_HEAD_RE.test(t)) add("coverage", "warn", "uncovered_question", "어느 구간에도 들지 않은 원문(" + g[0] + "~" + g[1] + ")에 문항 표기(제N문)가 있습니다. 문제가 빠졌는지 확인해 주세요.", null, g);
+        else if (SCORE_LIKE_RE.test(t)) {
+          gapScore = true;
+          add("coverage", "warn", "uncovered_score", "어느 구간에도 들지 않은 원문(" + g[0] + "~" + g[1] + ")에 배점 표기가 있습니다. 배점표 경계가 잘렸는지 확인해 주세요.", null, g);
+        }
+      });
+    }
+
+    // 3. 자료 유형 분류: 알 수 없는 유형, 미배정 구간 미지정, 수험생 답안 혼입(요구 2.5)
+    segs.forEach(function (s) {
+      if (!SEGMENT_KIND_LABELS[s.type]) add("classification", "warn", "unknown_type", "구간(" + where(s) + ")의 자료 유형 '" + String(s.type) + "'을(를) 알 수 없습니다.", s.questionNo);
+    });
+    var unassigned = segs.filter(function (s) { return s.type === "other" && !assign[s.start]; }).length;
+    if (unassigned) add("classification", "warn", "other_unassigned", "어느 자료에도 배정되지 않은 구간 " + unassigned + "개가 있습니다. 공통 지문 유지·문항 포함·제외 중 하나를 골라 주세요.");
+    var registered = [shared.instructorFeedback, shared.gradingRubric].concat(
+      qs.map(function (q) { return [q.question, q.modelAnswer, q.instructorFeedback, q.gradingRubric].join("\n"); })
+    ).join("\n");
+    segs.forEach(function (s) {
+      if (s.type !== "student_answer") return;
+      var t = textOf(s).trim();
+      if (t.length >= 20 && registered.indexOf(t) >= 0) add("classification", "warn", "student_answer_mixed", "수험생 답안 구간(" + where(s) + ")의 텍스트가 등록 자료에 들어 있습니다. 강사 자료와 섞이지 않게 확인해 주세요.");
+    });
+
+    // 4. 문항 소속: 문제 지문 누락(차단), 회차 범위 밖 페이지
+    if (!qs.length && segs.length) add("membership", "block", "no_questions", "구간은 있지만 등록할 문항이 없습니다. 문제 구간을 확인해 주세요.");
+    qs.forEach(function (q) {
+      if (!String(q.question || "").trim()) add("membership", "block", "question_missing", "제" + q.questionNo + "문의 문제 지문이 없습니다. 이 문항은 등록·응시할 수 없습니다. 지문을 입력하거나 등록에서 빼 주세요.", q.questionNo);
+    });
+    var rp = o.round || {};
+    var sp = Number(rp.startPage), ep = Number(rp.endPage);
+    if (isFinite(sp) && isFinite(ep) && sp > 0 && ep >= sp) {
+      segs.forEach(function (s) {
+        var p = s.page == null ? null : Number(s.page);
+        if (p != null && isFinite(p) && (p < sp || p > ep)) add("membership", "warn", "segment_outside_round", kind(s) + " 구간이 회차 범위(" + sp + "~" + ep + "쪽) 밖인 " + p + "쪽에 있습니다. 회차 소속을 확인해 주세요.", s.questionNo);
+      });
+    }
+
+    // 5. 공통 지문 포함: 사용자가 지정한 지문이 원문에서 비면 차단, 앞 지문 참조가 풀리지 않으면 경고
+    var keptPassage = "";
+    segs.forEach(function (s) {
+      if (s.type !== "other") return;
+      var a = assign[s.start];
+      if (a === "exclude") return;
+      var t = hasDoc ? doc.slice(toNum(s.start), toNum(s.end)).trim() : String(s.text || "").trim();
+      if (hasDoc && (a === "passage" || /^question:\d+$/.test(a || "")) && !t) {
+        var qn = a === "passage" ? null : Number(String(a).split(":")[1]);
+        add("passage", "block", "passage_missing", "공통 지문으로 지정한 구간(" + where(s) + ")의 텍스트가 원문에 없습니다." + (qn ? " 제" + qn + "문은 지문 없이 등록·응시할 수 없습니다." : " 회차 문항을 지문 없이 등록·응시할 수 없습니다."), qn);
+      }
+      keptPassage += t;
+    });
+    qs.forEach(function (q) {
+      var text = String(q.question || "");
+      var m = PASSAGE_REF_RE.exec(text);
+      if (m && m.index < 100 && !keptPassage)
+        add("passage", "warn", "passage_reference_unresolved", "제" + q.questionNo + "문이 '" + m[0] + "'을(를) 가리키지만 함께 등록할 공통 지문이 없습니다. 지문 구간을 확인해 주세요.", q.questionNo);
+    });
+
+    // 선택 자료 상태: 있음 / 원본에 없음(정상) / 추출 범위 확인
+    function segProblem(type) {
+      return segs.some(function (s) { return s.type === type && (s.anchorsVerified === false || !textOf(s).trim()); });
+    }
+    var hasFeedback = !!String(shared.instructorFeedback || "").trim() || qs.some(function (q) { return String(q.instructorFeedback || "").trim(); });
+    var hasTable = !!String(shared.gradingRubric || "").trim() || qs.some(function (q) { return String(q.gradingRubric || "").trim(); });
+    function optional(present, type, gapHint) {
+      if (present) return "present";
+      if (!hasDoc && !segs.length) return "unknown";
+      return segProblem(type) || gapHint ? "check_range" : "absent_in_source";
+    }
+    var modelAnswer = {};
+    qs.forEach(function (q) {
+      var problem = segs.some(function (s) { return s.type === "model_answer" && s.questionNo === q.questionNo && (s.anchorsVerified === false || !textOf(s).trim()); });
+      modelAnswer[q.questionNo] = String(q.modelAnswer || "").trim() ? "present" : !hasDoc && !segs.length ? "unknown" : problem || gapAnswer ? "check_range" : "absent_in_source";
+    });
+    var materials = {
+      modelAnswer: modelAnswer,
+      instructorFeedback: optional(hasFeedback, "instructor_feedback", gapFeedback),
+      gradingRubric: optional(hasTable, "score_table", gapScore),
+    };
+
+    var checks = {};
+    Object.keys(CHECK_LABELS).forEach(function (k) {
+      var own = issues.filter(function (x) { return x.check === k; });
+      checks[k] = { label: CHECK_LABELS[k], ok: !own.length, issues: own };
+    });
+    var blocks = issues.filter(function (x) { return x.level === "block"; });
+    var blockedQuestions = blocks.map(function (x) { return x.questionNo; }).filter(function (n, i, a) { return n != null && a.indexOf(n) === i; });
+    var status = blocks.length ? "blocked" : issues.length ? "needs_review" : hasDoc && segs.length ? "ok" : "unchecked";
+    return {
+      status: status,
+      verified: status === "ok",
+      checks: checks,
+      issues: issues,
+      blockedQuestions: blockedQuestions,
+      allBlocked: blocks.some(function (x) { return x.questionNo == null; }),
+      materials: materials,
+      uncoveredChars: uncoveredChars,
+      uncoveredRatio: len ? uncoveredChars / len : 0,
+    };
+  }
+
+  /** 회차 레코드에 남길 요약(문서 용량을 위해 문구는 빼고 코드만). */
+  function completenessSummary(res) {
+    if (!res) return undefined;
+    var codes = res.issues.map(function (x) { return x.code; }).filter(function (c, i, a) { return a.indexOf(c) === i; }).slice(0, 20);
+    return { v: 1, status: res.status, codes: codes, blockedQuestions: res.blockedQuestions.slice(0, 50), materials: res.materials };
   }
 
   // ---------------------------------------------------------------- 5. 채점 자료 적용 여부
@@ -898,6 +1195,7 @@
     originalCopyFor: originalCopyFor,
     originalOf: originalOf,
     markEdited: markEdited,
+    dropScoreConfirm: dropScoreConfirm,
     normalizeHash: normalizeHash,
     findDuplicateMaterial: findDuplicateMaterial,
     findDuplicateQuestion: findDuplicateQuestion,
@@ -910,7 +1208,12 @@
     pagesInRound: pagesInRound,
     assignQuestionNumbers: assignQuestionNumbers,
     parseStatedScore: parseStatedScore,
+    detectOriginalScore: detectOriginalScore,
     buildQuestionDrafts: buildQuestionDrafts,
+    validateCompleteness: validateCompleteness,
+    completenessSummary: completenessSummary,
+    CHECK_LABELS: CHECK_LABELS,
+    MATERIAL_STATE_LABELS: MATERIAL_STATE_LABELS,
     materialAvailability: materialAvailability,
     planLazyAnalysis: planLazyAnalysis,
     pickVisualCandidates: pickVisualCandidates,

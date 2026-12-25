@@ -1420,6 +1420,8 @@
         // 2E: 화면을 연 때의 회차 판. 저장할 때 넘겨 다른 기기의 수정을 덮지 않게 한다(분리 회차가 아니면 null).
         libBase: libStore() ? libStore().baseToken(materialId, roundId) : null,
         aiUsage: { boundaries: 0, visual: 0, rubric: 0 },
+        checked: true, // 3단계 검증 상태(verifyState·completeness)를 기록할지. 기존 회차는 아래에서 끈다
+        reviewedGaps: {},
       };
       if (stored && Array.isArray(stored.segments) && stored.segments.length) {
         review.segments = stored.segments;
@@ -1427,6 +1429,9 @@
         review.warnings = stored.warnings || [];
         review.scoreVerify = stored.gradingRubric && stored.gradingRubric.verify ? stored.gradingRubric.verify : null;
         review.visuals = stored.figureNotes || [];
+        // 3단계 이전에 저장한 회차는 검증 상태를 자동으로 만들지 않는다(미검증 유지). 사용자가 검증·결정·삽입·등록할 때부터 기록한다.
+        review.checked = !!stored.completeness;
+        review.reviewedGaps = (stored.completeness && stored.completeness.reviewedGaps) || {};
       } else {
         var fresh = buildDraftsFromSegments(review, [], {});
         review.drafts = fresh.drafts;
@@ -1475,7 +1480,10 @@
           instructorFeedback: q.instructorFeedback || "",
           gradingRubric: q.gradingRubric || recovered || "",
           recoveredGradingRubric: !!recovered,
+          gradingRubricDecision: decisionFromStored(q.scoreTableVerify),
+          gradingRubricEdits: Array.isArray(q.gradingRubricEdits) ? q.gradingRubricEdits.slice() : [],
           originalMaxScore: q.originalMaxScore == null ? null : q.originalMaxScore,
+          scoreConfirmed: q.originalMaxScoreConfirmed === true,
           questionPages: q.sourcePages || [],
           modelAnswerPages: q.sourceModelAnswerPages || [],
           warnings: recovered ? [{ code: "grading_rubric_recovered", message: "이 문항의 배점표를 이 기기에 남은 검토 구간에서 복구했습니다. 확인 후 저장해 주세요." }] : [],
@@ -1493,6 +1501,8 @@
         originalInstructorFeedback: CORE.originalOf((stored.instructorFeedback && stored.instructorFeedback.text) || "", stored.instructorFeedback && stored.instructorFeedback.originalText),
         gradingRubric: (stored.gradingRubric && stored.gradingRubric.text) || "",
         originalGradingRubric: CORE.originalOf((stored.gradingRubric && stored.gradingRubric.text) || "", stored.gradingRubric && stored.gradingRubric.originalText),
+        gradingRubricDecision: decisionFromStored(stored.gradingRubric),
+        gradingRubricEdits: stored.gradingRubric && Array.isArray(stored.gradingRubric.edits) ? stored.gradingRubric.edits.slice() : [],
       },
       studentAnswer: stored.studentAnswer || [],
       warnings: stored.warnings || [],
@@ -1590,6 +1600,8 @@
         return String(s.text || "").replace(/\s/g, "").length < 4;
       });
       r.segments = segs;
+      r.checked = true;
+      r.reviewedGaps = {}; // 구간이 바뀌면 '구간 밖 원문' 위치도 바뀐다
       // 1차 시도에서 놓쳤지만 보정 요청으로 복구된 구간의 경고는 숨기고, 복구 사실만 알린다.
       var repairedTypes = {};
       segs.forEach(function (s) {
@@ -1658,10 +1670,295 @@
     var r = S.review;
     if (!r) return;
     r.scoreVerify = verifyScoreTable(r);
+    r.checked = true; // 사용자가 검증을 실행했으므로 이때부터 검증 상태를 기록한다(기존 회차 포함)
     var warn = r.scoreVerify ? (r.scoreVerify.warnings || []) : [];
     persistDrafts(r);
     renderStep3();
     toast(warn.length ? "배점표에서 " + warn.length + "건의 확인 필요 항목을 찾았습니다." : "배점표 합계가 맞습니다.");
+  }
+
+  // ---------------------------------------------------------------- 3단계: 배점표 검증 상태·행 단위 삽입·추출 완전성·원본 배점 확인
+
+  /** 검토 중인 배점표 목록. key: "shared"(회차 공통) | "q<번호>"(문항 전용). holder는 결정·삽입 이력을 들고 있는 초안 객체 */
+  function rubricTables(r) {
+    var out = [];
+    if (!r || !r.drafts) return out;
+    var sh = r.drafts.shared || {};
+    if (String(sh.gradingRubric || "").trim()) out.push({ key: "shared", label: "회차 공통 배점표", text: sh.gradingRubric, holder: sh, q: null });
+    (r.drafts.questions || []).forEach(function (q) {
+      if (String(q.gradingRubric || "").trim()) out.push({ key: "q" + q.questionNo, label: "제" + q.questionNo + "문 전용 배점표", text: q.gradingRubric, holder: q, q: q });
+    });
+    return out;
+  }
+
+  function tableByKey(r, key) {
+    return rubricTables(r).filter(function (t) { return t.key === key; })[0] || null;
+  }
+
+  /** 배점표 검증에 쓰는 문제 배점 합계(verifyScoreTable·verifyForQuestion과 같은 규칙) */
+  function statedOpts(r, q) {
+    var list = q && q.originalMaxScore ? [q.originalMaxScore] : (r.drafts.questions || []).map(function (x) { return x.originalMaxScore; });
+    var total = list.filter(function (n) { return typeof n === "number" && n > 0; }).reduce(function (a, b) { return a + b; }, 0);
+    return { statedTotal: total || undefined };
+  }
+
+  function tableState(r, t) {
+    return t && RV && RV.rubricState ? RV.rubricState(t.text, statedOpts(r, t.q), t.holder.gradingRubricDecision || null) : null;
+  }
+
+  /** 저장된 상태에서 사용자의 결정(인지 승인·제외)을 되살린다. 결정한 문자열의 해시가 함께 있어야 한다 */
+  function decisionFromStored(g) {
+    if (!g || !g.verifiedHash || (g.verifyState !== "acknowledged" && g.verifyState !== "excluded")) return null;
+    return { choice: g.verifyState === "excluded" ? "exclude" : "acknowledge", hash: g.verifiedHash };
+  }
+
+  function completenessOf(r) {
+    if (!r || !r.drafts || !CORE.validateCompleteness) return null;
+    return CORE.validateCompleteness({
+      documentText: r.documentText || "", segments: r.segments || [], questions: r.drafts.questions || [], shared: r.drafts.shared || {},
+      otherAssignments: r.otherAssignments || {}, round: r.roundMeta || {}, reviewedGaps: r.reviewedGaps || {},
+    });
+  }
+
+  function completenessRecord(r) {
+    var s = CORE.completenessSummary ? CORE.completenessSummary(completenessOf(r)) : undefined;
+    if (s && r.reviewedGaps && Object.keys(r.reviewedGaps).length) s.reviewedGaps = Object.assign({}, r.reviewedGaps);
+    return s;
+  }
+
+  function isBlockedQuestion(comp, no) {
+    return !!comp && (comp.allBlocked || comp.blockedQuestions.indexOf(no) >= 0);
+  }
+
+  function rerenderReview() {
+    if (S.wizard && S.wizard.step === 4) renderStep4();
+    else renderStep3();
+  }
+
+  /** 사용자의 결정: 'acknowledge'(불일치를 인지하고 적용) | 'exclude'(채점 적용 제외) | null(결정 취소). 숫자는 고치지 않는다 */
+  async function decideRubric(key, choice) {
+    var r = S.review;
+    var t = tableByKey(r, key);
+    if (!t || !RV) return;
+    t.holder.gradingRubricDecision = choice === "acknowledge" || choice === "exclude" ? { choice: choice, hash: RV.textHash(String(t.text).trim()) } : null;
+    r.checked = true;
+    await persistDrafts(r);
+    rerenderReview();
+  }
+
+  /** 행 단위 배점 삽입(요구 7.5~7.7). 원문 사본(original*)은 그대로 두고 승인본과 삽입 이력만 바꾼다 */
+  async function insertRubricLine(key, questionNo, afterLine, line) {
+    var r = S.review;
+    var t = tableByKey(r, key);
+    if (!t || !RV) return { ok: false, reason: "no_table" };
+    var res = RV.insertScoreLine(t.text, { questionNo: questionNo, afterLine: afterLine }, line, statedOpts(r, t.q));
+    if (!res.ok) {
+      showError(res.message);
+      return res;
+    }
+    if (t.q) {
+      t.q.gradingRubric = res.text;
+      markFieldEdited(t.q, "gradingRubric");
+    } else r.drafts.shared.gradingRubric = res.text;
+    t.holder.gradingRubricEdits = (t.holder.gradingRubricEdits || []).concat([res.edit]);
+    r.lastInsert = { key: key, questionNo: res.edit.questionNo, before: res.before, after: res.after };
+    r.insertForm = { key: key, questionNo: questionNo, afterLine: "", line: "" };
+    r.scoreVerify = verifyScoreTable(r);
+    r.checked = true;
+    await persistDrafts(r);
+    renderStep3();
+    toast((res.edit.questionNo ? "제" + res.edit.questionNo + "문 블록" : "배점표") + "에 한 줄을 넣고 배점 검증을 다시 실행했습니다.");
+    return res;
+  }
+
+  function insertRubricLineFromForm(key) {
+    var r = S.review;
+    var f = (r && r.insertForm) || {};
+    var line = el("lib-ins-line") ? el("lib-ins-line").value : f.line;
+    return insertRubricLine(key, f.key === key ? f.questionNo : undefined, f.key === key ? f.afterLine : "", line);
+  }
+
+  /** 삽입 양식 값을 보관하고, 문항을 바꾸면 위치 목록을 다시 그린다. 그 밖에는 미리보기만 고친다(입력 포커스 유지) */
+  function onInsertFormChange(key, field, value) {
+    var r = S.review;
+    if (!r) return;
+    var f = r.insertForm && r.insertForm.key === key ? r.insertForm : (r.insertForm = { key: key, questionNo: defaultInsertNo(r, tableByKey(r, key)), afterLine: "", line: "" });
+    f[field] = value;
+    if (field === "questionNo") {
+      f.afterLine = "";
+      return renderReviewPanes();
+    }
+    var box = el("lib-ins-preview");
+    if (box) box.innerHTML = insertPreviewHtml(r, tableByKey(r, key));
+  }
+
+  /** '구간 밖 배점 표기'의 한 줄을 삽입 양식에 채운다(자동으로 넣지 않는다) */
+  function prefillInsert(key, text) {
+    var r = S.review;
+    if (!r) return;
+    var t = tableByKey(r, key);
+    r.insertForm = { key: key, questionNo: defaultInsertNo(r, t), afterLine: "", line: String(text || "").trim() };
+    r.activeTab = "gradingRubric";
+    renderReviewPanes();
+  }
+
+  /** 구간 밖 원문을 사용자가 확인·처리했다고 표시한다(완전성 경고에서 뺀다) */
+  async function reviewGap(start, how) {
+    var r = S.review;
+    if (!r) return;
+    r.reviewedGaps = r.reviewedGaps || {};
+    r.reviewedGaps[start] = how || "checked";
+    r.checked = true;
+    await persistDrafts(r);
+    renderStep3();
+  }
+
+  function defaultInsertNo(r, t) {
+    if (!t || !RV) return "";
+    var blocks = RV.scoreBlocks(t.text).blocks;
+    if (!blocks.length) return "";
+    var want = t.q ? t.q.questionNo : r.selected && r.selected.kind === "question" ? r.selected.no : null;
+    var hit = blocks.filter(function (b) { return b.questionNo === want; })[0];
+    return String((hit || blocks[0]).questionNo);
+  }
+
+  /** 원본 배점 판독(작업 3.8). 사용자가 확인한 값이 있으면 그 값 */
+  function scoreCheckOf(q) {
+    return CORE.detectOriginalScore ? CORE.detectOriginalScore(q.question || "") : { status: "none", value: null, parts: [], warnings: [] };
+  }
+
+  /** 등록할 원본 배점: 확인한 값, 아니면 판독이 확정된 값(확인 전), 아니면 null. 첫 물음 배점을 문항 배점으로 쓰지 않는다(N9) */
+  function scoreForPayload(q) {
+    if (q.scoreConfirmed && typeof q.originalMaxScore === "number") return q.originalMaxScore;
+    var d = scoreCheckOf(q);
+    return d.status === "determined" ? d.value : null;
+  }
+
+  function confirmScore(i, value) {
+    var r = S.review;
+    var q = r && r.drafts && (r.drafts.questions || [])[i];
+    if (!q) return;
+    var raw = value != null ? value : el("lib-score-" + i) ? el("lib-score-" + i).value : "";
+    var n = Number(String(raw == null ? "" : raw).trim());
+    if (!(isFinite(n) && n > 0 && n <= 1000)) return showError("원본 배점은 0보다 큰 숫자로 입력해 주세요.");
+    q.originalMaxScore = n;
+    q.scoreConfirmed = true;
+    persistDrafts(r);
+    rerenderReview();
+  }
+
+  function unconfirmScore(i) {
+    var r = S.review;
+    var q = r && r.drafts && (r.drafts.questions || [])[i];
+    if (!q) return;
+    q.scoreConfirmed = false;
+    persistDrafts(r);
+    rerenderReview();
+  }
+
+  var STATE_TONE = { ok: "bg-emerald-50 border-emerald-100 text-emerald-800", needs_review: "bg-rose-50 border-rose-100 text-rose-800", acknowledged: "bg-amber-50 border-amber-100 text-amber-800", excluded: "bg-slate-50 border-slate-200 text-slate-700" };
+
+  /** 배점표 하나의 검증 상태와 결정 버튼. '검증 완료'는 경고가 없을 때만 나온다 */
+  function rubricStateHtml(r, t) {
+    var st = tableState(r, t);
+    if (!st) return "";
+    var label = r.checked ? RV.verifyStateLabel(st.state) : "미검증(이전 등록) · 검증·결정하면 상태를 기록합니다";
+    var dec = t.holder.gradingRubricDecision;
+    var btn = function (choice, text, primary) {
+      return '<button onclick="CPLAStudyLibrary.decideRubric(\'' + t.key + "'," + (choice ? "'" + choice + "'" : "null") + ')" class="px-2 py-1 rounded-lg text-[10px] font-bold ' + (primary ? "bg-amber-600 text-white" : "bg-white border border-slate-200 text-slate-700") + '">' + text + "</button>";
+    };
+    return (
+      '<div class="p-2.5 rounded-xl border ' + (STATE_TONE[st.state] || STATE_TONE.excluded) + '">' +
+      '<p class="text-[11px] font-extrabold">' + esc(t.label) + " · " + esc(label) + (st.warnings ? " · 확인 필요 " + st.warnings + "건" : "") + "</p>" +
+      (st.state === "needs_review" ? '<p class="text-[10px] mt-0.5">불일치를 인지하고 적용하거나 채점에서 제외하기 전에는 이 배점표를 채점에 적용하지 않습니다. 숫자는 자동으로 고치지 않습니다.</p>' : "") +
+      '<div class="flex flex-wrap gap-1 mt-1">' +
+      (st.warnings && st.state !== "acknowledged" ? btn("acknowledge", "불일치 인지 후 적용", true) : "") +
+      (st.state !== "excluded" ? btn("exclude", "채점에서 제외") : "") +
+      (dec ? btn(null, "결정 취소") : "") +
+      "</div></div>"
+    );
+  }
+
+  function totalsTableHtml(before, after) {
+    var nos = [];
+    (before || []).concat(after || []).forEach(function (x) { if (nos.indexOf(x.questionNo) < 0) nos.push(x.questionNo); });
+    if (!nos.length) return '<p class="text-[10px] text-slate-400">문항 블록(제N문 행)을 읽지 못해 문항별 합계를 보여 줄 수 없습니다.</p>';
+    var find = function (list, no) { return (list || []).filter(function (x) { return x.questionNo === no; })[0]; };
+    var cell = function (x) { return x ? x.score + "점 (세부 " + x.itemsSum + (x.bonus ? " · 가점 " + x.bonus : "") + ")" : "-"; };
+    return (
+      '<table class="w-full text-[10px] mt-1"><thead><tr class="text-slate-400"><th class="text-left">문항</th>' + (after ? "<th>삽입 전</th><th>삽입 후</th>" : "<th>배점(세부·가점)</th>") + "</tr></thead><tbody>" +
+      nos.map(function (no) {
+        var b = find(before, no), a = find(after, no);
+        var changed = after && JSON.stringify(b || null) !== JSON.stringify(a || null);
+        return '<tr class="border-t border-slate-100' + (changed ? " font-bold text-amber-800" : "") + '"><td class="text-left py-0.5">제' + no + "문</td><td class=\"text-center\">" + cell(b) + "</td>" + (after ? '<td class="text-center">' + cell(a) + "</td>" : "") + "</tr>";
+      }).join("") +
+      "</tbody></table>" +
+      '<p class="text-[10px] text-slate-400 mt-0.5">가점은 기본 배점 합계에 더하지 않고 따로 표시합니다.</p>'
+    );
+  }
+
+  function insertPreviewHtml(r, t) {
+    var f = r.insertForm || {};
+    if (!t || !String(f.line || "").trim()) return '<p class="text-[10px] text-slate-400">넣을 줄을 입력하면 삽입 전후의 문항별 합계를 미리 보여 줍니다.</p>';
+    var res = RV.insertScoreLine(t.text, { questionNo: f.questionNo, afterLine: f.afterLine }, f.line, statedOpts(r, t.q));
+    if (!res.ok) return '<p class="text-[10px] text-rose-700 font-bold">' + esc(res.message) + "</p>";
+    return totalsTableHtml(res.before, res.after);
+  }
+
+  /** 배점 보충 양식(작업 3.3): 문항 블록과 행을 고르고 한 줄을 넣는다. 표 끝 덧붙이기는 하지 않는다 */
+  function insertFormHtml(r, t) {
+    if (!t || !RV) return "";
+    var sb = RV.scoreBlocks(t.text);
+    var f = r.insertForm && r.insertForm.key === t.key ? r.insertForm : (r.insertForm = { key: t.key, questionNo: defaultInsertNo(r, t), afterLine: "", line: "" });
+    var block = sb.blocks.filter(function (b) { return String(b.questionNo) === String(f.questionNo); })[0];
+    var lines = block ? sb.lines.slice(block.startLine, block.endLine + 1) : sb.blocks.length ? [] : sb.lines;
+    var qOpts = sb.blocks.length
+      ? sb.blocks.map(function (b) { return '<option value="' + b.questionNo + '"' + (String(b.questionNo) === String(f.questionNo) ? " selected" : "") + ">제" + b.questionNo + "문 블록</option>"; }).join("")
+      : '<option value="">표 전체(문항 블록 표기 없음)</option>';
+    var pOpts = '<option value="">블록 마지막 줄 뒤(기본)</option>' + lines.map(function (ln, k) {
+      return '<option value="' + k + '"' + (String(f.afterLine) === String(k) ? " selected" : "") + ">" + (k + 1) + "번째 줄 뒤: " + esc(ln.trim().slice(0, 30) || "(빈 줄)") + "</option>";
+    }).join("");
+    var k = "'" + t.key + "'";
+    return (
+      '<div class="mt-3 p-3 rounded-xl bg-white border border-slate-200 space-y-1.5">' +
+      '<p class="text-[11px] font-extrabold text-slate-700">누락된 배점 표기 넣기 · ' + esc(t.label) + "</p>" +
+      '<p class="text-[10px] text-slate-500">넣을 문항과 행을 고르면 그 위치에 한 줄만 넣습니다. 원본 배점표는 그대로 보관되고 넣은 내용은 수정 이력으로 따로 남습니다.</p>' +
+      '<div class="flex flex-wrap gap-1.5">' +
+      '<select onchange="CPLAStudyLibrary.onInsertFormChange(' + k + ',\'questionNo\',this.value)" class="px-2 py-1 rounded-lg border border-slate-200 text-[11px]">' + qOpts + "</select>" +
+      '<select onchange="CPLAStudyLibrary.onInsertFormChange(' + k + ',\'afterLine\',this.value)" class="px-2 py-1 rounded-lg border border-slate-200 text-[11px] max-w-[16rem]">' + pOpts + "</select>" +
+      "</div>" +
+      '<input id="lib-ins-line" value="' + esc(f.line || "") + '" oninput="CPLAStudyLibrary.onInsertFormChange(' + k + ',\'line\',this.value)" placeholder="예: - 4가지 기법의 비교 (8점)" class="w-full px-2 py-1.5 rounded-lg border border-slate-200 text-[11px]">' +
+      '<div id="lib-ins-preview">' + insertPreviewHtml(r, t) + "</div>" +
+      '<button onclick="CPLAStudyLibrary.insertRubricLineFromForm(' + k + ')" class="px-3 py-1.5 rounded-lg bg-amber-600 text-white text-[11px] font-bold">이 위치에 넣기</button>' +
+      "</div>"
+    );
+  }
+
+  var COMP_BADGE = { ok: ["추출 검사 통과", "done"], needs_review: ["추출 확인 필요", "review"], blocked: ["등록 차단 항목 있음", "warn"], unchecked: ["추출 검사 전", "idle"] };
+
+  /** 추출 완전성 검사 결과(검사별로 나눠 표시). 구간 밖 원문은 확인함으로 표시할 수 있다 */
+  function completenessHtml(r, comp) {
+    if (!comp || comp.status === "ok" || comp.status === "unchecked") return "";
+    var rows = comp.issues.filter(function (x) { return x.level !== "info"; }).slice(0, 12).map(function (x) {
+      var gapBtn = x.range && (x.code === "uncovered_score" || x.code === "uncovered_question")
+        ? ' <button onclick="CPLAStudyLibrary.reviewGap(' + x.range[0] + ')" class="px-1.5 py-0.5 rounded border border-slate-300 bg-white text-[10px] font-bold">확인함</button>'
+        : "";
+      return '<li class="' + (x.level === "block" ? "text-rose-800 font-bold" : "text-slate-700") + '">· [' + esc(CORE.CHECK_LABELS[x.check] || x.check) + "] " + esc(x.message) + gapBtn + "</li>";
+    }).join("");
+    return (
+      '<div class="p-3 rounded-xl ' + (comp.status === "blocked" ? "bg-rose-50 border border-rose-100" : "bg-amber-50 border border-amber-100") + ' text-[11px] space-y-1">' +
+      '<p class="font-extrabold">' + (comp.status === "blocked" ? "등록·응시를 막는 항목이 있습니다" : "추출 결과를 확인해 주세요(검증 완료 아님)") + "</p>" +
+      '<ul class="space-y-0.5">' + rows + "</ul>" +
+      '<p class="text-[10px] text-slate-500">AI가 원문이나 배점을 고치지 않습니다. 원문과 대조해 경계를 다시 잡거나 직접 고쳐 주세요.</p>' +
+      "</div>"
+    );
+  }
+
+  /** 자료가 비어 있을 때의 표시: 원본에 없음(정상) / 추출 범위를 확인해 주세요 / 미등록 */
+  function absentLabel(comp, key, questionNo) {
+    var m = comp && comp.materials;
+    var st = !m ? "unknown" : key === "modelAnswer" ? (m.modelAnswer || {})[questionNo] || "unknown" : m[key] || "unknown";
+    return (CORE.MATERIAL_STATE_LABELS && CORE.MATERIAL_STATE_LABELS[st]) || "미등록";
   }
 
   /** AI 구조 대조(보조 버튼) — 계산은 하지 않는다 */
@@ -1919,12 +2216,17 @@
       } else {
         r.drafts.shared[kind] = value;
       }
-      if (kind === "gradingRubric") r.scoreVerify = null;
+      if (kind === "gradingRubric") {
+        r.scoreVerify = null;
+        r.checked = true; // 배점표를 고치면 검증을 다시 하고 이전 결정(인지 승인·제외)은 문자열이 달라져 무효가 된다
+      }
       return;
     }
     if (q) {
+      var prev = q[kind];
       q[kind] = value;
       markFieldEdited(q, kind);
+      if (kind === "question") CORE.dropScoreConfirm(q, prev, "scoreConfirmed");
     }
   }
 
@@ -1985,12 +2287,16 @@
     var round = r.roundMeta;
     var qCount = (r.drafts.questions || []).length;
     var segCount = (r.segments || []).length;
+    var comp = completenessOf(r);
+    var compBadge = comp ? COMP_BADGE[comp.status] : null;
+    var compWarn = comp ? comp.issues.filter(function (x) { return x.level !== "info"; }).length : 0;
     var body =
       '<div class="flex flex-wrap items-center gap-2">' +
       badge((r.material.subject || "") + (r.material.course ? " · " + r.material.course : ""), "info") +
       badge("회차 " + round.startPage + "~" + round.endPage + "쪽", "idle") +
       badge("구간 " + segCount + "개 · 문항 " + qCount + "개", segCount ? "done" : "warn") +
       badge(r.visualsStatus === "checked" ? "도식·표 확인됨" : "도식·표 미검증", r.visualsStatus === "checked" ? "done" : "idle") +
+      (compBadge ? badge(compBadge[0] + (compWarn ? " " + compWarn + "건" : ""), compBadge[1]) : "") +
       (r.approved ? badge("등록됨", "done") : "") +
       "</div>" +
       '<div class="flex flex-wrap gap-2">' +
@@ -2002,6 +2308,7 @@
       (r.sourceWarnings && r.sourceWarnings.length
         ? '<div class="p-3 rounded-xl bg-amber-50 border border-amber-100 text-[11px] text-amber-900 space-y-1">' + r.sourceWarnings.slice(0, 6).map(function (w) { return "<p>· " + esc(w.message) + "</p>"; }).join("") + "</div>"
         : "") +
+      completenessHtml(r, comp) +
       otherSegmentsHtml(r) +
       '<div class="grid grid-cols-1 md:grid-cols-2 gap-4 items-start">' +
       '<div class="rank-1">' + leftPaneHtml() + viewerHtml() + "</div>" +
@@ -2044,7 +2351,7 @@
           (sel ? "border-emerald-300 bg-emerald-50" : "border-slate-200 bg-white hover:border-slate-300") + '">' +
           '<div class="flex items-center justify-between gap-2">' +
           '<span class="text-[12px] font-extrabold text-slate-800">제' + q.questionNo + "문</span>" +
-          '<span class="text-[10px] text-slate-400">' + (q.question || "").replace(/\s/g, "").length + "자" + (q.originalMaxScore ? " · " + q.originalMaxScore + "점" : "") + "</span>" +
+          '<span class="text-[10px] text-slate-400">' + (q.question || "").replace(/\s/g, "").length + "자" + scoreTag(q) + "</span>" +
           "</div>" +
           '<p class="text-[10px] text-slate-500 mt-0.5 truncate">' + esc((q.question || "").slice(0, 80)) + "</p>" +
           (warn ? '<p class="text-[10px] text-amber-700 mt-0.5">확인 필요 ' + warn + "건</p>" : "") +
@@ -2058,6 +2365,14 @@
       '<div class="space-y-1.5 max-h-56 overflow-y-auto pr-1">' + (qList || '<p class="text-[11px] text-slate-500">아직 문항이 없습니다. [AI로 자료 분리]를 실행하세요.</p>') + "</div>" +
       "</div>"
     );
+  }
+
+  /** 문항 목록의 배점 표시: 확인한 값 / 자동 판독(확인 전) / 확인 필요 */
+  function scoreTag(q) {
+    if (q.scoreConfirmed && typeof q.originalMaxScore === "number") return " · " + q.originalMaxScore + "점(확인함)";
+    var d = scoreCheckOf(q);
+    if (d.status === "determined") return " · " + d.value + "점(확인 전)";
+    return d.status === "needs_review" ? " · 배점 확인 필요" : "";
   }
 
   function viewerHtml() {
@@ -2086,15 +2401,17 @@
     if (!r.drafts) return '<div class="neo-card p-4 text-[12px] text-slate-500">자료 분리를 먼저 실행해 주세요.</div>';
     var sel = r.selected;
     var q = sel.kind === "question" ? draftFor(sel.no) : null;
+    var comp = completenessOf(r);
     var tabs = SEG_TABS.map(function (t) {
       var active = r.activeTab === t.key;
       var own = sel.kind === "question" && q ? q[t.key] || "" : "";
       var shared = t.key === "instructorFeedback" ? r.drafts.shared.instructorFeedback : t.key === "gradingRubric" ? r.drafts.shared.gradingRubric : "";
       var has = !!(String(own || "").trim() || String(shared || "").trim());
+      var absent = t.key === "question" ? "미등록" : absentLabel(comp, t.key, q ? q.questionNo : null);
       return (
         '<button onclick="CPLAStudyLibrary.setReviewTab(\'' + t.key + '\')" class="px-2.5 py-1.5 rounded-lg text-[11px] font-bold ' +
         (active ? "bg-slate-900 text-white" : "bg-slate-100 text-slate-600 hover:bg-slate-200") + '">' +
-        esc(t.label) + (has ? "" : ' <span class="text-[9px] opacity-70">미등록</span>') + "</button>"
+        esc(t.label) + (has ? "" : ' <span class="text-[9px] opacity-70">' + esc(absent) + "</span>") + "</button>"
       );
     }).join("");
 
@@ -2118,35 +2435,46 @@
       if (q && q.gradingRubric) warnHtml = '<span class="text-[10px] font-bold text-amber-700">이 문항 전용 배점표</span>';
     }
 
-    var tailWarnings = (r.warnings || []).filter(function (w) { return w.code === "segment_tail_suspect"; });
     var tableVerify = kind === "gradingRubric" ? verifyForQuestion(r, q, kind) : null;
     var scoreWarn = (tableVerify && tableVerify.warnings) || [];
+    // 화면에 보이는 배점표(문항 전용이 있으면 그것, 없으면 회차 공통)
+    var shownTable = kind === "gradingRubric" ? (q && String(q.gradingRubric || "").trim() ? tableByKey(r, "q" + q.questionNo) : tableByKey(r, "shared")) : null;
+    var shownState = shownTable ? tableState(r, shownTable) : null;
+    var last = r.lastInsert && shownTable && r.lastInsert.key === shownTable.key ? r.lastInsert : null;
     var scoreHtml =
       kind === "gradingRubric" && tableVerify
         ? '<div class="mt-3 p-3 rounded-xl ' + (scoreWarn.length ? "bg-rose-50 border border-rose-100" : "bg-emerald-50 border border-emerald-100") + '">' +
           '<p class="text-[11px] font-extrabold ' + (scoreWarn.length ? "text-rose-800" : "text-emerald-800") + '">배점표 검증(결정론)' +
           (scoreWarn.length ? " · 확인 필요 " + scoreWarn.length + "건" : " · 합계 일치") + "</p>" +
           (tableVerify.statedTotal ? '<p class="text-[10px] text-slate-500 mt-0.5">문제에 적힌 배점 합계 ' + tableVerify.statedTotal + "점</p>" : "") +
+          (tableVerify.totals && tableVerify.totals.bonusTotal ? '<p class="text-[10px] text-slate-500 mt-0.5">기본 배점 합계 ' + tableVerify.totals.rowScoreSum + "점 · 가점(별도) " + tableVerify.totals.bonusTotal + "점</p>" : "") +
           (scoreWarn.length ? '<ul class="text-[11px] text-slate-700 mt-1 space-y-1">' + scoreWarn.slice(0, 8).map(function (w) { return "<li>· " + esc(w.message || w) + "</li>"; }).join("") + "</ul>" : "") +
           '<p class="text-[10px] text-slate-400 mt-1">숫자는 자동 보정하지 않습니다. 강사 원문을 확인해 주세요.</p>' +
-          (tableVerify.rows ? '<div class="mt-2 overflow-x-auto"><table class="w-full text-[10px]"><thead><tr class="text-slate-400"><th class="text-left">행</th><th>최고배점</th><th>세부 합계</th></tr></thead><tbody>' + tableVerify.rows.slice(0, 12).map(function (row) {
-            return "<tr class=\"border-t border-slate-100\"><td class=\"text-left py-0.5\">" + esc(row.label || "") + "</td><td class=\"text-center\">" + (row.max == null ? "-" : row.max) + "</td><td class=\"text-center\">" + (row.itemsSum == null ? "-" : row.itemsSum) + "</td></tr>";
-          }).join("") + "</tbody></table></div>" : "") +
+          '<div class="mt-2 overflow-x-auto">' + (last ? '<p class="text-[10px] font-bold text-amber-800">직전 삽입 전후 문항별 합계</p>' + totalsTableHtml(last.before, last.after) : totalsTableHtml(RV.questionTotals(tableVerify))) + "</div>" +
           "</div>"
         : "";
+    var stateHtml = shownState ? '<div class="mt-2">' + rubricStateHtml(r, shownTable) + "</div>" : "";
 
-    var tailHtml =
-      kind === "gradingRubric" && tailWarnings.length
-        ? '<div class="mt-3 p-3 rounded-xl bg-amber-50 border border-amber-100">' +
-          '<p class="text-[11px] font-extrabold text-amber-800">구간 밖에 배점 표기가 남아 있습니다(경계 확인)</p>' +
-          tailWarnings.slice(0, 3).map(function (w, i) {
-            var gapText = w.gap ? r.documentText.slice(w.gap.start, w.gap.end) : "";
-            return '<p class="text-[11px] text-slate-700 mt-1">· ' + esc((w.message || "").slice(0, 180)) + "</p>" +
-              (gapText ? '<p class="text-[10px] text-slate-500 mt-1 max-h-24 overflow-y-auto bg-white p-2 rounded border border-amber-100 whitespace-pre-wrap">' + esc(gapText.slice(0, 800)) + "</p>" : "") +
-              (gapText ? '<div class="flex flex-wrap gap-1 mt-1"><button onclick="CPLAStudyLibrary.appendGapTo(' + (w.gap.start) + "," + (w.gap.end) + ',\'gradingRubric\')" class="px-2 py-1 rounded bg-amber-600 text-white text-[10px] font-bold">배점표 끝에 추가</button><button onclick="CPLAStudyLibrary.appendGapTo(' + w.gap.start + "," + w.gap.end + ',\'instructorFeedback\')" class="px-2 py-1 rounded bg-white border border-amber-300 text-amber-800 text-[10px] font-bold">채점평에 추가</button></div>' : "");
-          }).join("") +
-          "</div>"
-        : "";
+    // 구간 밖에 남은 배점 표기(완전성 검사). 표 끝에 덧붙이지 않고, 한 줄씩 골라 삽입 양식에 채운다.
+    var gapIssues = kind === "gradingRubric" && comp ? comp.issues.filter(function (x) { return x.code === "uncovered_score" && x.range; }) : [];
+    var tailHtml = gapIssues.length
+      ? '<div class="mt-3 p-3 rounded-xl bg-amber-50 border border-amber-100">' +
+        '<p class="text-[11px] font-extrabold text-amber-800">구간 밖에 배점 표기가 남아 있습니다(경계 확인)</p>' +
+        gapIssues.slice(0, 3).map(function (x) {
+          var gapText = r.documentText.slice(x.range[0], x.range[1]);
+          var scoreLines = gapText.split("\n").map(function (s) { return s.trim(); }).filter(function (s) { return /\d+(?:\.\d+)?\s*점/.test(s); }).slice(0, 5);
+          return '<p class="text-[10px] text-slate-500 mt-1 max-h-24 overflow-y-auto bg-white p-2 rounded border border-amber-100 whitespace-pre-wrap">' + esc(gapText.slice(0, 800)) + "</p>" +
+            '<div class="flex flex-wrap gap-1 mt-1">' +
+            (shownTable ? scoreLines.map(function (s) {
+              return '<button onclick="CPLAStudyLibrary.prefillInsert(\'' + shownTable.key + "'," + esc(JSON.stringify(s)) + ')" class="px-2 py-1 rounded bg-amber-600 text-white text-[10px] font-bold">이 줄을 넣을 위치 고르기: ' + esc(s.slice(0, 24)) + "</button>";
+            }).join("") : "") +
+            '<button onclick="CPLAStudyLibrary.appendGapTo(' + x.range[0] + "," + x.range[1] + ',\'instructorFeedback\')" class="px-2 py-1 rounded bg-white border border-amber-300 text-amber-800 text-[10px] font-bold">채점평에 추가</button>' +
+            '<button onclick="CPLAStudyLibrary.reviewGap(' + x.range[0] + ')" class="px-2 py-1 rounded bg-white border border-slate-300 text-slate-700 text-[10px] font-bold">처리했음(확인함)</button>' +
+            "</div>";
+        }).join("") +
+        "</div>"
+      : "";
+    var insertHtml = shownTable ? insertFormHtml(r, shownTable) : "";
 
     var visualHtml =
       kind === "modelAnswer" || kind === "gradingRubric"
@@ -2191,7 +2519,9 @@
       '<textarea id="lib-tab-text" oninput="CPLAStudyLibrary.onTextEdit(\'' + kind + '\',' + (sel.kind === "question" ? sel.no : "null") + ',this)" class="w-full h-56 md:h-72 p-3 rounded-xl border border-slate-200 bg-white text-[12px] leading-relaxed outline-none focus:ring-1 focus:ring-emerald-400 resize-y" placeholder="이 자료가 비어 있습니다. 직접 입력할 수 있습니다.">' + esc(text) + "</textarea>" +
       '<div class="flex items-center justify-between mt-1"><span class="text-[10px] text-slate-400">원문 ' + (text || "").length + '자 · 고친 내용은 승인본으로 저장, 원문은 보존</span><span id="lib-tab-count" class="text-[10px] text-slate-400">' + (text || "").length + "자</span></div>" +
       scoreHtml +
+      stateHtml +
       tailHtml +
+      insertHtml +
       visualHtml +
       aiRubricHtml +
       "</div>"
@@ -2206,21 +2536,16 @@
     showViewerPage(S.viewer.page || 1);
   }
 
+  /** 구간 밖 원문을 채점평 끝에 붙인다. 배점표는 표 끝에 덧붙이지 않고 insertRubricLine(문항·행 지정)으로만 넣는다(작업 3.3) */
   async function appendGapTo(start, end, target) {
     var r = S.review;
-    if (!r || !r.drafts) return;
+    if (!r || !r.drafts || target !== "instructorFeedback") return;
     var gap = r.documentText.slice(start, end).trim();
     if (!gap) return;
-    if (target === "gradingRubric") {
-      r.drafts.shared.gradingRubric = (r.drafts.shared.gradingRubric + "\n" + gap).trim();
-      r.scoreVerify = verifyScoreTable(r);
-    } else {
-      r.drafts.shared.instructorFeedback = (r.drafts.shared.instructorFeedback + "\n" + gap).trim();
-    }
-    r.warnings = (r.warnings || []).map(function (w) {
-      if (w.code === "segment_tail_suspect" && w.gap && w.gap.start === start) return { code: "segment_tail_handled", message: "구간 밖 배점 표기를 " + (target === "gradingRubric" ? "배점표" : "채점평") + " 끝에 직접 추가했습니다." };
-      return w;
-    });
+    r.drafts.shared.instructorFeedback = (r.drafts.shared.instructorFeedback + "\n" + gap).trim();
+    r.reviewedGaps = r.reviewedGaps || {};
+    r.reviewedGaps[start] = "feedback";
+    r.checked = true;
     await persistDrafts(r);
     renderStep3();
   }
@@ -2266,8 +2591,10 @@
       var gap = r.documentText.slice(start, end).trim();
       var q = (r.drafts.questions || []).filter(function (x) { return x.questionNo === no; })[0];
       if (q && gap) {
+        var prev = q.question;
         q.question = (q.question + "\n" + gap).trim();
         markFieldEdited(q, "question");
+        CORE.dropScoreConfirm(q, prev, "scoreConfirmed");
       }
     }
     persistDrafts(r);
@@ -2341,6 +2668,10 @@
         approved: true,
         chars: fbText.length,
       };
+      // 3단계 검증 상태: 기존 회차(r.checked=false)는 저장된 값을 그대로 둔다(자동으로 만들거나 검증 완료로 올리지 않는다).
+      var prevG = (existing && existing.gradingRubric) || {};
+      var sst = r.checked ? tableState(r, tableByKey(r, "shared")) : null;
+      var sEdits = r.drafts.shared.gradingRubricEdits || [];
       rec.gradingRubric = {
         text: tbText,
         originalText: CORE.originalCopyFor(tbText, tbOrig),
@@ -2349,7 +2680,11 @@
         chars: tbText.length,
         verify: r.scoreVerify || null,
         warnings: (r.scoreVerify && r.scoreVerify.warnings) || [],
+        verifyState: r.checked ? (sst ? sst.state : undefined) : prevG.verifyState,
+        verifiedHash: r.checked ? (sst ? sst.hash : undefined) : prevG.verifiedHash,
+        edits: sEdits.length ? sEdits.slice() : prevG.edits,
       };
+      if (r.checked) rec.completeness = completenessRecord(r);
       rec.figureNotes = (r.visuals || []).filter(function (v) { return v.accepted; });
       rec.warnings = (r.warnings || []).slice(0, 20);
       rec.commonText = keptOtherText(r) || undefined; // 공통 지문으로 유지한 미배정 구간(H7, §8.6)
@@ -2373,8 +2708,10 @@
     var r = S.review;
     if (!r || !r.drafts) return;
     if (!(r.drafts.questions || []).length) return showError("등록할 문항이 없습니다.");
+    r.checked = true; // 등록 화면에서 검증 상태를 보여 주고 확인받으므로 이때부터 기록한다
+    var comp = completenessOf(r);
     r.step4 = {
-      include: (r.drafts.questions || []).map(function () { return true; }),
+      include: (r.drafts.questions || []).map(function (q) { return !isBlockedQuestion(comp, q.questionNo); }),
       selection: { modelAnswer: true, instructorFeedback: true, gradingRubric: true },
     };
     await persistDrafts(r);
@@ -2385,6 +2722,8 @@
   function toggleInclude(i) {
     var r = S.review;
     if (!r || !r.step4) return;
+    var q = (r.drafts.questions || [])[i];
+    if (q && isBlockedQuestion(completenessOf(r), q.questionNo)) return; // 차단된 문항은 등록 대상에 넣을 수 없다
     r.step4.include[i] = !r.step4.include[i];
     renderStep4();
   }
@@ -2402,6 +2741,9 @@
     var shared = r.drafts.shared;
     var hasSharedFeedback = !!String(shared.instructorFeedback || "").trim();
     var hasScoreTable = !!String(shared.gradingRubric || "").trim();
+    var comp = completenessOf(r);
+    var sst = tableState(r, tableByKey(r, "shared"));
+    var sEdits = shared.gradingRubricEdits || [];
     var roundRecord = {
       roundId: r.roundId,
       materialId: r.materialId,
@@ -2413,7 +2755,9 @@
       approvedAt: nowIso(),
       // 원문 사본 규칙(§4.3): 승인본이 원문과 같으면 사본을 저장하지 않는다.
       instructorFeedback: { text: String(shared.instructorFeedback || "").trim(), originalText: CORE.originalCopyFor(String(shared.instructorFeedback || "").trim(), String(shared.originalInstructorFeedback || "").trim()), approved: true, edited: String(shared.instructorFeedback || "").trim() !== String(shared.originalInstructorFeedback || "").trim() },
-      gradingRubric: { text: String(shared.gradingRubric || "").trim(), originalText: CORE.originalCopyFor(String(shared.gradingRubric || "").trim(), String(shared.originalGradingRubric || "").trim()), approved: true, edited: String(shared.gradingRubric || "").trim() !== String(shared.originalGradingRubric || "").trim(), verify: r.scoreVerify || null, warnings: (r.scoreVerify && r.scoreVerify.warnings) || [] },
+      gradingRubric: { text: String(shared.gradingRubric || "").trim(), originalText: CORE.originalCopyFor(String(shared.gradingRubric || "").trim(), String(shared.originalGradingRubric || "").trim()), approved: true, edited: String(shared.gradingRubric || "").trim() !== String(shared.originalGradingRubric || "").trim(), verify: r.scoreVerify || null, warnings: (r.scoreVerify && r.scoreVerify.warnings) || [],
+        verifyState: sst ? sst.state : undefined, verifiedHash: sst ? sst.hash : undefined, edits: sEdits.length ? sEdits.slice() : undefined },
+      completeness: completenessRecord(r),
       figureNotes: (r.visuals || []).filter(function (v) { return v.accepted; }),
       segments: (r.segments || []).map(function (s) { return { type: s.type, questionNo: s.questionNo, start: s.start, end: s.end, page: s.page, chars: s.chars, anchorsVerified: s.anchorsVerified !== false }; }),
       warnings: (r.warnings || []).slice(0, 20),
@@ -2423,9 +2767,12 @@
     var questions = (r.drafts.questions || [])
       .map(function (q, i) {
         if (r.step4 && r.step4.include[i] === false) return null;
+        if (isBlockedQuestion(comp, q.questionNo)) return null; // 요구 8.3: 문제·필수 지문이 없는 문항은 등록하지 않는다
         var qFeedback = String(q.instructorFeedback || "").trim();
         var qScore = String(q.gradingRubric || "").trim();
         var qVerify = qScore ? verifyForQuestion(r, q, "gradingRubric") : null;
+        var qState = qScore ? tableState(r, tableByKey(r, "q" + q.questionNo)) : null;
+        var qEdits = q.gradingRubricEdits || [];
         return {
           id: "lib_" + r.roundId + "_q" + q.questionNo + "_" + Date.now().toString(36),
           subject: m.subject,
@@ -2435,15 +2782,17 @@
           sourceRoundId: r.roundId,
           sourceQuestionId: r.roundId + "#q" + q.questionNo,
           sourceQuestionNo: q.questionNo,
-          originalMaxScore: q.originalMaxScore == null ? null : q.originalMaxScore,
+          originalMaxScore: scoreForPayload(q),
+          originalMaxScoreConfirmed: !!q.scoreConfirmed, // 요구 29.1: 자동 판독값은 사용자가 확인하기 전까지 확인되지 않은 배점이다
           instructorFeedback: qFeedback,
           gradingRubric: qScore || undefined, // 문항 전용 강사 배점표(H1) — 비어 있으면 저장하지 않는다
+          gradingRubricEdits: qScore && qEdits.length ? qEdits.slice() : undefined,
           materialLink: {
             modelAnswer: !!(r.step4 && r.step4.selection.modelAnswer) && !!q.modelAnswer,
             instructorFeedback: !!(r.step4 && r.step4.selection.instructorFeedback) && (hasSharedFeedback || !!qFeedback),
             gradingRubric: !!(r.step4 && r.step4.selection.gradingRubric) && (hasScoreTable || !!qScore),
           },
-          scoreTableVerify: qVerify ? { warnings: (qVerify.warnings || []).map(function (w) { return w.message || String(w); }), statedTotal: qVerify.statedTotal } : null,
+          scoreTableVerify: qVerify ? { warnings: (qVerify.warnings || []).map(function (w) { return w.message || String(w); }), statedTotal: qVerify.statedTotal, verifyState: qState ? qState.state : undefined, verifiedHash: qState ? qState.hash : undefined } : null,
           hasInstructorFeedback: hasSharedFeedback || !!qFeedback,
           hasGradingRubric: hasScoreTable || !!qScore,
           materialTitle: m.title || m.fileName,
@@ -2486,22 +2835,36 @@
     var payload = buildRegistrationPayload();
     var cap = capacityFor(r, payload);
     var sel = r.step4.selection;
+    var comp = completenessOf(r);
     var rows = (r.drafts.questions || [])
       .map(function (q, i) {
-        var on = r.step4.include[i] !== false;
+        var blocked = isBlockedQuestion(comp, q.questionNo);
+        var on = !blocked && r.step4.include[i] !== false;
+        var reasons = blocked ? comp.issues.filter(function (x) { return x.level === "block" && (x.questionNo == null || x.questionNo === q.questionNo); }) : [];
         return (
-          '<li class="p-3 rounded-xl border ' + (on ? "border-emerald-200 bg-emerald-50/40" : "border-slate-200 bg-white") + '">' +
-          '<label class="flex items-start gap-2 cursor-pointer">' +
-          '<input type="checkbox" ' + (on ? "checked" : "") + ' onchange="CPLAStudyLibrary.toggleInclude(' + i + ')" class="mt-1">' +
+          '<li class="p-3 rounded-xl border ' + (blocked ? "border-rose-200 bg-rose-50/40" : on ? "border-emerald-200 bg-emerald-50/40" : "border-slate-200 bg-white") + '">' +
+          '<label class="flex items-start gap-2 ' + (blocked ? "" : "cursor-pointer") + '">' +
+          '<input type="checkbox" ' + (on ? "checked" : "") + (blocked ? " disabled" : "") + ' onchange="CPLAStudyLibrary.toggleInclude(' + i + ')" class="mt-1">' +
           "<div class=\"min-w-0\">" +
-          '<p class="text-[12px] font-extrabold text-slate-800">제' + q.questionNo + "문" + (q.originalMaxScore ? " · 원문 배점 " + q.originalMaxScore + "점" : "") + "</p>" +
+          '<p class="text-[12px] font-extrabold text-slate-800">제' + q.questionNo + "문" + (blocked ? " · 등록 불가" : "") + "</p>" +
           '<p class="text-[11px] text-slate-500 truncate">' + esc((q.question || "").slice(0, 120)) + "</p>" +
           '<p class="text-[10px] text-slate-400 mt-0.5">문제 ' + (q.question || "").length + "자 · 모범답안 " + (q.modelAnswer || "").length + "자" + (q.edited ? " · 직접 수정함" : "") + "</p>" +
-          "</div></label></li>"
+          reasons.map(function (x) { return '<p class="text-[10px] text-rose-700 font-bold mt-0.5">' + esc(x.message) + "</p>"; }).join("") +
+          "</div></label>" +
+          (blocked ? "" : scoreConfirmHtml(q, i)) +
+          "</li>"
         );
       })
       .join("");
+    var tables = rubricTables(r);
+    var tableStates = tables.map(function (t) { return { t: t, st: tableState(r, t) }; });
+    var pendingTables = tableStates.filter(function (x) { return x.st && x.st.state === "needs_review"; });
+    // 등록 대상 문항의 원본 배점을 모두 확인해야 '검증 완료'다. 미확인이어도 등록은 막지 않는다.
+    var unconfirmed = payload.questions.filter(function (q) { return !q.originalMaxScoreConfirmed; }).length;
+    var allOk = comp && comp.verified && payload.questions.length > 0 && !unconfirmed && tableStates.every(function (x) { return x.st && x.st.state === "ok"; });
     var notices = [];
+    if (pendingTables.length && sel.gradingRubric)
+      notices.push("배점표 확인 필요 " + pendingTables.length + "개(" + pendingTables.map(function (x) { return x.t.label; }).join(", ") + ") — [불일치 인지 후 적용] 또는 [채점에서 제외]를 고르기 전에는 채점에 적용하지 않습니다.");
     if (payload.roundRecord.gradingRubric.warnings && payload.roundRecord.gradingRubric.warnings.length)
       notices.push("배점표 확인 필요 " + payload.roundRecord.gradingRubric.warnings.length + "건 — 숫자는 자동 보정하지 않았습니다. 필요하면 해당 기준의 적용을 끌 수 있습니다.");
     if (payload.roundRecord.figureNotes.length) notices.push("도식·표 AI 해석 " + payload.roundRecord.figureNotes.length + "건을 'AI 해석'으로 표시해 함께 저장합니다.");
@@ -2521,10 +2884,17 @@
       '<p class="text-[11px] text-slate-500 mb-2">채점평·배점표는 문항마다 복사하지 않고 회차 1곳에 저장한 뒤 문항이 참조합니다.</p>' +
       '<div class="space-y-1.5">' +
       selectionRow("modelAnswer", "모범답안", !!String(r.drafts.shared.originalInstructorFeedback || "").length || true, (r.drafts.questions[0] || {}).modelAnswer, sel.modelAnswer) +
-      selectionRow("instructorFeedback", "강사 채점평", !!String(r.drafts.shared.instructorFeedback || "").trim(), r.drafts.shared.instructorFeedback, sel.instructorFeedback) +
-      selectionRow("gradingRubric", "강사 배점표", !!String(r.drafts.shared.gradingRubric || "").trim(), r.drafts.shared.gradingRubric, sel.gradingRubric) +
+      selectionRow("instructorFeedback", "강사 채점평", !!String(r.drafts.shared.instructorFeedback || "").trim(), r.drafts.shared.instructorFeedback, sel.instructorFeedback, absentLabel(comp, "instructorFeedback")) +
+      selectionRow("gradingRubric", "강사 배점표", !!String(r.drafts.shared.gradingRubric || "").trim(), r.drafts.shared.gradingRubric, sel.gradingRubric, absentLabel(comp, "gradingRubric")) +
       "</div>" +
       '<p class="text-[10px] text-slate-400 mt-2">' + esc(CORE.MATERIAL_NOTICE) + "</p>" +
+      "</div>" +
+      '<div class="neo-card p-4 md:p-6 space-y-2">' +
+      '<h3 class="text-[13px] font-extrabold text-slate-800">검증 상태</h3>' +
+      '<p class="text-[11px] ' + (allOk ? "text-emerald-700 font-bold" : "text-amber-800") + '">' +
+      (allOk ? "추출·배점 검증 완료" : "검증 완료 아님 · 추출 " + esc((COMP_BADGE[comp ? comp.status : "unchecked"] || COMP_BADGE.unchecked)[0]) + (tables.length ? " · 배점표 " + tableStates.map(function (x) { return x.st ? RV.verifyStateLabel(x.st.state) : "-"; }).join(", ") : " · 배점표 없음") + (unconfirmed ? " · 원본 배점 미확인 " + unconfirmed + "문항" : "")) +
+      "</p>" +
+      tables.map(function (t) { return rubricStateHtml(r, t); }).join("") +
       "</div>" +
       '<div class="neo-card p-4 md:p-6">' +
       '<h3 class="text-[13px] font-extrabold text-slate-800 mb-2">저장 용량 점검</h3>' +
@@ -2546,10 +2916,32 @@
     );
   }
 
-  function selectionRow(key, label, available, text, applied) {
+  /** 등록 전 원본 배점 확인(요구 29.1·29.2·29.4). 자동 판독값도 사용자가 [확인]해야 확인된 배점이 된다 */
+  function scoreConfirmHtml(q, i) {
+    var d = scoreCheckOf(q);
+    if (q.scoreConfirmed && typeof q.originalMaxScore === "number")
+      return '<div class="mt-2 flex flex-wrap items-center gap-1.5 text-[11px]"><span class="font-bold text-emerald-700">원본 배점 ' + q.originalMaxScore + "점 · 확인함</span>" +
+        '<button onclick="CPLAStudyLibrary.unconfirmScore(' + i + ')" class="px-2 py-0.5 rounded border border-slate-200 bg-white text-[10px] font-bold">다시 확인</button></div>';
+    var msg = d.status === "determined"
+      ? "원본 배점 " + d.value + "점(자동 판독) · 등록 전에 원문과 같은지 확인해 주세요."
+      : d.status === "needs_review"
+        ? "원본 배점 확인 필요 · " + ((d.warnings[0] && d.warnings[0].message) || "")
+        : "원본 배점 표기를 찾지 못했습니다. 원문에 배점이 있으면 입력해 주세요.";
+    return (
+      '<div class="mt-2 space-y-1">' +
+      '<p class="text-[11px] ' + (d.status === "determined" ? "text-slate-700" : "text-amber-800") + '">' + esc(msg) + "</p>" +
+      (d.status === "determined" ? d.warnings.map(function (w) { return '<p class="text-[10px] text-amber-800">' + esc(w.message) + "</p>"; }).join("") : "") +
+      '<div class="flex items-center gap-1.5"><input id="lib-score-' + i + '" type="number" min="0" step="0.5" value="' + (d.status === "determined" ? d.value : "") + '" class="w-20 px-2 py-1 rounded-lg border border-slate-200 text-[11px]"><span class="text-[11px]">점</span>' +
+      '<button onclick="CPLAStudyLibrary.confirmScore(' + i + ')" class="px-2 py-1 rounded-lg bg-slate-900 text-white text-[10px] font-bold">확인</button>' +
+      '<span class="text-[10px] text-slate-400">확인하지 않으면 확인되지 않은 배점으로 저장됩니다.</span></div>' +
+      "</div>"
+    );
+  }
+
+  function selectionRow(key, label, available, text, applied, absent) {
     return (
       '<label class="flex items-center justify-between gap-2 p-2 rounded-lg border border-slate-200 ' + (available ? "bg-white" : "bg-slate-50") + '">' +
-      '<span class="text-[11px] font-bold text-slate-700">' + esc(label) + " " + (available ? '<span class="text-[10px] text-slate-400">' + String(text || "").length + "자</span>" : '<span class="text-[10px] text-rose-500 font-bold">미등록</span>') + "</span>" +
+      '<span class="text-[11px] font-bold text-slate-700">' + esc(label) + " " + (available ? '<span class="text-[10px] text-slate-400">' + String(text || "").length + "자</span>" : '<span class="text-[10px] text-rose-500 font-bold">' + esc(absent || "미등록") + "</span>") + "</span>" +
       '<input type="checkbox" ' + (applied && available ? "checked" : "") + ' ' + (available ? "" : "disabled") + ' onchange="CPLAStudyLibrary.toggleStep4Selection(\'' + key + '\')">' +
       "</label>"
     );
@@ -2564,8 +2956,9 @@
     var r = S.review;
     if (!r) return;
     clearError();
+    r.checked = true; // 등록은 사용자 승인이다. 이때의 검증 상태를 회차·문항에 남긴다
     var payload = buildRegistrationPayload();
-    if (!payload.questions.length) return showError("등록할 문항을 하나 이상 선택해 주세요.");
+    if (!payload.questions.length) return showError("등록할 문항을 하나 이상 선택해 주세요." + (isBlockedQuestion(completenessOf(r), (r.drafts.questions[0] || {}).questionNo) ? " 문제 지문이 없는 문항은 등록할 수 없습니다." : ""));
     var cap = capacityFor(r, payload);
     if (!cap.ok) {
       showError(cap.message);
@@ -2700,6 +3093,14 @@
     setReviewTab: setReviewTab,
     onTextEdit: onTextEdit,
     appendGapTo: appendGapTo,
+    decideRubric: decideRubric,
+    insertRubricLine: insertRubricLine,
+    insertRubricLineFromForm: insertRubricLineFromForm,
+    onInsertFormChange: onInsertFormChange,
+    prefillInsert: prefillInsert,
+    reviewGap: reviewGap,
+    confirmScore: confirmScore,
+    unconfirmScore: unconfirmScore,
     assignOtherSegment: assignOtherSegment,
     viewerStep: viewerStep,
     viewerZoom: viewerZoom,

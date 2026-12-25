@@ -230,6 +230,8 @@ checkRequestLimits({ question, rubric, answer, body }) -> { ok, fields: [{ name,
 추가: gradingRubric?: string            // 문항 전용 강사 배점표(H1)
       sourceOriginalQuestion?, sourceOriginalModelAnswer?   // 편집됐을 때만 저장
       originalMaxScore?: number, originalMaxScoreConfirmed?: boolean
+      scoreTableVerify?: { warnings[], statedTotal, verifyState?, verifiedHash? }   // 문항 전용 배점표가 있을 때
+      gradingRubricEdits?: [{ op, questionNo, afterRow, line }]
       structure?: {
         v: 1, status: 'confirmed'|'needs_review',
         passage?: RangeRef, roundPassageRef?: { questionId, ref: RangeRef },
@@ -244,8 +246,10 @@ RangeRef = { s, e, startQuote, endQuote, hash }
 ```text
 기존 필드 유지
 변경: instructorFeedback.originalText, gradingRubric.originalText 는 edited=true 일 때만 저장
-추가: gradingRubric.verifyState: 'ok'|'needs_review'|'acknowledged'|'excluded'
+추가: gradingRubric.verifyState: 'ok'|'needs_review'|'acknowledged'|'excluded'   // 없으면 기존 회차(미검증, 기존 동작)
+      gradingRubric.verifiedHash?: string   // 상태를 정한 배점표 문자열의 해시(결정이 어느 문자열에 대한 것인지)
       gradingRubric.edits?: [{ op, questionNo, afterRow, line }]
+      completeness?: { v: 1, status, codes[], blockedQuestions[], materials, reviewedGaps? }   // 3단계 추출 완전성 요약
       scopeMap?: [{ kind: 'gradingRubric'|'instructorFeedback', scope: { questionNo?, partId?, general? }, ref: RangeRef }]
       durationMin?: number                  // 원본 시험시간(사용자 입력)
       retainedForQuestions?: true           // 자료 삭제 후에도 등록 문항을 위해 보존(H4)
@@ -673,6 +677,47 @@ RangeRef = { s, e, startQuote, endQuote, hash }
 - 초기화는 "이 기기 데이터만"과 "클라우드 데이터 포함"으로 나눈다. PDF 원본은 기본 보존한다. 영구 삭제는 완전한 백업 확인 뒤에만 한다.
 - 클라우드 초기화 뒤 다른 기기·구버전 탭의 오래된 데이터가 다시 올라오지 않도록 초기화 세대를 두고 서버에서 확인한다. 세부와 검증 절차는 로컬 문서에 둔다.
 - 정확성 속성은 Property 36·37(아래)이다.
+
+## 3단계: 배점표와 추출 완전성 구현 설계 (PO 승인, 작업 3.1~3.10)
+
+PO 결정(3단계 착수 지시)을 반영했다. 서버리스 함수·의존성·Firestore 규칙·저장 경로는 바꾸지 않았다. AI 호출을 더하지 않았고, 원문이나 배점 숫자를 고치는 코드는 없다.
+
+### 행 단위 배점 삽입 (3.1, 3.3)
+
+- `CPLARubricVerify.insertScoreLine(text, {questionNo, afterLine}, line, verifyOpts)`: 문항 블록(같은 번호의 행 머리 `제N문 (k)`가 이어지는 줄 범위)을 찾아 지정한 줄 뒤에 한 줄만 넣는다. 블록이 없거나 떨어진 곳에 같은 번호가 둘 이상이면, 또는 다른 문항의 머리 줄·여러 줄을 넣으려 하면 거부하고 원문을 그대로 돌려준다.
+- 결과: 새 문자열, 수정 이력 `edit = {op:'insert', questionNo, afterRow, line}`, 위치 이동값 `shift = {from, by}`, 삽입 전후 문항별 합계(`questionTotals`: 배점·세부 합계·가점 따로).
+- 화면: 배점표 탭에 [누락된 배점 표기 넣기] 양식(문항 블록 선택, 행 선택, 한 줄 입력, 전후 합계 미리보기). 기존 "배점표 끝에 추가"는 없앴다. 구간 밖에 남은 배점 표기는 줄마다 [이 줄을 넣을 위치 고르기]로 양식에 채우기만 하고 자동으로 넣지 않는다. 채점평에 붙이기는 그대로 둔다.
+- 원본 보존(요구 7.7): 승인본만 바뀌고 `originalText`(기존 사본 규칙)와 `edits`(삽입 이력)가 함께 저장된다.
+
+### 배점 검증 상태 (3.4)
+
+- `CPLARubricVerify.rubricState(text, opts, decision)`이 검증을 직접 다시 실행해 상태를 정한다. 경고 0건이면 `ok`, 경고가 있고 사용자가 이 문자열에 대해 [불일치 인지 후 적용]을 골랐으면 `acknowledged`, [채점에서 제외]면 `excluded`, 그 밖은 `needs_review`. 결정은 배점표 문자열의 해시(`verifiedHash`)에 묶여 문자열이 바뀌면 무효가 된다.
+- '검증 완료' 문구는 `ok`에만 쓴다. 상태가 없는 기존 회차는 '미검증'이다.
+- 채점 적용(`study-adapter.js`): `needs_review`·`excluded`는 기존 배점표 제외 경로(`rubricExcluded`)로 뺀다. 상태가 없는 기존 회차와 `ok`·`acknowledged`는 기존과 같이 적용한다. 문항 전용 배점표는 문항의 `scoreTableVerify.verifyState`를 본다.
+- 등록은 막지 않는다. 등록 화면에 상태와 결정 버튼을 보여 주고, 결정 전에는 채점에 적용하지 않는다고 알린다.
+- **기존 회차(PO 결정 2):** 3단계 이전에 저장된 회차(`completeness` 없음)를 열어도 상태를 자동으로 만들지 않는다. 사용자가 [배점표 검증]·결정·삽입·배점표 수정·등록 화면 진입을 할 때부터 기록한다. 이때도 경고가 있으면 `needs_review`이고 자동으로 `ok`가 되지 않는다.
+
+### 추출 완전성 검사 (3.6, 3.10)
+
+- `CPLAStudyCore.validateCompleteness(input)`: 원문 일치(경계 인용, 구간 텍스트, 고치지 않은 초안과 원문 구간·절단), 추출 범위 완전성(범위 밖 구간, 구간 중첩, 구간에 들지 않은 문항·배점 표기), 자료 유형 분류(알 수 없는 유형, 미배정 구간 미지정, 수험생 답안 혼입), 문항 소속(문제 지문 누락, 회차 범위 밖 페이지), 공통 지문 포함(지정한 지문이 원문에서 빔, 앞 지문 참조 미해결)을 따로 판정한다.
+- 차단(`block`)은 문제 지문 누락과, 사용자가 지정한 공통 지문이 원문에서 비는 경우뿐이다. 해당 문항(또는 회차 전체)은 등록 목록에서 빠진다. 그 밖은 경고(`warn`)이며 검증 완료로 표시하지 않지만 등록은 막지 않는다(R3).
+- 앞 지문 참조("위 사례" 등)는 문구로만 찾으므로 경고로 둔다. 필수 지문을 정확히 판정하려면 4단계 구조(`structure.passage`)가 필요하다.
+- 선택 자료(모범답안·채점평·배점표)가 없으면 오류가 아니다. 상태는 `present`(등록됨), `absent_in_source`(원본에 없음), `check_range`(추출 범위를 확인해 주세요: 해당 구간의 경계 미확인·빈 구간, 또는 구간 밖 원문에 그 자료의 표지가 있음), `unknown`(원문이 이 기기에 없음)이다.
+- 구간 밖 원문은 사용자가 [확인함]으로 표시할 수 있다(`reviewedGaps`). 글자 수 집계에는 계속 들어간다.
+
+### 원본 배점 확인 (3.8, N9)
+
+- `CPLAStudyCore.detectOriginalScore(text)`: "총 N점"이 한 값이면 그 값, 총점 표기 없이 "(N점)"이 하나이고 문항 머리나 끝에 있으면 그 값(`determined`). 물음 배점만 여럿이거나 위치가 애매하면 `needs_review`(값 없음). 총점과 물음 배점 합이 다르면 경고만 한다.
+- 초안의 `originalMaxScore`는 `determined`일 때만 값을 둔다. 기존 `parseStatedScore`는 바꾸지 않았다(기존 테스트가 고정).
+- 등록 화면에서 문항마다 [확인]을 받는다. 확인하지 않으면 `originalMaxScoreConfirmed: false`로 저장한다. 등록은 막지 않는다(요구 29.3의 계산 제한은 6단계에서 이 값을 쓴다).
+- "추출·배점 검증 완료"는 등록 대상 문항의 배점을 모두 확인했을 때만 표시한다.
+- **확인 해제(`dropScoreConfirm`):** 문제 지문의 배점 표기 목록("N점", "총 N점")이 바뀌면 해제하고 값은 새 지문의 확정 판독값(없으면 null)으로 둔다. 표기가 그대로인 수정과 화면 이동은 유지한다. 검토 화면 입력, 미배정 구간의 문항 포함, 문제 관리 수정(`markEdited`), 재등록 병합에서 적용한다. "점"이 없는 표기의 변경은 알아채지 못한다.
+
+### 저장과 회차 판
+
+- 새 필드는 모두 선택 필드다. 회차 `gradingRubric.verifyState`·`verifiedHash`(8자)·`edits`, 회차 `completeness`(코드만 담은 요약, 문구 없음), 문항 `scoreTableVerify.verifyState`·`verifiedHash`, 문항 `gradingRubricEdits`, 문항 `originalMaxScoreConfirmed`.
+- 분리 회차(2E)는 회차 내용 전체를 비교하므로 이 필드가 바뀌면 새 판이 된다(자동 테스트로 확인). 규칙은 `round`를 map으로만 검사하므로 규칙 변경은 필요 없다고 판단했지만 실제 규칙 요청으로는 확인하지 않았다.
+- 늘어나는 크기는 합성 측정에서 회차 문서당 1KiB 미만이다. 실제 PDF 회차 크기는 측정하지 않았다.
 
 ## 상세 설계
 

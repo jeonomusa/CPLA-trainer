@@ -160,13 +160,18 @@
     var rubricExcluded = null;
     var rubricBlock = null;
     if (parts.scoreTable) {
-      var pickedBlock = selectScoreBlock(parts.scoreTable, q.sourceQuestionNo);
+      // 작업 3.4(요구 7.10): 사용자가 제외했거나 불일치를 아직 확인하지 않은 배점표는 적용하지 않는다. 상태가 없는 기존 회차는 기존 동작(적용)이다.
+      var vstate = scoreTableState(q, round);
+      var pickedBlock = vstate === "excluded" || vstate === "needs_review"
+        ? { excluded: true, reason: STATE_REASONS[vstate], blockNos: [] }
+        : selectScoreBlock(parts.scoreTable, q.sourceQuestionNo);
       if (pickedBlock.excluded) {
         rubricExcluded = {
           reason: pickedBlock.reason,
           source: String(q.gradingRubric || "").trim() ? "question" : "round",
           blockCount: pickedBlock.blockNos.length,
           blockNos: pickedBlock.blockNos,
+          verifyState: vstate || null,
         };
         parts.scoreTable = "";
         appliedKeys = appliedKeys.filter(function (a) {
@@ -227,6 +232,19 @@
       rubricExcluded: rubricExcluded,
       rubricBlock: rubricBlock,
     };
+  }
+
+  var STATE_REASONS = {
+    excluded: "사용자가 이 배점표를 채점 적용에서 제외했습니다.",
+    needs_review: "배점표 검증에서 확인 필요 항목이 남아 있고 아직 [불일치 인지 후 적용] 또는 [채점에서 제외]를 고르지 않았습니다. 학습자료실 검토 화면에서 골라 주세요.",
+  };
+
+  /** 이 문항이 쓰는 배점표(문항 전용이 있으면 그것, 없으면 회차 공통)의 검증 상태. 기록이 없으면 undefined(기존 회차) */
+  function scoreTableState(question, round) {
+    var q = question || {};
+    if (String(q.gradingRubric || "").trim()) return q.scoreTableVerify ? q.scoreTableVerify.verifyState : undefined;
+    var g = round && round.gradingRubric;
+    return g && typeof g === "object" ? g.verifyState : undefined;
   }
 
   /**
@@ -394,6 +412,7 @@
     commonConfirmMessage: commonConfirmMessage,
     COMMON_SEPARATOR: COMMON_SEPARATOR,
     selectScoreBlock: selectScoreBlock,
+    scoreTableState: scoreTableState,
     scoreTableWarnings: scoreTableWarnings,
     needsNotice: needsNotice,
     buildFallback: buildFallback,

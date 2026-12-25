@@ -472,6 +472,165 @@
     };
   }
 
+  // ---------------------------------------------------------------- 4. 행 단위 배점 삽입 (작업 3.1, 요구 7.5·7.7)
+
+  var BLOCK_HEAD_RE = /^제\s*(\d+)\s*문/;
+
+  /** 줄(앞뒤 공백 제거, 정규화)이 배점표 행 머리(제N문 (k))이면 문항 번호, 아니면 null. parseScoreTable과 같은 판정이다 */
+  function rowHeadNo(trimmed) {
+    var m = trimmed.match(ROW_RE);
+    if (!m || /\(\s*\d+\s*점\s*\)/.test(trimmed.slice(0, m[0].length + 2))) return null;
+    return parseInt(m[1], 10);
+  }
+
+  /**
+   * 배점표를 문항 블록으로 나눈다. 블록 = 같은 문항 번호의 행 머리가 이어지는 줄 범위(다음 문항 행 머리 앞까지).
+   * 첫 행 머리 앞의 줄(표 제목 등)은 어느 블록에도 속하지 않는다. 행 머리가 없으면 blocks는 빈 배열이다(표 전체가 한 문항).
+   */
+  function scoreBlocks(text) {
+    var lines = String(text == null ? "" : text).split("\n");
+    var norm = normalizeScoreText(text).split("\n"); // 글자 단위 1:1 치환이라 줄 수와 위치가 같다
+    var blocks = [];
+    var cur = null;
+    for (var i = 0; i < lines.length; i++) {
+      var no = rowHeadNo(norm[i].trim());
+      if (no === null || (cur && cur.questionNo === no)) continue;
+      if (cur) cur.endLine = i - 1;
+      cur = { questionNo: no, startLine: i, endLine: lines.length - 1 };
+      blocks.push(cur);
+    }
+    return { lines: lines, blocks: blocks };
+  }
+
+  /** 검증 결과(verifyRubric)의 행을 문항별로 묶은 합계. score = 행 최고배점(없으면 세부 합계)의 합, bonus = 가점 */
+  function questionTotals(res) {
+    var by = {};
+    var order = [];
+    ((res && res.parsed && res.parsed.rows) || []).forEach(function (r) {
+      var k = r.questionNo;
+      if (!by[k]) {
+        by[k] = { questionNo: k, score: 0, itemsSum: 0, bonus: 0, rows: 0 };
+        order.push(k);
+      }
+      by[k].score = round2(by[k].score + (r.maxScore !== null ? r.maxScore : r.itemsSum));
+      by[k].itemsSum = round2(by[k].itemsSum + r.itemsSum);
+      by[k].bonus = round2(by[k].bonus + toNum(r.bonusPoints));
+      by[k].rows += 1;
+    });
+    return order.map(function (k) { return by[k]; });
+  }
+
+  /**
+   * 지정한 문항 블록의 지정한 줄 뒤에 배점 표기 한 줄을 넣는다. 입력 문자열은 바꾸지 않고 새 문자열을 돌려준다.
+   * @param {string} text 배점표(현재 승인본)
+   * @param {{questionNo?:number|null, afterLine?:number}} target afterLine = 블록 안 줄 번호(0 = 블록 첫 줄 뒤). 없으면 블록의 마지막 내용 줄 뒤
+   * @param {string} line 넣을 한 줄
+   * @param {object} verifyOpts verifyRubric 옵션(삽입 전후 검증에 같은 값을 쓴다)
+   * @returns {{ok, text, original, edit?, at?, shift?, block?, before?, after?, verify?, reason?, message?}}
+   *   shift: 원래 문자열에서 위치 from 이상인 오프셋은 by 만큼 뒤로 옮겨진다.
+   */
+  function insertScoreLine(text, target, line, verifyOpts) {
+    var src = String(text == null ? "" : text);
+    var t = target || {};
+    var add = String(line == null ? "" : line);
+    function fail(reason, message) {
+      return { ok: false, reason: reason, message: message, text: src, original: src };
+    }
+    if (!src.trim()) return fail("empty_table", "배점표가 비어 있어 줄을 넣을 위치가 없습니다.");
+    if (!add.trim()) return fail("empty_line", "넣을 배점 표기를 입력해 주세요.");
+    if (/[\r\n]/.test(add)) return fail("multi_line", "한 번에 한 줄만 넣을 수 있습니다.");
+    var sb = scoreBlocks(src);
+    var no = t.questionNo == null || t.questionNo === "" ? null : Number(t.questionNo);
+    var lo, hi;
+    if (!sb.blocks.length) {
+      if (no !== null) return fail("block_not_found", "배점표에 문항 블록(제N문) 표기가 없어 제" + no + "문 블록을 찾지 못했습니다.");
+      lo = 0;
+      hi = sb.lines.length - 1;
+    } else {
+      if (no === null) return fail("question_required", "배점표에 문항 블록이 여러 개 있어 넣을 문항을 골라야 합니다.");
+      var hits = sb.blocks.filter(function (b) { return b.questionNo === no; });
+      if (!hits.length) return fail("block_not_found", "배점표에서 제" + no + "문 블록을 찾지 못했습니다.");
+      if (hits.length > 1) return fail("block_ambiguous", "배점표에 제" + no + "문 블록이 떨어진 곳에 " + hits.length + "개 있어 넣을 위치를 하나로 정할 수 없습니다.");
+      lo = hits[0].startLine;
+      hi = hits[0].endLine;
+    }
+    // 다른 문항의 머리 줄을 넣으면 블록 경계가 바뀌어 다른 문항에 영향을 준다.
+    var addNorm = normalizeScoreText(add).trim();
+    var headNo = rowHeadNo(addNorm);
+    var headMatch = addNorm.match(BLOCK_HEAD_RE);
+    if ((headNo !== null && headNo !== no) || (headMatch && Number(headMatch[1]) !== no))
+      return fail("foreign_block", "다른 문항의 머리 줄(제N문)은 이 블록에 넣을 수 없습니다.");
+    var after;
+    if (t.afterLine == null || t.afterLine === "") {
+      after = hi;
+      while (after > lo && !sb.lines[after].trim()) after--;
+    } else {
+      var k = Number(t.afterLine);
+      if (!(Math.floor(k) === k && k >= 0 && k <= hi - lo)) return fail("bad_position", "넣을 위치가 이 블록 범위를 벗어났습니다.");
+      after = lo + k;
+    }
+    var p = 0;
+    for (var i = 0; i <= after; i++) p += sb.lines[i].length + (i < after ? 1 : 0);
+    var out = src.slice(0, p) + "\n" + add + src.slice(p);
+    var before = verifyRubric(src, verifyOpts || {});
+    var verify = verifyRubric(out, verifyOpts || {});
+    return {
+      ok: true,
+      text: out,
+      original: src,
+      edit: { op: "insert", questionNo: no, afterRow: after - lo, line: add },
+      at: p + 1,
+      shift: { from: p, by: add.length + 1 },
+      block: { questionNo: no, startLine: lo, endLine: hi + 1, line: after + 1 },
+      before: questionTotals(before),
+      after: questionTotals(verify),
+      verify: verify,
+    };
+  }
+
+  // ---------------------------------------------------------------- 5. 배점 검증 상태 (작업 3.4, 요구 7.9·7.10)
+
+  /** 내용 비교용 32비트 FNV-1a 해시(보안 용도 아님). 인지 승인·제외가 어느 배점표 문자열에 대한 결정인지 묶는다 */
+  function textHash(s) {
+    var str = String(s == null ? "" : s);
+    var h = 0x811c9dc5;
+    for (var i = 0; i < str.length; i++) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 0x01000193) >>> 0;
+    }
+    return ("0000000" + h.toString(16)).slice(-8);
+  }
+
+  var VERIFY_STATE_LABELS = {
+    ok: "검증 완료",
+    needs_review: "확인 필요",
+    acknowledged: "불일치 인지 후 적용",
+    excluded: "채점 적용 제외",
+  };
+
+  /** 저장된 상태 → 화면 문구. 상태가 없는 기존 회차는 '미검증'이다(자동으로 검증 완료로 올리지 않는다) */
+  function verifyStateLabel(state) {
+    return VERIFY_STATE_LABELS[state] || "미검증";
+  }
+
+  /**
+   * 배점표 하나의 검증 상태. 검증을 직접 다시 실행하므로 오래된 결과로 'ok'가 되지 않는다. 배점표 문자열은 바꾸지 않는다.
+   * @param {string} text 배점표
+   * @param {object} opts verifyRubric 옵션
+   * @param {{choice:'acknowledge'|'exclude', hash:string}|null} decision 사용자의 결정. hash가 지금 문자열과 다르면(결정 뒤 수정) 무시한다
+   * @returns {null|{state, hash, verify, warnings}} 배점표가 비어 있으면 null
+   */
+  function rubricState(text, opts, decision) {
+    var body = String(text == null ? "" : text).trim();
+    if (!body) return null;
+    var hash = textHash(body);
+    var verify = verifyRubric(body, opts || {});
+    var choice = decision && decision.hash === hash ? decision.choice : null;
+    var n = verify.warnings.length;
+    var state = choice === "exclude" ? "excluded" : n === 0 ? "ok" : choice === "acknowledge" ? "acknowledged" : "needs_review";
+    return { state: state, hash: hash, verify: verify, warnings: n };
+  }
+
   var api = {
     VERSION: VERSION,
     normalizeScoreText: normalizeScoreText,
@@ -481,6 +640,13 @@
     verifyScores: verifyScores,
     verifyRubric: verifyRubric,
     buildGradingRubric: buildGradingRubric,
+    scoreBlocks: scoreBlocks,
+    questionTotals: questionTotals,
+    insertScoreLine: insertScoreLine,
+    textHash: textHash,
+    VERIFY_STATE_LABELS: VERIFY_STATE_LABELS,
+    verifyStateLabel: verifyStateLabel,
+    rubricState: rubricState,
   };
 
   if (typeof module !== "undefined" && module.exports) module.exports = api;
