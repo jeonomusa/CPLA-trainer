@@ -758,7 +758,11 @@
   }
 
   function closeWizard() {
-    if (S.wizard && S.wizard.step > 1 && !confirm("등록을 닫을까요? 추출한 텍스트는 이 기기에 남아 있어 [검토·등록]에서 이어갈 수 있습니다.")) return;
+    var warn = S.wizard ? leaveWarning(S.review) : "";
+    if (warn) {
+      if (!confirm(warn)) return;
+      discardConfirmed(S.review);
+    } else if (S.wizard && S.wizard.step > 1 && !confirm("등록을 닫을까요? 추출한 텍스트는 이 기기에 남아 있어 [검토·등록]에서 이어갈 수 있습니다.")) return;
     S.wizard = null;
     var box = el("lib-wizard");
     if (box) box.classList.add("hidden");
@@ -1423,15 +1427,25 @@
         checked: true, // 3단계 검증 상태(verifyState·completeness)를 기록할지. 기존 회차는 아래에서 끈다
         reviewedGaps: {},
       };
-      if (stored && Array.isArray(stored.segments) && stored.segments.length) {
-        review.segments = stored.segments;
+      // 저장된 회차의 검증 기록은 구간이 없어도 복원한다. 확인 기록은 원문 지문이 같을 때만 효력이 있다(gapMark).
+      // 3단계 이전에 저장한 회차는 검증 상태를 자동으로 만들지 않는다(미검증 유지). 사용자가 검증·결정·삽입·등록할 때부터 기록한다.
+      // 저장된 회차는 구간(segments)이 없어도 저장 자료에서 되살린다. 빈 초안으로 열면 다음 저장이 직접 입력한 자료를 빈 값으로 덮는다.
+      if (stored) {
+        review.checked = !!stored.completeness;
+        review.reviewedGaps = Object.assign({}, stored.completeness && stored.completeness.reviewedGaps);
+        review.segments = Array.isArray(stored.segments) ? stored.segments : [];
         review.drafts = rebuildDraftsFromStored(stored, composed.documentText);
         review.warnings = stored.warnings || [];
         review.scoreVerify = stored.gradingRubric && stored.gradingRubric.verify ? stored.gradingRubric.verify : null;
         review.visuals = stored.figureNotes || [];
-        // 3단계 이전에 저장한 회차는 검증 상태를 자동으로 만들지 않는다(미검증 유지). 사용자가 검증·결정·삽입·등록할 때부터 기록한다.
-        review.checked = !!stored.completeness;
-        review.reviewedGaps = (stored.completeness && stored.completeness.reviewedGaps) || {};
+        review.otherAssignments = restoreExclusions(stored.excludedSegments, review.segments, composed.documentText);
+        // 미등록 회차는 임시저장 초안(문제·모범답안 수정 포함)을 되살린다. 저장 상태가 그때와 같을 때만 쓴다.
+        if (!review.approved) {
+          var saved = null;
+          try { saved = await STORE.getSession(uid(), draftKey(materialId, roundId)); } catch (e) {}
+          if (ep !== epoch) return;
+          if (saved && saved.drafts && saved.base === draftBase(stored, composed.documentText)) review.drafts = saved.drafts;
+        }
       } else {
         var fresh = buildDraftsFromSegments(review, [], {});
         review.drafts = fresh.drafts;
@@ -1542,6 +1556,26 @@
     return { drafts: drafts, warnings: drafts.warnings };
   }
 
+  /**
+   * 재추출이 회차 공통 자료를 덮지 않게 한다(요구 6.5).
+   * 직접 입력·수정했거나 명시적으로 비운 값은 유지하고, 새 추출에 그 자료가 없으면 저장된 값을 비우지 않는다.
+   */
+  function keepSharedMaterial(prior, next) {
+    if (!prior) return;
+    [["instructorFeedback", "originalInstructorFeedback"], ["gradingRubric", "originalGradingRubric"]].forEach(function (pair) {
+      var key = pair[0], origKey = pair[1];
+      var current = String(prior[key] || "");
+      var extracted = String(next[key] || "").trim();
+      if (current.trim() === String(prior[origKey] || "").trim() && extracted) return; // 손대지 않은 값은 새 추출로 바꾼다
+      next[key] = current;
+      if (!extracted) next[origKey] = prior[origKey] || "";
+      if (key === "gradingRubric") {
+        next.gradingRubricDecision = prior.gradingRubricDecision;
+        next.gradingRubricEdits = prior.gradingRubricEdits;
+      }
+    });
+  }
+
   // ---------------------------------------------------------------- AI 자료 분리
 
   async function runBoundaries() {
@@ -1599,6 +1633,12 @@
       var mismatched = segs.filter(function (s) {
         return String(s.text || "").replace(/\s/g, "").length < 4;
       });
+      // 제외 결정은 구간과 원문이 그대로인 것만 새 구간에 이어 쓴다.
+      var assignments = restoreExclusions(excludedMarks(r), segs, r.documentText);
+      Object.keys(r.otherAssignments || {}).forEach(function (k) {
+        if (r.otherAssignments[k] !== "exclude") assignments[k] = r.otherAssignments[k];
+      });
+      r.otherAssignments = assignments;
       r.segments = segs;
       r.checked = true;
       r.reviewedGaps = {}; // 구간이 바뀌면 '구간 밖 원문' 위치도 바뀐다
@@ -1621,6 +1661,7 @@
       r.coverage = data.coverage || null;
       r.usedModel = data.usedModel;
       var built = buildDraftsFromSegments(r, segs, {});
+      keepSharedMaterial(r.drafts && r.drafts.shared, built.drafts.shared);
       // 재추출 병합(§6.4·6.5, Property 11): 이전 초안에서 사용자가 고친 필드는 그대로 유지한다.
       var priorQuestions = (r.drafts && r.drafts.questions) || [];
       built.drafts.questions = CORE.mergeReextraction(priorQuestions, built.drafts.questions);
@@ -1628,6 +1669,7 @@
       r.warnings = keptWarnings.concat(built.warnings);
       if (anchorMismatch) r.warnings.push({ code: "anchor_offset_mismatch", message: "경계 인용을 원문에서 다시 찾는 과정에서 위치가 어긋난 구간이 " + anchorMismatch + "개 있습니다. 경계를 확인해 주세요." });
       r.scoreVerify = verifyScoreTable(r);
+      if (r.approved) r.unregisteredEdits = true; // 승인된 회차의 새 문항 초안은 저장되지 않는다
       if (mismatched.length) r.warnings.push({ code: "segment_short", message: "구간 " + mismatched.length + "개가 너무 짧습니다. 경계를 확인해 주세요." });
       await persistDrafts(r);
       renderStep3();
@@ -1741,6 +1783,7 @@
     var t = tableByKey(r, key);
     if (!t || !RV) return;
     t.holder.gradingRubricDecision = choice === "acknowledge" || choice === "exclude" ? { choice: choice, hash: RV.textHash(String(t.text).trim()) } : null;
+    if (t.q && r.approved) r.unregisteredEdits = true; // 문항 전용 배점표의 결정은 재등록 없이는 반영되지 않는다
     r.checked = true;
     await persistDrafts(r);
     rerenderReview();
@@ -1803,14 +1846,22 @@
   }
 
   /** 구간 밖 원문을 사용자가 확인·처리했다고 표시한다(완전성 경고에서 뺀다) */
-  async function reviewGap(start, how) {
+  async function reviewGap(start) {
     var r = S.review;
     if (!r) return;
-    r.reviewedGaps = r.reviewedGaps || {};
-    r.reviewedGaps[start] = how || "checked";
+    var comp = completenessOf(r);
+    var hit = comp && comp.issues.filter(function (x) { return x.range && x.range[0] === start; })[0];
+    if (!hit) return;
+    markGap(r, hit.range[0], hit.range[1]);
     r.checked = true;
     await persistDrafts(r);
     renderStep3();
+  }
+
+  /** 확인한 구간 밖 원문을 그 원문의 지문과 함께 기록한다 */
+  function markGap(r, start, end) {
+    r.reviewedGaps = r.reviewedGaps || {};
+    r.reviewedGaps[start] = CORE.gapMark(r.documentText.slice(start, end));
   }
 
   function defaultInsertNo(r, t) {
@@ -1863,7 +1914,6 @@
     var st = tableState(r, t);
     if (!st) return "";
     var label = r.checked ? RV.verifyStateLabel(st.state) : "미검증(이전 등록) · 검증·결정하면 상태를 기록합니다";
-    var dec = t.holder.gradingRubricDecision;
     var btn = function (choice, text, primary) {
       return '<button onclick="CPLAStudyLibrary.decideRubric(\'' + t.key + "'," + (choice ? "'" + choice + "'" : "null") + ')" class="px-2 py-1 rounded-lg text-[10px] font-bold ' + (primary ? "bg-amber-600 text-white" : "bg-white border border-slate-200 text-slate-700") + '">' + text + "</button>";
     };
@@ -1874,7 +1924,8 @@
       '<div class="flex flex-wrap gap-1 mt-1">' +
       (st.warnings && st.state !== "acknowledged" ? btn("acknowledge", "불일치 인지 후 적용", true) : "") +
       (st.state !== "excluded" ? btn("exclude", "채점에서 제외") : "") +
-      (dec ? btn(null, "결정 취소") : "") +
+      // 지금 효력이 있는 결정만 취소할 수 있다(수정으로 무효가 된 결정에는 버튼을 두지 않는다)
+      (st.state === "acknowledged" || st.state === "excluded" ? btn(null, "결정 취소") : "") +
       "</div></div>"
     );
   }
@@ -2232,6 +2283,7 @@
 
   /** 수정한 필드를 기록한다(§6.4·6.5 재추출 병합이 필드별로 보존할 수 있게). */
   function markFieldEdited(q, field) {
+    if (S.review && S.review.approved) S.review.unregisteredEdits = true;
     q.edited = true;
     q.editedFields = q.editedFields || [];
     if (q.editedFields.indexOf(field) < 0) q.editedFields.push(field);
@@ -2543,8 +2595,7 @@
     var gap = r.documentText.slice(start, end).trim();
     if (!gap) return;
     r.drafts.shared.instructorFeedback = (r.drafts.shared.instructorFeedback + "\n" + gap).trim();
-    r.reviewedGaps = r.reviewedGaps || {};
-    r.reviewedGaps[start] = "feedback";
+    markGap(r, start, end);
     r.checked = true;
     await persistDrafts(r);
     renderStep3();
@@ -2579,6 +2630,48 @@
       else if (s.type === "other" && assign[s.start] === "exclude") dropped += Math.max(0, s.end - s.start);
     });
     return dropped / total;
+  }
+
+  /** 저장할 제외 결정: { 구간 시작 위치: 그 원문의 지문 }. 없으면 undefined */
+  function excludedMarks(r) {
+    var out = {};
+    var count = 0;
+    otherSegmentsOf(r).forEach(function (s) {
+      if ((r.otherAssignments || {})[s.start] !== "exclude") return;
+      out[s.start] = CORE.gapMark(r.documentText.slice(s.start, s.end));
+      count += 1;
+    });
+    return count ? out : undefined;
+  }
+
+  /** 저장한 제외 결정 가운데 구간과 원문이 그대로인 것만 되살린다 */
+  function restoreExclusions(saved, segments, documentText) {
+    var out = {};
+    (segments || []).forEach(function (s) {
+      if (s && s.type === "other" && saved && saved[s.start] === CORE.gapMark(documentText.slice(s.start, s.end))) out[s.start] = "exclude";
+    });
+    return out;
+  }
+
+  /** 임시저장 초안이 어느 저장 상태에서 만들어졌는지의 지문. 저장 자료·등록 문항·원문이 달라지면 값이 달라진다 */
+  function draftBase(stored, documentText) {
+    var now = rebuildDraftsFromStored(stored, documentText);
+    var stable = (root.CPLAAccountGuard && root.CPLAAccountGuard.stableStringify) || JSON.stringify;
+    return CORE.gapMark(stable([documentText, stored.segments || [], now.questions, now.shared]));
+  }
+
+  /** 화면을 벗어나면 사라지는 초안이 있을 때의 경고 문구. 없으면 "" */
+  function leaveWarning(r) {
+    if (!r) return "";
+    if (r.draftSaveFailed) return "이 기기에 임시저장하지 못했습니다. 닫으면 등록하지 않은 초안이 사라질 수 있습니다. 닫을까요?";
+    if (r.approved && r.unregisteredEdits)
+      return "이미 등록한 회차에서 고친 문항 자료는 모의고사에 반영되지 않으며 닫으면 사라집니다. 문제·모범답안은 모의고사의 문제 관리에서 고칠 수 있습니다. 닫을까요?";
+    return "";
+  }
+
+  function discardConfirmed(r) {
+    r.draftSaveFailed = false;
+    r.unregisteredEdits = false;
   }
 
   function assignOtherSegment(start, end, target) {
@@ -2687,7 +2780,11 @@
       if (r.checked) rec.completeness = completenessRecord(r);
       rec.figureNotes = (r.visuals || []).filter(function (v) { return v.accepted; });
       rec.warnings = (r.warnings || []).slice(0, 20);
-      rec.commonText = keptOtherText(r) || undefined; // 공통 지문으로 유지한 미배정 구간(H7, §8.6)
+      // 공통 지문으로 유지한 미배정 구간(H7, §8.6). 구간이 없으면 저장된 지문을 지우지 않는다.
+      if ((r.segments || []).length) {
+        rec.commonText = keptOtherText(r) || undefined;
+        rec.excludedSegments = excludedMarks(r);
+      }
       rec.segments = (r.segments || []).map(function (s) {
         return { type: s.type, questionNo: s.questionNo, start: s.start, end: s.end, page: s.page, chars: s.chars, anchorsVerified: s.anchorsVerified !== false, repaired: !!s.repaired };
       });
@@ -2698,8 +2795,11 @@
       d.studyRounds = list;
       saveDbFor(r);
       // 검토 초안 사본: 회차 id는 PDF마다 겹치므로 자료 id와 함께 키를 만든다(계정별 IndexedDB). 예전 키(review:{roundId})는 읽지도 지우지도 않는다.
-      await STORE.saveSession(uid(), { materialId: draftKey(r.materialId, r.roundId), roundId: r.roundId, sourceMaterialId: r.materialId, drafts: r.drafts, updatedAt: nowIso(), status: "review" }).catch(function () {});
-    } catch (e) {}
+      await STORE.saveSession(uid(), { materialId: draftKey(r.materialId, r.roundId), roundId: r.roundId, sourceMaterialId: r.materialId, drafts: r.drafts, base: draftBase(rec, r.documentText || ""), updatedAt: nowIso(), status: "review" });
+      r.draftSaveFailed = false;
+    } catch (e) {
+      r.draftSaveFailed = true; // 화면을 벗어나기 전에 알린다(leaveWarning)
+    }
   }
 
   // ---------------------------------------------------------------- STEP 4 · 등록
@@ -2762,7 +2862,9 @@
       segments: (r.segments || []).map(function (s) { return { type: s.type, questionNo: s.questionNo, start: s.start, end: s.end, page: s.page, chars: s.chars, anchorsVerified: s.anchorsVerified !== false }; }),
       warnings: (r.warnings || []).slice(0, 20),
       aiUsage: r.aiUsage,
-      commonText: keptOtherText(r) || undefined, // 공통 지문으로 유지한 미배정 구간(H7, §8.6)
+      // 공통 지문으로 유지한 미배정 구간(H7, §8.6). 구간이 없으면 저장된 지문을 지우지 않는다.
+      commonText: (r.segments || []).length ? keptOtherText(r) || undefined : (findRound(r.roundId, r.materialId) || {}).commonText,
+      excludedSegments: (r.segments || []).length ? excludedMarks(r) : (findRound(r.roundId, r.materialId) || {}).excludedSegments,
     };
     var questions = (r.drafts.questions || [])
       .map(function (q, i) {
@@ -3013,6 +3115,11 @@
 
   function goExam() {
     var r = S.review;
+    var warn = leaveWarning(r);
+    if (warn) {
+      if (!confirm(warn)) return;
+      discardConfirmed(r);
+    }
     var subject = r && r.material ? r.material.subject : "";
     closeWizardSilently();
     if (typeof root.navigate === "function") root.navigate("exam");
@@ -3047,7 +3154,14 @@
       if (page && page.classList.contains("active")) enter();
     } catch (e) {}
   }
-  if (typeof root.addEventListener === "function") root.addEventListener("cpla-scope-changed", onScopeChanged);
+  if (typeof root.addEventListener === "function") {
+    root.addEventListener("cpla-scope-changed", onScopeChanged);
+    root.addEventListener("beforeunload", function (e) {
+      if (!leaveWarning(S.review)) return;
+      e.preventDefault();
+      e.returnValue = "";
+    });
+  }
 
   // ---------------------------------------------------------------- exports
 

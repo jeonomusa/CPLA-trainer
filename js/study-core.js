@@ -762,6 +762,12 @@
     return !!q.edited;
   }
 
+  /** 사용자가 확인한 '구간 밖 원문'의 지문. 원문이나 구간 끝이 달라지면 값이 달라져 이전 확인을 재사용하지 않는다 */
+  function gapMark(text) {
+    var rv = root.CPLARubricVerify;
+    return rv ? rv.textHash(text) : null;
+  }
+
   /**
    * 추출 결과의 완전성을 서로 다른 검사로 나눠 판정한다(요구 8.1). 입력은 바꾸지 않고, AI 호출이나 원문 보정을 하지 않는다.
    *  - block: 문제 지문 누락, 사용자가 지정한 공통 지문이 원문에서 비어 있음 → 해당 범위의 등록·응시 차단(요구 8.3)
@@ -779,7 +785,7 @@
     var qs = (Array.isArray(o.questions) ? o.questions : []).filter(Boolean);
     var shared = o.shared || {};
     var assign = o.otherAssignments || {};
-    var reviewed = o.reviewedGaps || {}; // 사용자가 확인했다고 표시한 '구간 밖 원문'(시작 위치 → 처리 방법)
+    var reviewed = o.reviewedGaps || {}; // 사용자가 확인했다고 표시한 '구간 밖 원문'(시작 위치 → gapMark)
     var issues = [];
     function add(check, level, code, message, questionNo, range) {
       var it = { check: check, level: level, code: code, message: message, questionNo: questionNo == null ? null : questionNo };
@@ -850,7 +856,7 @@
         var t = doc.slice(g[0], g[1]);
         if (!t.trim()) return;
         uncoveredChars += t.replace(/\s/g, "").length;
-        if (reviewed[g[0]]) return; // 사용자가 처리·확인한 구간은 다시 경고하지 않는다(글자 수는 위에서 셌다)
+        if (reviewed[g[0]] && reviewed[g[0]] === gapMark(t)) return; // 확인한 원문 그대로일 때만 다시 경고하지 않는다(글자 수는 위에서 셌다)
         if (FEEDBACK_HINT_RE.test(t)) gapFeedback = true;
         if (ANSWER_HINT_RE.test(t)) gapAnswer = true;
         if (QUESTION_HEAD_RE.test(t)) add("coverage", "warn", "uncovered_question", "어느 구간에도 들지 않은 원문(" + g[0] + "~" + g[1] + ")에 문항 표기(제N문)가 있습니다. 문제가 빠졌는지 확인해 주세요.", null, g);
@@ -1211,6 +1217,7 @@
     detectOriginalScore: detectOriginalScore,
     buildQuestionDrafts: buildQuestionDrafts,
     validateCompleteness: validateCompleteness,
+    gapMark: gapMark,
     completenessSummary: completenessSummary,
     CHECK_LABELS: CHECK_LABELS,
     MATERIAL_STATE_LABELS: MATERIAL_STATE_LABELS,

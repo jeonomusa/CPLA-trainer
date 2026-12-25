@@ -14,8 +14,8 @@ import vm from "node:vm";
 import { forAll, int, pick, text } from "./helpers/prop.mjs";
 
 const SRC = (f) => readFileSync(new URL("../js/" + f, import.meta.url), "utf8");
-function load(files, doc) {
-  const sandbox = { window: {}, console, setTimeout, clearTimeout, document: doc || { getElementById: () => null, querySelector: () => null } };
+function load(files, doc, globals) {
+  const sandbox = { window: {}, console, setTimeout, clearTimeout, document: doc || { getElementById: () => null, querySelector: () => null }, ...globals };
   sandbox.globalThis = sandbox;
   vm.createContext(sandbox);
   for (const f of files) vm.runInContext(SRC(f), sandbox, { filename: f });
@@ -253,8 +253,9 @@ test("완전성: 구간 밖에 배점 표기가 남으면 배점표는 '추출 �
   const issue = c.issues.find((x) => x.code === "uncovered_score");
   assert.ok(issue && issue.range, "구간 밖 원문 위치를 알려 준다");
   assert.equal(c.materials.gradingRubric, "check_range");
-  const ok = check(doc, segments, { reviewedGaps: { [issue.range[0]]: "checked" } });
+  const ok = check(doc, segments, { reviewedGaps: { [issue.range[0]]: CORE.gapMark(doc.slice(issue.range[0], issue.range[1])) } });
   assert.equal(ok.status, "ok");
+  assert.equal(check(doc, segments, { reviewedGaps: { [issue.range[0]]: "checked" } }).status, "needs_review", "원문 지문이 없는 확인은 재사용하지 않는다");
   assert.ok(ok.uncoveredChars > 0, "빠지는 글자 수는 계속 센다");
 });
 
@@ -612,6 +613,288 @@ test("등록 화면: 원본 배점을 확인하기 전에는 '추출·배점 검
   const merged = CORE2.mergeRegisteredQuestionsDetailed([changed], [{ ...saved, id: "new" }], db.studyMaterials, db.studyRounds, 1, "h1").questions;
   assert.equal(merged.length, 1);
   same([merged[0].question, merged[0].originalMaxScoreConfirmed, merged[0].originalMaxScore], [changed.question, false, 40]);
+});
+
+// ───────────────────────── QA 결함 회귀 ─────────────────────────
+
+test("가점 행: 줄 머리가 가점 표기인 행은 일반 세부 배점과 분리하고, 설명 속 '가점'은 일반 항목이다(삽입 미리보기 포함)", () => {
+  const base = ["제1문 (1)\t- 의의 (20점)", "- 요건 (15점)", "- 사례 (10점)", "45점"];
+  const BONUS = "가점: 판례 정확한 원문 인용 시 (2점)";
+  const table = base.concat(BONUS).join("\n");
+  const summary = (t) => {
+    const res = RV.verifyRubric(t, { statedTotal: 45 });
+    return [res.parsed.rows[0].itemsSum, res.totals.bonusTotal, res.totals.rowScoreSum, res.warnings.map((w) => w.code)];
+  };
+  same(summary(table), [45, 2, 45, []]);
+  for (const line of [BONUS, "- 가점 : 원문 인용 (2점)", "[가점] 원문 인용 (2점)", "(가산점) 2점", "※ 가산점 2점", "가점 (2점)", "① 가점 항목: 도식화 (2점)"])
+    same(summary(base.concat(line).join("\n")), [45, 2, 45, []], line);
+  for (const line of ["- 가점 포인트까지 서술 (2점)", "- 가점제도의 의의 (2점)", "가산임금의 지급 (2점)", "- 판례의 가점 요소를 설명 (2점)"])
+    assert.equal(RV.verifyRubric(base.concat(line).join("\n"), {}).parsed.rows[0].itemsSum, 47, line);
+  // 삽입 전후 미리보기(문항별 합계)에도 같게 반영한다
+  const short = [base[0], base[1], base[3], BONUS].join("\n");
+  const res = RV.insertScoreLine(short, { questionNo: 1 }, "- 사례 (10점)", { statedTotal: 45 });
+  same([res.before[0].itemsSum, res.before[0].bonus, res.after[0].itemsSum, res.after[0].bonus], [35, 2, 45, 2]);
+  const more = RV.insertScoreLine(table, { questionNo: 1 }, "[가점] 도식화 (1점)", { statedTotal: 45 });
+  same([more.after[0].itemsSum, more.after[0].score, more.after[0].bonus], [45, 45, 3]);
+});
+
+/** 검토 화면을 실제로 여는 환경. pages = 이 기기의 추출 텍스트 */
+function screen(db, pages, globals, sessions = new Map()) {
+  const box = { innerHTML: "", classList: { add() {}, remove() {} }, scrollIntoView() {} };
+  const w = load(["pdf-extract.js", "rubric-verify.js", "study-core.js", "study-adapter.js", "exam-session.js", "account-guard.js", "study-library.js"],
+    { getElementById: (id) => (id === "lib-wizard" ? box : null), querySelector: () => null }, globals);
+  w.getAppDB = () => db;
+  w.saveAppDB = () => true;
+  w.CPLAStudyStore = {
+    saveSession: async (uid, row) => { sessions.set(uid + "|" + row.materialId, clone(row)); },
+    getSession: async (uid, key) => clone(sessions.get(uid + "|" + key)),
+    getPdf: async () => null, listPages: async () => clone(pages),
+  };
+  w.CPLAStudyLibrary.render();
+  return { lib: w.CPLAStudyLibrary, box, db, w, sessions };
+}
+const roundDb = () => ({ questions: [], studyRounds: [], studyMaterials: [{ materialId: "m1", fileHash: "h1", title: "T", subject: "노동법", rounds: [{ roundId: "r1", roundNo: 1, title: "1회", startPage: 1, endPage: 1 }] }] });
+/** 저장 → 새로고침(JSON 왕복·새 화면) → 재진입. sessions = 새로고침 뒤에도 남는 임시저장 */
+async function reopen(db, pages, sessions) {
+  const s = screen(clone(db), pages, undefined, sessions);
+  await s.lib.openRound("m1", "r1");
+  assert.ok(s.box.innerHTML.includes("추출 결과 검토"), "검토 화면이 열린다");
+  return s;
+}
+const GAP_WARN = "에 배점 표기가 있습니다";
+
+test("확인한 구간 밖 원문: 구간이 없는 회차도 새로고침·재진입 뒤 유지되고, 원문이 바뀌면 다시 경고한다", async () => {
+  const pages = [{ page: 1, text: "- 의의 서술 5점 · 개념 3점" }];
+  const db = roundDb();
+  const s = screen(db, pages);
+  await s.lib.openRound("m1", "r1");
+  assert.ok(s.box.innerHTML.includes(GAP_WARN));
+  await s.lib.reviewGap(0);
+  assert.ok(!s.box.innerHTML.includes(GAP_WARN));
+  assert.equal(db.studyRounds[0].segments.length, 0);
+  assert.ok(!(await reopen(db, pages)).box.innerHTML.includes(GAP_WARN), "재진입 뒤에도 유지");
+  assert.ok((await reopen(db, [{ page: 1, text: "- 의의 서술 7점 · 개념 3점" }])).box.innerHTML.includes(GAP_WARN), "원문이 바뀌면 다시 경고");
+});
+
+test("확인한 구간 밖 원문: 구간이 있는 회차도 등록·재진입 뒤 유지되고, 그 구간의 원문이 바뀌면 다시 경고한다", async () => {
+  const HEAD = "제1문. 해고의 정당성 (총 25점)";
+  const pages = [{ page: 1, text: HEAD + "\n- 누락된 배점 5점" }];
+  const db = roundDb();
+  const s = screen(db, pages);
+  await s.lib.openRound("m1", "r1");
+  // AI 분리 없이 합성 구간·문항을 넣는다(QA 콘솔에서 쓰는 방법과 같은 모양)
+  const r = s.lib._state.review;
+  r.segments = [{ type: "question", questionNo: 1, start: 0, end: HEAD.length, page: 1, chars: HEAD.length, anchorsVerified: true }];
+  r.drafts.questions = [{ questionNo: 1, question: HEAD, originalQuestion: HEAD, modelAnswer: "", originalModelAnswer: "", instructorFeedback: "", gradingRubric: "", questionPages: [1], modelAnswerPages: [], warnings: [] }];
+  await s.lib.reviewGap(HEAD.length);
+  await s.lib.goStep4();
+  await s.lib.registerRound();
+  assert.equal(db.questions.length, 1);
+  assert.ok(!(await reopen(db, pages)).box.innerHTML.includes(GAP_WARN));
+  assert.ok((await reopen(db, [{ page: 1, text: HEAD + "\n- 누락된 배점 7점" }])).box.innerHTML.includes(GAP_WARN));
+});
+
+test("가점 구역: [가점] 아래 항목은 일반 배점에 넣지 않고, 다음 구역에서 일반으로 돌아오며, 불명확하면 어느 합계에도 넣지 않고 검토 필요다", () => {
+  const head = ["제1문 (1)\t- 의의 (20점)", "- 요건 (15점)", "- 사례 (10점)", "45점"];
+  const run = (...tail) => {
+    const res = RV.verifyRubric(head.concat(tail).join("\n"), {});
+    return { rows: res.parsed.rows.map((r) => [r.itemsSum, r.bonusPoints || 0]), codes: res.warnings.map((w) => w.code) };
+  };
+  const A = "- 판례 원문 인용 (2점)", B = "- 도식화 (1점)";
+  for (const header of ["[가점]", "[가점] 다음 사항을 쓴 경우", "가점 항목:", "<가점>", "(가점)", "■ 가산점"])
+    same(run(header, A, B), { rows: [[45, 3]], codes: [] }, header);
+  same(run("[가점]", "", A, B), { rows: [[45, 3]], codes: [] }, "제목 바로 뒤 빈 줄");
+  // 다음 문항 행·일반 배점 구역·감점 구역에서 일반 분류로 돌아온다
+  same(run("[가점]", A, "제1문 (2)\t- 효과 (5점)", "- 한계 (3점)", "8점"), { rows: [[45, 2], [8, 0]], codes: [] });
+  for (const next of ["[일반 배점]", "기본 배점:", "감점:"]) same(run("[가점]", A, next, "- 결론 (5점)").rows, [[50, 2]], next);
+  // 구분이 불명확하면 합산하지 않고 검토 대상으로 남긴다
+  for (const tail of [
+    ["[가점]", A, "", "- 결론 (5점)"],
+    ["[가점]", A, "기타 서술", "- 결론 (5점)"],
+    ["[가점]", A, "결론 (5점)"],
+    ["가점: 도식화하면 부여", "- 결론 (5점)"],
+  ]) {
+    const out = run(...tail);
+    assert.equal(out.rows[0][0], 45, tail.join(" / "));
+    same(out.codes, ["bonus_unclear"], tail.join(" / "));
+  }
+  same(run("가점: 각 1점, 최대 3점").codes, ["bonus_unclear"]);
+  same(run("[가점] (최대 3점)", A), { rows: [[45, 0]], codes: ["bonus_unclear"] }, "한도가 적힌 제목 아래 항목");
+  same(run("【가점】 원문 인용 (2점)"), { rows: [[45, 2]], codes: [] });
+  same(run("[가점] 총 3점", A, B), { rows: [[45, 3]], codes: [] }, "총점이 적힌 제목");
+  const unclear = head.concat("[가점]", A, "", "- 결론 (5점)").join("\n");
+  assert.equal(RV.rubricState(unclear, {}, null).state, "needs_review", "기존 검토 필요 정책");
+  // 삽입 미리보기도 같은 분류를 쓴다
+  const res = RV.insertScoreLine(head.concat("[가점]", A).join("\n"), { questionNo: 1 }, B);
+  same([res.after[0].itemsSum, res.after[0].bonus], [45, 3]);
+});
+
+test("직접 입력 자료: AI 자료 분리를 하지 않은 회차도 재진입 때 복원하고, 저장 동작이 지우지 않으며, 명시적 삭제는 유지한다", async () => {
+  const pages = [{ page: 1, text: "- 의의 서술 5점" }];
+  const FB_IN = "직접 입력한 채점평", TB_IN = "직접 입력 배점표\n- 쟁점 (5점)";
+  const first = screen(roundDb(), pages);
+  await first.lib.openRound("m1", "r1");
+  first.lib.selectShared("instructorFeedback");
+  first.lib.onTextEdit("instructorFeedback", null, { value: FB_IN });
+  first.lib.selectShared("gradingRubric");
+  first.lib.onTextEdit("gradingRubric", null, { value: TB_IN });
+  first.lib.verifyScoresNow();
+  await settle();
+  first.db.studyRounds[0].commonText = "저장된 공통 지문";
+  const stored = (s) => [s.db.studyRounds[0].instructorFeedback.text, s.db.studyRounds[0].gradingRubric.text, s.db.studyRounds[0].commonText];
+
+  const second = await reopen(first.db, pages);
+  same([second.lib._state.review.drafts.shared.instructorFeedback, second.lib._state.review.drafts.shared.gradingRubric], [FB_IN, TB_IN], "재진입 복원");
+  await second.lib.reviewGap(0); // [확인함]
+  second.lib.verifyScoresNow(); // [배점표 검증]
+  await settle();
+  same(stored(second), [FB_IN, TB_IN, "저장된 공통 지문"]);
+  assert.equal(second.db.studyRounds[0].gradingRubric.edited, true, "편집 상태 유지");
+
+  // 사용자가 비운 것은 비운 채로 남는다
+  second.lib.selectShared("gradingRubric");
+  second.lib.onTextEdit("gradingRubric", null, { value: "" });
+  second.lib.verifyScoresNow();
+  await settle();
+  const third = await reopen(second.db, pages);
+  third.lib.verifyScoresNow();
+  await settle();
+  same(stored(third), [FB_IN, "", "저장된 공통 지문"]);
+});
+
+test("직접 입력 자료: AI 자료 분리(가짜 응답)를 실행해도 직접 입력한 공통 자료를 덮거나 비우지 않는다", async () => {
+  const pages = [{ page: 1, text: "추출된 배점표 (3점)" }];
+  // 실제 AI를 부르지 않는다. 응답만 바꿔 가며 화면의 분리 경로를 실행한다.
+  let segments = [];
+  const fetch = async () => ({ ok: true, json: async () => ({ segments, warnings: [] }) });
+  const db = roundDb();
+  db.studyRounds.push({ roundId: "r1", materialId: "m1", roundNo: 1, status: "extracted", instructorFeedback: { text: "직접 입력한 채점평", originalText: "" }, gradingRubric: { text: "직접 입력 배점표", originalText: "" } });
+  const s = screen(db, pages, { fetch });
+  await s.lib.openRound("m1", "r1");
+  const rec = () => [s.db.studyRounds[0].instructorFeedback.text, s.db.studyRounds[0].gradingRubric.text];
+  await s.lib.runBoundaries(); // 아무 구간도 못 찾음
+  same(rec(), ["직접 입력한 채점평", "직접 입력 배점표"]);
+  segments = [{ type: "score_table", start: 0, end: pages[0].text.length, page: 1 }];
+  await s.lib.runBoundaries(); // 배점표를 찾음
+  same(rec(), ["직접 입력한 채점평", "직접 입력 배점표"], "직접 입력이 우선");
+  assert.equal(s.db.studyRounds[0].gradingRubric.originalText, pages[0].text, "추출본은 원문으로 보관");
+});
+
+const HEAD = "제1문. 해고의 정당성 (총 25점)";
+/** AI 분리 결과 대신 합성 문제 구간 + 미배정 구간과 문항 초안을 넣는다 */
+function inject(review) {
+  review.segments = [
+    { type: "question", questionNo: 1, start: 0, end: HEAD.length, page: 1, chars: HEAD.length, anchorsVerified: true },
+    { type: "other", questionNo: null, start: HEAD.length, end: review.documentText.length, page: 1, chars: review.documentText.length - HEAD.length, anchorsVerified: true },
+  ];
+  review.drafts.questions = [{ questionNo: 1, question: HEAD, originalQuestion: HEAD, modelAnswer: "", originalModelAnswer: "", instructorFeedback: "", gradingRubric: "", questionPages: [1], modelAnswerPages: [], warnings: [] }];
+}
+
+test("미배정 구간 제외: 재진입·새로고침·재저장·등록 뒤에도 유지되고 공통 지문과 채점 자료에 들어가지 않으며, 원문이 바뀌면 재사용하지 않는다", async () => {
+  const pages = [{ page: 1, text: HEAD + "\n삭제할 안내문 5점 EXCLUDE_ME" }];
+  const db = roundDb();
+  const first = screen(db, pages);
+  await first.lib.openRound("m1", "r1");
+  inject(first.lib._state.review);
+  const end = first.lib._state.review.documentText.length;
+  first.lib.assignOtherSegment(HEAD.length, end, "exclude");
+  await settle();
+  assert.equal(db.studyRounds[0].commonText, undefined);
+  same(Object.keys(db.studyRounds[0].excludedSegments), [String(HEAD.length)]);
+
+  const second = await reopen(db, pages, first.sessions);
+  assert.equal(second.lib._state.review.otherAssignments[HEAD.length], "exclude");
+  second.lib.verifyScoresNow(); // 다시 저장
+  await settle();
+  assert.equal(second.db.studyRounds[0].commonText, undefined);
+  await second.lib.goStep4();
+  await second.lib.registerRound();
+
+  const third = await reopen(second.db, pages, first.sessions);
+  third.lib.verifyScoresNow();
+  await settle();
+  const round = third.db.studyRounds[0], q = third.db.questions[0];
+  assert.equal(third.lib._state.review.otherAssignments[HEAD.length], "exclude");
+  assert.equal(round.commonText, undefined);
+  const qt = ADP.composeQuestionText(q, round, q.question, { questions: third.db.questions, confirmCommon: true });
+  assert.ok(!qt.text.includes("EXCLUDE_ME") && !ADP.composeForQuestion(q, round, null).text.includes("EXCLUDE_ME"));
+
+  const changed = await reopen(third.db, [{ page: 1, text: HEAD + "\n삭제할 안내문 7점 EXCLUDE_ME" }], first.sessions);
+  same(changed.lib._state.review.otherAssignments, {}, "같은 위치라도 원문이 다르면 다시 고르게 한다");
+});
+
+test("미등록 초안: 임시저장에서 문제·모범답안 수정을 복원하고, 그 뒤 저장 자료가 달라졌으면 덮어 쓰지 않는다", async () => {
+  const pages = [{ page: 1, text: HEAD + "\n공통 사실관계" }];
+  const db = roundDb();
+  const first = screen(db, pages);
+  await first.lib.openRound("m1", "r1");
+  inject(first.lib._state.review);
+  first.lib.selectQuestion(1);
+  first.lib.onTextEdit("question", 1, { value: HEAD + " 수정본" });
+  first.lib.onTextEdit("modelAnswer", 1, { value: "직접 고친 모범답안" });
+  first.lib.confirmScore(0, 25);
+  await settle();
+  assert.equal(db.questions.length, 0, "아직 등록 전");
+
+  const second = await reopen(db, pages, first.sessions);
+  const d = second.lib._state.review.drafts.questions[0];
+  same([d.question, d.modelAnswer, d.scoreConfirmed], [HEAD + " 수정본", "직접 고친 모범답안", true]);
+
+  const other = clone(db);
+  other.studyRounds[0].instructorFeedback.text = "다른 기기에서 저장한 채점평";
+  const third = await reopen(other, pages, first.sessions);
+  assert.equal(third.lib._state.review.drafts.shared.instructorFeedback, "다른 기기에서 저장한 채점평");
+  assert.equal(third.lib._state.review.drafts.questions.length, 0, "오래된 임시저장은 쓰지 않는다");
+});
+
+test("이탈 경고: 등록한 회차의 문항 수정과 임시저장 실패는 닫기·새로고침 전에 알리고, 복원되는 미등록 초안에는 경고하지 않는다", async () => {
+  const handlers = {}, asked = [];
+  let answer = false;
+  const globals = () => ({ window: { addEventListener: (n, f) => { handlers[n] = f; } }, confirm: (m) => { asked.push(m); return answer; } });
+  const unload = () => { let stopped = false; handlers.beforeunload({ preventDefault: () => { stopped = true; } }); return stopped; };
+  const pages = [{ page: 1, text: HEAD }];
+  const db = roundDb();
+  db.studyRounds.push({ roundId: "r1", materialId: "m1", roundNo: 1, status: "approved", segments: [] });
+  db.questions.push({ id: "q1", sourceMaterialId: "m1", sourceRoundId: "r1", sourceQuestionNo: 1, question: HEAD, rubric: "" });
+  const s = screen(db, pages, globals());
+  await s.lib.openRound("m1", "r1");
+  assert.equal(unload(), false, "고치기 전");
+  s.lib.onTextEdit("question", 1, { value: HEAD + " 수정" });
+  assert.equal(unload(), true);
+  s.lib.closeWizard();
+  assert.ok(s.lib._state.wizard, "취소하면 화면이 남는다");
+  assert.match(asked.at(-1), /반영되지 않으며/);
+  answer = true;
+  s.lib.closeWizard();
+  assert.equal(s.lib._state.wizard, null);
+  assert.equal(unload(), false);
+
+  const draft = screen(roundDb(), pages, globals());
+  await draft.lib.openRound("m1", "r1");
+  inject(draft.lib._state.review);
+  draft.lib.onTextEdit("question", 1, { value: HEAD + " 수정" });
+  draft.lib.verifyScoresNow();
+  await settle();
+  assert.equal(unload(), false, "임시저장에서 복원되므로 경고하지 않는다");
+  draft.w.CPLAStudyStore.saveSession = async () => { throw new Error("QuotaExceededError"); };
+  draft.lib.verifyScoresNow();
+  await settle();
+  assert.equal(unload(), true, "임시저장 실패");
+});
+
+test("결정 취소 버튼은 효력이 있는 결정(인지 승인·제외)에만 보인다", async () => {
+  const s = screen(freshDb(), []);
+  s.lib._state.review = makeReview({ questions: [{ questionNo: 1, question: "제1문. 자원기반관점 (총 7점)", modelAnswer: "모범" }], sharedTable: MISMATCH });
+  s.lib._state.wizard = { step: 3 };
+  const shown = () => s.box.innerHTML.includes("결정 취소");
+  await s.lib.goStep4();
+  assert.ok(!shown(), "결정 전");
+  await s.lib.decideRubric("shared", "acknowledge");
+  assert.ok(shown());
+  s.lib.onTextEdit("gradingRubric", 1, { value: MISMATCH + "\n- 추가 (1점)" });
+  await s.lib.goStep4();
+  assert.ok(s.box.innerHTML.includes("확인 필요"), "수정하면 검토 필요로 돌아온다");
+  assert.ok(!shown(), "무효가 된 결정에는 버튼이 없다");
 });
 
 // ───────────────────────── 회차 판(rev)·문서 용량 ─────────────────────────

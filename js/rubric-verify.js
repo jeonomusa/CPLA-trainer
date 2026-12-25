@@ -32,6 +32,20 @@
   var TOTAL_RE = /총\s*(\d+(?:\.\d+)?)\s*점/;
   var ROW_RE = /^제\s*(\d+)\s*문\s*(?:[-–—]\s*)?\(?\s*(\d+)\s*\)?\s*(?=[-–—\s:.]|$)/;
   var BONUS_RE = /가점|가산|감점/;
+  // 줄 머리가 가점 표기인 행만 가점 행이다("가점:", "[가점]", "가점 (2점)"). 설명 중간이나 낱말의 일부('가점제도', '가산임금')는 해당하지 않는다.
+  var BULLET = "(?:[-•·*▪■□◆◇▶○●◎※☆★+]|\\d+[).]|[①-⑳]|[가나다라마바사아자차카타파하][).])";
+  var BONUS_LABEL = "(?:가산점|가점|가산)\\s*(?:항목|사항|요소|배점)?";
+  var BULLET_RE = new RegExp("^" + BULLET);
+  var BONUS_ROW_RE = new RegExp("^(?:" + BULLET + "\\s*)*(?:[\\[【<〈]\\s*" + BONUS_LABEL + "\\s*[\\]】>〉]|\\(\\s*" + BONUS_LABEL + "\\s*\\)|" + BONUS_LABEL + "\\s*(?=:|-\\s|\\(\\s*\\d|\\+?\\d+(?:\\.\\d+)?\\s*점))");
+  var BONUS_BRACKET_RE = new RegExp("^(?:" + BULLET + "\\s*)*[\\[【<〈]\\s*" + BONUS_LABEL + "\\s*[\\]】>〉]");
+  // 가점 구역의 제목 줄: 표기만 있는 줄, 또는 [가점] 뒤에 점수 없는 설명이 붙은 줄
+  var BONUS_HEADER_RE = new RegExp("^(?:" + BULLET + "\\s*)*(?:[\\[【<〈]\\s*" + BONUS_LABEL + "\\s*[\\]】>〉](?!.*\\d\\s*점)|\\(\\s*" + BONUS_LABEL + "\\s*\\)\\s*:?\\s*$|" + BONUS_LABEL + "\\s*:?\\s*$)");
+  // 가점 구역이 끝나는 일반 배점·감점 구역의 제목
+  var SECTION_END_RE = new RegExp("^(?:[\\[【<〈]|(?:" + BULLET + "\\s*)?(?:기본|일반|세부|본|감점)\\s*(?:배점|항목|점수|채점)?\\s*(?:항목|기준|요소)?\\s*(?::|$))");
+  var SYMBOL_HEAD_RE = /^[■□◆◇▶]/;
+  var BONUS_CAP_RE = /최대|한도|이내|각\s*\d/;
+  var SCORED_RE = /\d+(?:\.\d+)?\s*점/;
+  var BARE_SCORE_RE = /^\d+(?:\.\d+)?\s*점$/;
 
   /** "(박스 안 가점포인트)" 같은 안내 문구는 가산 표기로 보지 않는다 */
   function isBonusCell(text) {
@@ -62,6 +76,16 @@
       .slice(0, 80);
   }
 
+  /** 가점 행의 점수: 괄호 배점의 합, 괄호가 없으면 "N점"이 하나뿐일 때 그 값. 범위·선택 표기처럼 정할 수 없으면 0 */
+  function bonusRowPoints(line) {
+    var body = line.replace(/총\s*\d+(?:\.\d+)?\s*점/g, "");
+    if (body.match(RANGE_RE) || body.match(EITHER_RE)) return 0;
+    var paren = body.match(ITEM_RE);
+    var hits = paren || body.match(/\d+(?:\.\d+)?\s*점/g) || [];
+    if (!paren && hits.length !== 1) return 0;
+    return round2(sum(hits.map(function (h) { return h.replace(/[^\d.]/g, ""); })));
+  }
+
   // ---------------------------------------------------------------- 1. 배점표 파싱
 
   /**
@@ -76,6 +100,49 @@
     var statedTotals = [];
     var current = null;
     var group = null;
+    var section = null; // 가점 구역: { bulleted: null|boolean(첫 항목의 글머리 유무), unclear: boolean }
+
+    /** 이 줄의 점수가 어디에 속하는지 가린다: "bonus" | "unclear"(어느 합계에도 넣지 않음) | "normal" */
+    function bonusKind(line) {
+      var scored = SCORED_RE.test(line);
+      var bulleted = BULLET_RE.test(line);
+      if (BONUS_HEADER_RE.test(line)) {
+        section = { bulleted: null, unclear: false };
+        return "bonus";
+      }
+      if (BONUS_ROW_RE.test(line)) {
+        if (!scored) {
+          section = { bulleted: null, unclear: true }; // 점수 없는 가점 설명 뒤의 항목은 소속이 불명확하다
+          return "bonus";
+        }
+        if (!SCORED_RE.test(line.replace(/총\s*\d+(?:\.\d+)?\s*점/g, ""))) {
+          if (BONUS_BRACKET_RE.test(line)) section = { bulleted: null, unclear: false }; // "[가점] 총 3점"도 구역 제목이다
+          return "normal"; // '가점 … 총 13점'은 가산 포함 총점 규칙을 따른다
+        }
+        if (BONUS_CAP_RE.test(line)) {
+          section = { bulleted: null, unclear: true }; // "[가점] (최대 3점)": 한도 표기는 가점 점수로 더하지 않는다
+          return "unclear";
+        }
+        return bonusRowPoints(line) ? "bonus" : "unclear";
+      }
+      if (!section) return "normal";
+      if (/^제\s*\d+\s*문/.test(line) || TOTAL_RE.test(line) || SECTION_END_RE.test(line) || (!scored && SYMBOL_HEAD_RE.test(line))) {
+        section = null;
+        return "normal";
+      }
+      if (BARE_SCORE_RE.test(line)) {
+        section.unclear = true;
+        return "normal";
+      }
+      if (!scored) {
+        if (section.bulleted && !bulleted) section.unclear = true;
+        return "normal";
+      }
+      if (section.bulleted !== null && section.bulleted !== bulleted) section.unclear = true;
+      if (section.unclear) return "unclear";
+      section.bulleted = bulleted;
+      return bonusRowPoints(line) ? "bonus" : "unclear";
+    }
 
     function startRow(match, line, idx) {
       var row = {
@@ -92,6 +159,7 @@
         lines: [],
         statedSubtotals: [],
         bonusNotes: [],
+        unclear: [],
         notes: [],
       };
       rows.push(row);
@@ -103,11 +171,15 @@
     for (var i = 0; i < lines.length; i++) {
       var line = lines[i];
       var trimmed = line.trim();
-      if (!trimmed) continue;
+      if (!trimmed) {
+        if (section && section.bulleted !== null) section.unclear = true; // 빈 줄 뒤의 항목은 가점 구역인지 불명확하다
+        continue;
+      }
 
       var rowMatch = trimmed.match(ROW_RE);
       if (rowMatch && !/\(\s*\d+\s*점\s*\)/.test(trimmed.slice(0, rowMatch[0].length + 2))) {
         current = startRow(rowMatch, trimmed, i);
+        section = null;
       }
 
       if (!current) continue;
@@ -115,7 +187,8 @@
 
       // 최고배점 칸: 줄을 탭(칸)으로 나눠 앞쪽 칸 중 "N점" 하나짜리 칸을 찾는다.
       // 표 칸이 줄에 병합되어 내려오는 경우(칸 순서: 문항 → 최고배점 → 채점요소 → 점수처리)를 함께 처리한다.
-      if (current.maxScore === null) {
+      var kind = bonusKind(trimmed);
+      if (current.maxScore === null && kind === "normal") {
         var cells = trimmed.split("\t");
         for (var ci = 0; ci < Math.min(3, cells.length); ci++) {
           var cm = cells[ci].trim().match(/^(\d+(?:\.\d+)?)\s*점$/);
@@ -146,6 +219,16 @@
         current.statedSubtotals.push(entry);
         statedTotals.push({ rowId: current.rowId, questionNo: current.questionNo, subNo: current.subNo, label: entry.label, points: entry.points, isBonus: isBonus });
         if (subLabel && !isBonus) group = { label: subLabel, items: [] }, current.groups.push(group);
+      }
+
+      // 가점 행의 배점은 일반 세부 항목·소계에 넣지 않고 따로 센다. 불명확한 줄은 어느 쪽에도 넣지 않고 검토 대상으로 남긴다.
+      if (kind === "bonus") {
+        current.bonusNotes.push({ lineIndex: i, cell: trimmed, line: trimmed, points: bonusRowPoints(trimmed) });
+        continue;
+      }
+      if (kind === "unclear") {
+        current.unclear.push(trimmed);
+        continue;
       }
 
       if (isBonusCell(trimmed)) {
@@ -312,6 +395,17 @@
         }
       });
 
+      if (row.unclear && row.unclear.length) {
+        warnings.push({
+          code: "bonus_unclear",
+          rowId: row.rowId,
+          label: label,
+          message:
+            label + "에 가점인지 일반 배점인지 구분할 수 없는 표기가 " + row.unclear.length + "줄 있어 어느 합계에도 넣지 않았습니다: '" +
+            row.unclear[0].slice(0, 40) + "'. 강사 원문을 확인해 주세요.",
+        });
+      }
+
       // 중복 항목
       var seen = {};
       row.items.forEach(function (it) {
@@ -358,7 +452,12 @@
       if (!r.bonusNotes.length) return;
       var explicit = 0;
       var includedTotal = 0;
+      var rowPoints = 0; // 명시적인 가점 행의 합
       r.bonusNotes.forEach(function (b) {
+        if (b.points != null) {
+          rowPoints += b.points;
+          return;
+        }
         var cell = normalizeScoreText(b.cell || b.line);
         // "1점 가점" 처럼 가산 금액을 직접 밝힌 경우
         var m = cell.match(/(\d+(?:\.\d+)?)\s*점\s*(?:이|을|의)?\s*가점/);
@@ -367,8 +466,8 @@
         var t = cell.match(/총\s*(\d+(?:\.\d+)?)\s*점/);
         if (t) includedTotal = Math.max(includedTotal, toNum(t[1]));
       });
-      if (!explicit && includedTotal && r.maxScore !== null) explicit = Math.max(0, round2(includedTotal - r.maxScore));
-      r.bonusPoints = round2(explicit);
+      if (!explicit && !rowPoints && includedTotal && r.maxScore !== null) explicit = Math.max(0, round2(includedTotal - r.maxScore));
+      r.bonusPoints = round2(explicit + rowPoints);
       bonusTotal += r.bonusPoints;
     });
 
@@ -394,7 +493,7 @@
       });
     }
 
-    var errorCodes = ["subtotal_mismatch", "row_max_mismatch", "total_mismatch", "subtotal_unparsed", "row_max_missing", "duplicate_item", "ambiguous_score"];
+    var errorCodes = ["subtotal_mismatch", "row_max_mismatch", "total_mismatch", "subtotal_unparsed", "row_max_missing", "duplicate_item", "ambiguous_score", "bonus_unclear"];
     var byCode = {};
     warnings.forEach(function (w) {
       byCode[w.code] = (byCode[w.code] || 0) + 1;
