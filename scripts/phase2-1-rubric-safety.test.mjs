@@ -170,6 +170,102 @@ test("속성: 확정된 블록의 점수 문구만 요청에 들어가고, 확�
   assert.ok(runs >= 100);
 });
 
+// ───────────────────────── 5단계 QA 결함: 소문항 행이 '중복 블록'으로 제외되던 문제 ─────────────────────────
+
+const sub = (no, k, token) => `제${no}문 (${k})\n5점\n- ${token} (5점)`;
+
+test("같은 문항의 서로 다른 소문항은 원문 범위 그대로 함께 적용하고, 다른 문항은 섞지 않는다(가점 분리 유지)", () => {
+  const own = [sub(1, 1, "SUB_A") + "\n[가점] 도식화 (1점)", sub(1, 2, "SUB_B")].join("\n");
+  const mixed = "강사 배점 기준\n" + own + "\n" + sub(2, 1, "OTHER");
+  const r = ADAPTER.composeForQuestion(q({ sourceQuestionNo: 1, rubric: "MA", gradingRubric: mixed }), R);
+  assert.equal(r.rubricExcluded, null);
+  assert.equal(r.text, "[기본 모범답안]\nMA\n\n[강사 배점표]\n" + own, "이 문항의 소문항 구역만 원문 그대로");
+  assert.deepEqual({ ...r.rubricBlock }, { questionNo: 1, blockCount: 2 }, "블록 수는 문항 수로 센다");
+  const other = ADAPTER.composeForQuestion(q({ sourceQuestionNo: 2, rubric: "MA", gradingRubric: mixed }), R);
+  assert.ok(other.text.includes("OTHER") && !/SUB_/.test(other.text));
+  // 표 전체가 이 문항이면 머리말까지 원문 그대로다(회차 공통 배점표 경로도 같다)
+  const whole = "강사 배점 기준\n" + own;
+  const w = ADAPTER.composeForQuestion(q({ sourceQuestionNo: 1, rubric: "MA" }), roundWith(whole));
+  assert.equal(w.text, "[기본 모범답안]\nMA\n\n[강사 배점표]\n" + whole);
+  assert.equal(w.rubricBlock, null);
+  const sandbox = { window: {}, console };
+  sandbox.globalThis = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(readFileSync(new URL("../js/rubric-verify.js", import.meta.url), "utf8"), sandbox);
+  const RV = sandbox.window.CPLARubricVerify;
+  const v = RV.verifyRubric(own);
+  assert.equal(v.totals.rowScoreSum, 10, "가점은 기본 배점에 더하지 않는다");
+  assert.equal(v.totals.bonusTotal, 1);
+
+  // 붙여 쓴 표기(제1문(1))도 같게 인식하고, 다른 문항은 넣지 않는다
+  const run = (no, table) => ADAPTER.composeForQuestion(q({ sourceQuestionNo: no, rubric: "MA", gradingRubric: table }), R);
+  const want = (body) => "[기본 모범답안]\nMA\n\n[강사 배점표]\n" + body.trim();
+  const compact = (s) => s.replace(/(제\d+문) \(/g, "$1(");
+  assert.equal(run(1, compact(mixed)).text, want(compact(own)));
+  const glued = own + "\n" + compact(sub(2, 1, "OTHER"));
+  assert.equal(run(1, glued).text, want(own));
+  assert.equal(run(2, glued).text, want(compact(sub(2, 1, "OTHER"))));
+
+  // 상위 문항 제목 + 하위 소문항: 범위가 명확하면 제목까지 원문 그대로, 합계 검증도 맞는다
+  const one = ["제1문 (20점)", "제1문 (1)", "10점", "- TOK_A (10점)", "제1문(2)", "10점", "- TOK_B (10점)", "[가점] 도식화 (1점)"].join("\n");
+  const two = ["제2문(10점)", "제2문(1)", "10점", "- TOK_C (10점)"].join("\n");
+  const full = one + "\n" + two;
+  assert.equal(run(1, full).text, want(one));
+  assert.equal(run(2, full).text, want(two));
+  assert.deepEqual({ ...run(1, full).rubricBlock }, { questionNo: 1, blockCount: 2 });
+  const total = RV.verifyRubric(full, { statedTotal: 30 });
+  assert.deepEqual([...total.warnings], [], "다음 문항 제목의 배점을 앞 소문항에 넣지 않는다");
+  assert.deepEqual([total.totals.rowScoreSum, total.totals.bonusTotal], [30, 1]);
+  // 배점 삽입은 다음 문항 제목 앞에서 끝난다
+  const added = RV.insertScoreLine(full, { questionNo: 1 }, "- TOK_F (1점)").text;
+  assert.ok(run(1, added).text.includes("TOK_F") && !run(2, added).text.includes("TOK_F"));
+
+  // 괄호·기호 제목은 문항 경계이고, 문장 속 문항 언급은 경계가 아니다
+  const head = "【제1문】\n제1문(1)\n- TOK_D (5점)\n제2문과 비교하면 인정\n- 제1문(1)과 연계";
+  assert.equal(run(1, head + "\n■ 제2문\n제2문(1)\n- TOK_E (5점)").text, want(head));
+});
+
+test("실제 중복·떨어진 구역·불분명한 제목·숨은 다른 문항이 있으면 소문항 표도 제외한다", () => {
+  const dup = /제1문 블록이 \d+개 중복/;
+  const stray = /다른 문항의 행 머리/;
+  const cases = {
+    "같은 소문항 반복": [dup, sub(1, 1, "TOKEN_A"), sub(1, 1, "TOKEN_B"), sub(2, 1, "TOKEN_C")],
+    "붙여 쓴 표기로 같은 소문항 반복": [dup, sub(1, 1, "TOKEN_A"), "제1문(1)\n- TOKEN_B (5점)", sub(1, 2, "TOKEN_C")],
+    "다른 문항 뒤에 다시 나옴": [dup, sub(1, 1, "TOKEN_A"), sub(2, 1, "TOKEN_B"), sub(1, 2, "TOKEN_C")],
+    "붙여 쓴 다른 문항이 사이에 있음": [dup, sub(1, 1, "TOKEN_A"), "제2문(1)\n- TOKEN_B (5점)", sub(1, 2, "TOKEN_C")],
+    "상위 제목이 소문항 뒤에 나옴": [dup, sub(1, 1, "TOKEN_A"), "제1문 배점표\n- TOKEN_B (5점)"],
+    "상위 제목이 두 번": [dup, "제1문 배점표", "제1문 채점기준\n- TOKEN_A (5점)", sub(1, 1, "TOKEN_B")],
+    "글머리 뒤의 다른 문항 행 머리": [stray, sub(1, 1, "TOKEN_A"), "- 제2문(1) TOKEN_B (5점)", sub(1, 2, "TOKEN_C")],
+    "머리 줄 하나인 표의 다른 문항 행 머리": [stray, "제1문 배점표\n- TOKEN_A (5점)", "- 제2문(1) TOKEN_B (5점)"],
+  };
+  for (const [name, [reason, ...parts]] of Object.entries(cases)) {
+    const r = ADAPTER.composeForQuestion(q({ sourceQuestionNo: 1, rubric: "MA", gradingRubric: parts.join("\n") }), R);
+    assert.ok(r.rubricExcluded, name + ": 제외되어야 한다");
+    assert.match(r.rubricExcluded.reason, reason, name);
+    assert.equal(r.text, "[기본 모범답안]\nMA", name + ": 배점표 문구가 없어야 한다");
+    assert.equal(r.blocked, false, name);
+  }
+});
+
+test("속성: 이 문항의 블록이 붙어 있고 상위 제목은 맨 앞 하나이며 소문항 번호가 겹치지 않을 때만, 그 블록들만 채점 자료에 들어간다", () => {
+  forAll(
+    "소문항 블록 선택",
+    // k 0 = 소문항 번호 없는 상위 제목, gap = 띄어 쓴 표기와 붙여 쓴 표기
+    (r) => ({ list: Array.from({ length: int(r, 2, 6) }, () => ({ no: int(r, 1, 3), k: int(r, 0, 4), gap: pick(r, [" ", ""]) })), n: int(r, 1, 3) }),
+    ({ list, n }) => {
+      const table = list.map((x, i) => (x.k ? `제${x.no}문${x.gap}(${x.k})\n5점\n- TOK${i}X (5점)` : `제${x.no}문${x.gap}배점표\n- TOK${i}X (5점)`)).join("\n");
+      const res = ADAPTER.composeForQuestion(q({ sourceQuestionNo: n, rubric: "MA", gradingRubric: table }), R);
+      const hits = list.map((x, i) => (x.no === n ? i : -1)).filter((i) => i >= 0);
+      const contiguous = hits.length > 0 && hits[hits.length - 1] - hits[0] === hits.length - 1;
+      const subs = hits.map((i) => list[i].k).filter((k) => k);
+      const clear = contiguous && new Set(subs).size === subs.length && hits.every((i, j) => list[i].k || j === 0);
+      const want = clear ? hits : [];
+      assert.deepEqual(list.map((_, i) => i).filter((i) => res.text.includes("TOK" + i + "X")), want);
+      assert.equal(!!res.rubricExcluded, !want.length);
+    },
+  );
+});
+
 test("app.js: 확인창이 제거되고 제외 사유가 escapeHtml 을 거쳐 표시된다", () => {
   const src = readFileSync(new URL("../js/app.js", import.meta.url), "utf8");
   assert.ok(!src.includes("계속할까요"), "배점표 확인창 문구가 남아 있다");

@@ -634,6 +634,101 @@ test("등록 후 수정 반영: [모의고사 문항에 반영]을 눌러야만 
   same(db3.questions[0].question, CASE1);
 });
 
+// ───────────────────────── 5단계 QA 결함 2건 ─────────────────────────
+
+test("소문항 배점표: 문항 응시는 그 문항의 소문항 전체를, 물음 응시는 지정한 물음의 범위만 쓴다", () => {
+  const text = "사례 회사는 해고하였다\n물음 1 사유를 논하시오. (10점)\n물음 2 절차를 논하시오. (10점)";
+  const ma = "⟦M1⟧ 사유 모범\n⟦M2⟧ 절차 모범";
+  const table = "제1문 (1)\n- ⟦TB11⟧ 사유 (10점)\n제1문 (2)\n- ⟦TB12⟧ 절차 (10점)\n제2문 (1)\n- ⟦TB21⟧ 임금 (10점)";
+  const part = (partId, line, maLine) => ({ partId, label: partId, stem: refOf(text, line), modelAnswer: refOf(ma, maLine), dependsOn: null, independent: null });
+  const q = {
+    id: "a", sourceMaterialId: "m1", sourceRoundId: "r1", sourceQuestionNo: 1, question: text, rubric: ma,
+    structure: { v: 1, status: "confirmed", passage: refOf(text, "사례 회사는 해고하였다"), parts: [part("p1", "물음 1 사유를 논하시오. (10점)", "⟦M1⟧ 사유 모범"), part("p2", "물음 2 절차를 논하시오. (10점)", "⟦M2⟧ 절차 모범")] },
+  };
+  const round = { roundId: "r1", materialId: "m1", gradingRubric: { text: table, approved: true } };
+  const db = { questions: [q], studyRounds: [round] };
+  const tokens = (scope) => toks(ADP.composeForScope(db, scope, SEL_ALL).items[0].rubricText);
+  same(tokens({ questionId: "a" }), ["⟦M1⟧", "⟦M2⟧", "⟦TB11⟧", "⟦TB12⟧"]);
+  same(tokens({ questionId: "a", partId: "p1" }), ["⟦M1⟧"], "범위 지정이 없으면 물음 응시에 문항 배점표를 넣지 않는다");
+  round.scopeMap = [["p1", "- ⟦TB11⟧ 사유 (10점)"], ["p2", "- ⟦TB12⟧ 절차 (10점)"]].map(([partId, line]) => ({ kind: "gradingRubric", scope: { questionNo: 1, partId }, ref: refOf(table, line) }));
+  same(tokens({ questionId: "a", partId: "p1" }), ["⟦M1⟧", "⟦TB11⟧"]);
+  same(tokens({ questionId: "a", partId: "p2" }), ["⟦M2⟧", "⟦TB12⟧"]);
+});
+
+/** app.js의 자료 선택 함수 구간을 그대로 잘라 가짜 화면에서 실행한다 */
+function examSetup(db) {
+  const app = SRC("app.js");
+  const from = app.indexOf("const examMaterialOverrides = {};"), to = app.indexOf("function toggleExamManager()");
+  assert.ok(from > 0 && to > from);
+  let toggles = [];
+  let rowsHtml = "";
+  const rows = {
+    get innerHTML() { return rowsHtml; },
+    set innerHTML(v) {
+      rowsHtml = v;
+      toggles = [...v.matchAll(/data-key="(\w+)"([^>]*?)onchange/g)].map((m) => ({ dataset: { key: m[1] }, checked: /\bchecked\b/.test(m[2]), disabled: /\bdisabled\b/.test(m[2]) }));
+    },
+  };
+  const select = { value: "", set innerHTML(v) { this.value = ""; }, appendChild() {} }; // 목록을 다시 만들면 선택이 풀린다
+  const els = {
+    "exam-library-material-rows": rows, "exam-question-select": select, "exam-subject": { value: "노동법" }, "exam-direct-q": { value: "" },
+    "exam-library-materials": { classList: { add() {}, remove() {} } }, "exam-library-material-note": { innerHTML: "" },
+  };
+  const sandbox = {
+    window: {}, console, db, escapeHtml: (s) => String(s),
+    document: { getElementById: (id) => els[id], querySelectorAll: () => toggles, createElement: () => ({}) },
+  };
+  sandbox.globalThis = sandbox;
+  vm.createContext(sandbox);
+  for (const f of [...MODULES, "study-adapter.js"]) vm.runInContext(SRC(f), sandbox, { filename: f });
+  vm.runInContext(app.slice(from, to), sandbox, { filename: "app-exam-setup.js" });
+  return {
+    sandbox, select,
+    pick(id) { select.value = id; sandbox.previewQuestion(); },
+    boxes: () => Object.fromEntries(toggles.map((t) => [t.dataset.key, t.disabled ? "disabled" : t.checked])),
+    toggle(key, on) { toggles.find((t) => t.dataset.key === key).checked = on; sandbox.window.refreshExamMaterialUsage(); },
+    // startExam이 채점 자료를 만드는 호출과 같은 식
+    request: () => vm.runInContext("(() => { const selQ = db.questions.find(x => x.id === document.getElementById('exam-question-select').value); return window.CPLAStudyAdapter.composeForQuestion(selQ, examRoundForQuestion(selQ), examMaterialSelection(selQ)); })()", sandbox),
+  };
+}
+
+test("자료 선택 체크박스: 해제·재선택이 화면과 채점 요청에 같게 반영되고, 화면을 다시 그려도 유지되며, 없는 자료는 비활성이다", () => {
+  const mk = (id, no) => ({ id, subject: "노동법", sourceMaterialId: "m1", sourceRoundId: "r1", sourceQuestionNo: no, question: "문제 " + no, rubric: "⟦MA" + no + "⟧ 모범" });
+  const db = { questions: [mk("a", 1), mk("b", 2)], studyRounds: [{ roundId: "r1", materialId: "m1", gradingRubric: { text: "⟦RB⟧ 배점 (5점)", approved: true } }] };
+  const s = examSetup(db);
+  const check = (boxes, tokens, msg) => {
+    same(s.boxes(), boxes, msg);
+    const req = s.request();
+    same(toks(req.text), tokens, msg);
+    same([...req.applied].sort(), Object.keys(boxes).filter((k) => boxes[k] === true).sort(), "체크된 자료 = 요청에 적용한 자료");
+  };
+  const ALL = { modelAnswer: true, instructorFeedback: "disabled", gradingRubric: true };
+  const NO_RB = { modelAnswer: true, instructorFeedback: "disabled", gradingRubric: false };
+  s.pick("a");
+  check(ALL, ["⟦MA1⟧", "⟦RB⟧"], "처음");
+  s.toggle("gradingRubric", false);
+  check(NO_RB, ["⟦MA1⟧"], "해제");
+  s.sandbox.renderExamLibraryMaterials("a");
+  s.sandbox.previewQuestion();
+  check(NO_RB, ["⟦MA1⟧"], "다시 그려도 유지");
+  s.pick("b");
+  check(ALL, ["⟦MA2⟧", "⟦RB⟧"], "다른 문항에는 옮겨 가지 않는다");
+  s.sandbox.updateExamQList(); // 과목 목록을 다시 만들면 문항 선택은 풀린다
+  s.pick("a");
+  check(NO_RB, ["⟦MA1⟧"], "목록을 다시 만든 뒤 같은 문항");
+  s.toggle("gradingRubric", true);
+  check(ALL, ["⟦MA1⟧", "⟦RB⟧"], "재선택");
+  s.toggle("modelAnswer", false);
+  s.toggle("gradingRubric", false);
+  same(s.boxes(), { modelAnswer: false, instructorFeedback: "disabled", gradingRubric: false });
+  assert.equal(s.request().empty, true, "모두 끄면 채점 자료가 없다");
+  s.toggle("modelAnswer", true);
+  db.questions[0].instructorFeedback = "⟦FB⟧ 나중에 생긴 채점평";
+  s.sandbox.renderExamLibraryMaterials("a");
+  check({ modelAnswer: true, instructorFeedback: true, gradingRubric: false }, ["⟦FB⟧", "⟦MA1⟧"], "비활성이던 자료는 해제로 기억하지 않는다");
+  assert.ok(SRC("app.js").includes("composeForQuestion(selQ, examRoundForQuestion(selQ), examMaterialSelection(selQ))"), "startExam이 같은 선택을 쓴다");
+});
+
 // ───────────────────────── app.js 연결(소스 구조) ─────────────────────────
 
 test("app.js 연결: 시작 전 문제·채점 기준 길이 검사, 참조 지문 차단, 제출 전 답안 길이 검사, 다시 채점 전 검사가 요청보다 앞에 있다(작업 5.11)", () => {
@@ -659,7 +754,8 @@ test("app.js 연결: 시작 전 문제·채점 기준 길이 검사, 참조 지�
 
 test("배포 파일: 5단계 테스트가 등록되어 있고 바꾼 파일의 캐시 버전을 올렸다", () => {
   const html = readFileSync(new URL("../index.html", import.meta.url), "utf8");
-  for (const f of ["study-core", "study-structure", "study-adapter", "exam-session", "app", "study-library"]) assert.ok(html.includes("js/" + f + ".js?v=20261229a"), f);
+  for (const f of ["study-core", "study-structure", "exam-session", "study-library"]) assert.ok(html.includes("js/" + f + ".js?v=20261229a"), f);
+  for (const f of ["rubric-verify", "study-adapter", "app"]) assert.ok(html.includes("js/" + f + ".js?v=20261229b"), f); // 5단계 QA 결함 수정
   const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
   assert.ok(pkg.scripts.test.includes("scripts/phase2-1-scope.test.mjs"));
   assert.doesNotMatch(SRC("study-structure.js"), /document\.|localStorage|indexedDB|fetch\(/, "구조 모듈은 순수 함수");

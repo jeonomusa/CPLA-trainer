@@ -2731,7 +2731,7 @@
       }
     }
 
-    let examMaterialOverride = null;
+    const examMaterialOverrides = {}; // 문항 id → 사용자가 고른 자료 적용 선택. 화면을 다시 그려도 유지한다.
 
     function examRoundForQuestion(q) {
       if (!q || !q.sourceRoundId || !Array.isArray(db.studyRounds)) return null;
@@ -2743,8 +2743,7 @@
     function examMaterialSelection(q) {
       const adapter = window.CPLAStudyAdapter;
       if (!adapter) return { modelAnswer: true, instructorFeedback: true, gradingRubric: true };
-      if (examMaterialOverride && examMaterialOverride.questionId === String(q.id)) return examMaterialOverride.selection;
-      return adapter.defaultSelection(q);
+      return examMaterialOverrides[String(q.id)] || adapter.defaultSelection(q);
     }
 
     /** 선택한 문항이 학습자료실 자료와 연결됐으면 적용 토글을 보여준다 */
@@ -2757,13 +2756,14 @@
       const q = questionId ? db.questions.find(x => String(x.id) === String(questionId)) : null;
       if (!q || !q.sourceMaterialId || !adapter) { panel.classList.add('hidden'); rowsEl.innerHTML = ''; return; }
       const round = examRoundForQuestion(q);
-      const atts = adapter.describeAttachments(q, round);
+      const selection = examMaterialSelection(q); // 체크박스 표시와 채점 자료 구성이 같은 선택을 쓴다
+      const atts = adapter.describeAttachments(q, round, selection);
       rowsEl.innerHTML = atts.map(a => `
         <label class="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg bg-white border border-indigo-100 ${a.available ? '' : 'opacity-70'}">
           <span class="text-[11px] font-bold text-slate-700">${escapeHtml(a.label)} <span class="text-[10px] ${a.available ? 'text-slate-400' : 'text-rose-500'} font-bold">${a.available ? a.chars + '자' : '미등록'}</span></span>
           <input type="checkbox" class="exam-mat-toggle" data-key="${a.key}" ${a.applied ? 'checked' : ''} ${a.available ? '' : 'disabled'} onchange="refreshExamMaterialUsage()">
         </label>`).join('');
-      const compose = adapter.composeForQuestion(q, round, examMaterialSelection(q));
+      const compose = adapter.composeForQuestion(q, round, selection);
       if (noteEl) {
         // 작업 2.24: 여러 문항 블록이 든 배점표를 현재 문항으로 확정하지 못하면 제외되고, 그 사유를 준비 화면에 보여 준다.
         const multiWarn = compose.rubricExcluded
@@ -2780,9 +2780,13 @@
 
     window.refreshExamMaterialUsage = () => {
       const qid = document.getElementById('exam-question-select').value;
-      const sel = {};
-      document.querySelectorAll('#exam-library-material-rows .exam-mat-toggle').forEach(t => { sel[t.dataset.key] = !!t.checked; });
-      if (qid) examMaterialOverride = { questionId: String(qid), selection: sel };
+      const q = qid ? db.questions.find(x => String(x.id) === String(qid)) : null;
+      if (q) {
+        // 원래 없는 자료(비활성)는 해제로 기록하지 않는다. 기록하면 나중에 자료가 생겨도 적용되지 않는다.
+        const sel = { ...examMaterialSelection(q) };
+        document.querySelectorAll('#exam-library-material-rows .exam-mat-toggle').forEach(t => { if (!t.disabled) sel[t.dataset.key] = !!t.checked; });
+        examMaterialOverrides[String(q.id)] = sel;
+      }
       renderExamLibraryMaterials(qid);
     };
 
@@ -2800,7 +2804,6 @@
 
     function previewQuestion() {
       const id = document.getElementById('exam-question-select').value;
-      examMaterialOverride = null;
       if (id) { const q = db.questions.find(x => String(x.id) === String(id)); if (q) document.getElementById('exam-direct-q').value = q.question; } 
       else { document.getElementById('exam-direct-q').value = ''; }
       renderExamLibraryMaterials(id);

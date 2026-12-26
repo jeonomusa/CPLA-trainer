@@ -494,40 +494,64 @@
   }
 
   /**
-   * 배점표 텍스트에서 현재 문항 번호의 블록을 고른다(요구 7.11, 7.12).
-   * 블록이 1개 이하이면 원문을 그대로 돌려준다(기존 동작 유지).
-   * shortcut: 같은 번호의 블록(예: 제1문 (1), 제1문 (2) 행)은 합치지 않고 '중복'으로 제외한다. 합치는 규칙은 3단계에서 정한다.
+   * 배점표에서 현재 문항의 범위를 원문 그대로 고른다(요구 7.11, 7.12). '제N문' 머리 줄(rubric-verify tableHeads)로 나눈다.
+   * 머리 줄이 1개 이하이면 원문 전체다(기존 동작). 2개 이상이면 이 문항의 머리 줄이 붙어 있고, 번호 없는 상위 제목은 많아야 하나가 맨 앞에 있으며,
+   * 소문항 번호가 겹치지 않아야 한다. 글머리 뒤에 다른 문항의 행 머리가 있는 범위도 확정하지 않는다.
+   * blockNos는 성공이면 문항 번호(중복 없음), 제외면 머리 줄별 번호다.
    */
   function selectScoreBlock(text, questionNo) {
     var v = verifyApi();
-    var blocks = v && v.questionBlocks ? v.questionBlocks(text) : [text];
-    var nos = blocks.map(function (b) {
-      var m = /^제\s*(\d+)\s*문/.exec(b);
-      return m ? parseInt(m[1], 10) : null;
-    });
-    if (blocks.length < 2) return { excluded: false, text: text, blockNos: nos.filter(function (n) { return n !== null; }), questionNo: null };
-
+    var all = v && v.tableHeads ? v.tableHeads(text) : [];
+    var heads = all.filter(function (h) { return !h.stray; });
+    var nos = heads.map(function (h) { return h.questionNo; });
     var n = typeof questionNo === "string" && /^\d+$/.test(questionNo.trim()) ? parseInt(questionNo, 10) : questionNo;
     var known = typeof n === "number" && isFinite(n) && n > 0 && Math.floor(n) === n;
-    var list = nos
-      .map(function (x) {
-        return x === null ? "번호 없음" : "제" + x + "문";
-      })
-      .join(", ");
-    var head = "강사 배점표에 문항 블록이 " + blocks.length + "개(" + list + ") 있어 ";
-    var hits = known
-      ? nos.reduce(function (acc, x, i) {
-          if (x === n) acc.push(i);
-          return acc;
-        }, [])
-      : [];
-    if (hits.length === 1) return { excluded: false, text: blocks[hits[0]], blockNos: nos, questionNo: n };
+    var several = heads.length >= 2;
+    var from = 0;
+    var to = text.length;
+    var own = several || !heads.length ? n : nos[0]; // 범위의 문항 번호
+    var tail = " 다른 문항의 배점이 섞이지 않도록 배점표를 채점 자료에서 제외했습니다.";
 
-    var reason;
-    if (!known) reason = head + "이 문항의 번호를 알 수 없어 어느 블록인지 확정하지 못했습니다. 다른 문항의 배점이 섞이지 않도록 배점표를 채점 자료에서 제외했습니다.";
-    else if (!hits.length) reason = head + "제" + n + "문에 해당하는 블록이 없습니다. 다른 문항의 배점이 섞이지 않도록 배점표를 채점 자료에서 제외했습니다.";
-    else reason = head + "제" + n + "문 블록이 " + hits.length + "개 중복되어 하나로 확정하지 못했습니다. 다른 문항의 배점이 섞이지 않도록 배점표를 채점 자료에서 제외했습니다.";
-    return { excluded: true, reason: reason, blockNos: nos };
+    if (several) {
+      var hits = known
+        ? nos.reduce(function (acc, x, i) {
+            if (x === n) acc.push(i);
+            return acc;
+          }, [])
+        : [];
+      if (!hits.length || !isOneQuestionRun(heads, hits)) {
+        var list = nos.map(function (x) { return "제" + x + "문"; }).join(", ");
+        var head = "강사 배점표에 문항 블록이 " + heads.length + "개(" + list + ") 있어 ";
+        var reason;
+        if (!known) reason = head + "이 문항의 번호를 알 수 없어 어느 블록인지 확정하지 못했습니다.";
+        else if (!hits.length) reason = head + "제" + n + "문에 해당하는 블록이 없습니다.";
+        else reason = head + "제" + n + "문 블록이 " + hits.length + "개 중복되어 하나로 확정하지 못했습니다.";
+        return { excluded: true, reason: reason + tail, blockNos: nos };
+      }
+      // 표 전체가 이 문항이면 머리말까지 그대로 둔다.
+      if (hits.length < heads.length) {
+        from = heads[hits[0]].start;
+        var next = heads[hits[hits.length - 1] + 1];
+        to = next ? next.start : text.length;
+      }
+    }
+    if (all.some(function (h) { return h.stray && h.start >= from && h.start < to && h.questionNo !== own; }))
+      return { excluded: true, reason: "강사 배점표에 다른 문항의 행 머리로 보이는 줄이 있어 이 문항의 범위를 확정하지 못했습니다." + tail, blockNos: nos };
+    if (!several) return { excluded: false, text: text, blockNos: nos, questionNo: null };
+    var questionNos = nos.filter(function (x, i) { return nos.indexOf(x) === i; });
+    return { excluded: false, text: text.slice(from, to), blockNos: questionNos, questionNo: n };
+  }
+
+  /** 이 문항의 머리 줄들이 붙어 있고, 상위 제목(sub null)은 맨 앞에만 있으며, 소문항 번호가 겹치지 않는가 */
+  function isOneQuestionRun(heads, hits) {
+    var seen = {};
+    return hits[hits.length - 1] - hits[0] === hits.length - 1 && hits.every(function (i, k) {
+      var sub = heads[i].sub;
+      if (sub === null) return k === 0;
+      if (seen[sub]) return false;
+      seen[sub] = true;
+      return true;
+    });
   }
 
   /** CPLARubricVerify 없이도 같은 형식을 만들 수 있게 하는 최소 구현(테스트·장애 대비) */

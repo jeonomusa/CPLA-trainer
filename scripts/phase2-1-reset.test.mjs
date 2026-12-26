@@ -853,8 +853,8 @@ test("연결부 고정(app.js·index.html): 설정 화면은 새 초기화를 �
   assert.ok(html.includes('onclick="startLocalReset()"') && html.includes('onclick="startCloudReset()"') && !html.includes('onclick="resetDB()"'));
   assert.ok(/id="reset-delete-pdf"(?![^>]*checked)/.test(html), "원본 PDF 삭제는 기본으로 꺼져 있다");
   const pos = (s) => { const i = html.indexOf(s); assert.ok(i >= 0, s); return i; };
-  // 5단계(작업 5.11)에서 app.js를 20261229a로 올렸다. 순서 조건은 그대로다.
-  assert.ok(pos("js/account-guard.js") < pos("js/data-reset.js?v=20261226a") && pos("js/library-store.js") < pos("js/data-reset.js") && pos("js/data-reset.js") < pos("js/app.js?v=20261229a"));
+  // 5단계 QA 결함 수정(자료 선택 체크박스)에서 app.js를 20261229b로 올렸다. 순서 조건은 그대로다.
+  assert.ok(pos("js/account-guard.js") < pos("js/data-reset.js?v=20261226a") && pos("js/library-store.js") < pos("js/data-reset.js") && pos("js/data-reset.js") < pos("js/app.js?v=20261229b"));
   assert.ok(!/(attempt-store|library-store|app)\.js\?v=20261224a|study-idb\.js\?v=20261220a|firebase\.js\?v=20261221a/.test(html), "2F-1 캐시 버전이 남지 않음");
   assert.ok(!html.includes("js/data-reset.js?v=20261225a"), "data-reset.js 이전 캐시 버전이 남지 않음");
 });

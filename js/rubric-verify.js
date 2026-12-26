@@ -101,6 +101,8 @@
     var current = null;
     var group = null;
     var section = null; // 가점 구역: { bulleted: null|boolean(첫 항목의 글머리 유무), unclear: boolean }
+    var hasSubRows = {}; // 소문항 행이 있는 문항 번호
+    tableHeads(src).forEach(function (h) { if (!h.stray && h.sub !== null) hasSubRows[h.questionNo] = true; });
 
     /** 이 줄의 점수가 어디에 속하는지 가린다: "bonus" | "unclear"(어느 합계에도 넣지 않음) | "normal" */
     function bonusKind(line) {
@@ -183,6 +185,12 @@
       }
 
       if (!current) continue;
+      // 소문항이 있는 다음 문항의 상위 제목("제2문 (10점)"): 그 배점을 앞 소문항에 넣지 않는다.
+      var head = headAt(trimmed);
+      if (head && head.sub === null && head.questionNo !== current.questionNo && hasSubRows[head.questionNo]) {
+        section = null;
+        continue;
+      }
       current.lines.push(trimmed);
 
       // 최고배점 칸: 줄을 탭(칸)으로 나눠 앞쪽 칸 중 "N점" 하나짜리 칸을 찾는다.
@@ -582,6 +590,37 @@
     return parseInt(m[1], 10);
   }
 
+  // '제N문' 머리 줄. 대괄호·네모 기호는 제목 표시로 본다. 조사나 '문제'로 이어지는 문장("제2문과 비교")은 머리 줄이 아니다.
+  var HEAD_LINE_RE = /^(?:[\[【<〈■□◆◇▶]\s*)*(제\s*(\d+)\s*문(?![과와의에은는을를이가도로만제]).*)$/;
+  var BULLETED_RE = /^[-·•*●○※▷(]+\s*(?=제)/;
+
+  /** 머리 줄이면 {questionNo, sub}(sub null = 소문항 번호 없는 제목), 아니면 null. trimmed는 정규화한 줄 */
+  function headAt(trimmed) {
+    var m = HEAD_LINE_RE.exec(trimmed);
+    if (!m) return null;
+    var rest = m[1].replace(/[\]】>〉]/g, " ");
+    return { questionNo: parseInt(m[2], 10), sub: rowHeadNo(rest) === null ? null : parseInt(rest.match(ROW_RE)[2], 10) };
+  }
+
+  /** 배점표의 머리 줄 목록(start = 원문 위치). stray = 글머리 뒤의 행 머리처럼 경계로 삼기에는 불분명한 줄 */
+  function tableHeads(text) {
+    var out = [];
+    var at = 0;
+    normalizeScoreText(text).split("\n").forEach(function (line) { // 글자 단위 1:1 치환이라 위치가 원문과 같다
+      var t = line.trim();
+      var head = headAt(t);
+      var stray = false;
+      if (!head && BULLETED_RE.test(t)) {
+        head = headAt(t.replace(BULLETED_RE, ""));
+        stray = true;
+        if (head && head.sub === null) head = null;
+      }
+      if (head) out.push({ questionNo: head.questionNo, sub: head.sub, start: at, stray: stray });
+      at += line.length + 1;
+    });
+    return out;
+  }
+
   /**
    * 배점표를 문항 블록으로 나눈다. 블록 = 같은 문항 번호의 행 머리가 이어지는 줄 범위(다음 문항 행 머리 앞까지).
    * 첫 행 머리 앞의 줄(표 제목 등)은 어느 블록에도 속하지 않는다. 행 머리가 없으면 blocks는 빈 배열이다(표 전체가 한 문항).
@@ -593,7 +632,16 @@
     var cur = null;
     for (var i = 0; i < lines.length; i++) {
       var no = rowHeadNo(norm[i].trim());
-      if (no === null || (cur && cur.questionNo === no)) continue;
+      if (no === null) {
+        // 다른 문항의 제목 줄에서 블록을 끝낸다. 그 아래에 넣은 줄이 다른 문항 범위가 되지 않게 한다.
+        var head = cur && headAt(norm[i].trim());
+        if (head && head.questionNo !== cur.questionNo) {
+          cur.endLine = i - 1;
+          cur = null;
+        }
+        continue;
+      }
+      if (cur && cur.questionNo === no) continue;
       if (cur) cur.endLine = i - 1;
       cur = { questionNo: no, startLine: i, endLine: lines.length - 1 };
       blocks.push(cur);
@@ -740,6 +788,7 @@
     verifyRubric: verifyRubric,
     buildGradingRubric: buildGradingRubric,
     scoreBlocks: scoreBlocks,
+    tableHeads: tableHeads,
     questionTotals: questionTotals,
     insertScoreLine: insertScoreLine,
     textHash: textHash,
