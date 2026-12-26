@@ -297,9 +297,10 @@
     var blocks = questionBlocks(src);
     blocks.forEach(function (block) {
       var trimmed = block.replace(/\s+$/, "");
-      // 이미 "총 N점"이 있는 문항은 괄호 배점을 총점으로 보지 않는다(소문항 배점일 수 있음)
+      // 이미 "총 N점"이 있는 문항은 괄호 배점을 총점으로 보지 않는다(소문항 배점일 수 있음).
+      // 소문항 표지(제1문(1)·제1문 (1))가 있는 블록의 끝 배점은 마지막 소문항의 배점이라 문항 총점으로 쓰지 않는다.
       var hasTotal = /총\s*\d+(?:\.\d+)?\s*점/.test(block);
-      var tail = hasTotal ? null : trimmed.match(/\((\d+(?:\.\d+)?)\s*점\)$/);
+      var tail = hasTotal || hasSubHead(block) ? null : trimmed.match(/\((\d+(?:\.\d+)?)\s*점\)$/);
       var at = src.indexOf(block, cursor);
       if (at < 0) at = cursor;
       if (tail) {
@@ -317,13 +318,31 @@
     });
   }
 
-  /** 문제 텍스트를 문항("제N문") 단위 블록으로 나눈다. 문항 표지가 없으면 전체를 한 블록으로 본다 */
+  // 줄 머리의 소문항 표지: "제1문(1)", "제1문 (1)", "제1문 - 1)", "제1문 (1-1)". "(25점)" 같은 배점 괄호는 소문항이 아니다.
+  var SUB_HEAD_RE = /^제\s*\d+\s*문\s*(?:[-–—]\s*)?\(?\s*\d+(?:\s*-\s*\d+)?\s*\)(?!\s*점)/;
+
+  function hasSubHead(block) {
+    return String(block || "").split("\n").some(function (line) { return SUB_HEAD_RE.test(line.trim()); });
+  }
+
+  /**
+   * 문제 텍스트를 문항("제N문") 단위 블록으로 나눈다. 문항 표지가 없으면 전체를 한 블록으로 본다.
+   * 소문항 표지(붙여 쓴 "제1문(1)"과 띄어 쓴 "제1문 (1)"을 같게 본다)는 같은 번호의 블록이 열려 있으면 그 블록 안에 둔다. 원문은 자르거나 고치지 않는다.
+   */
   function questionBlocks(text) {
     var src = String(text || "");
     var starts = [];
-    var re = /^제\s*\d+\s*문[.\s]/gm;
+    var re = /^제\s*(\d+)\s*문(?=[.\s(]|$)/gm;
     var m;
-    while ((m = re.exec(src)) !== null) starts.push(m.index);
+    var openNo = null;
+    while ((m = re.exec(src)) !== null) {
+      var no = parseInt(m[1], 10);
+      var lineEnd = src.indexOf("\n", m.index);
+      var sub = SUB_HEAD_RE.test(src.slice(m.index, lineEnd < 0 ? src.length : lineEnd));
+      if (sub && openNo === no) continue;
+      starts.push(m.index);
+      openNo = no;
+    }
     if (!starts.length) return [src];
     return starts.map(function (start, i) {
       return src.slice(start, i + 1 < starts.length ? starts[i + 1] : src.length);

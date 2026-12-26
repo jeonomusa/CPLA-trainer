@@ -1221,6 +1221,87 @@
     };
   }
 
+  // ---------------------------------------------------------------- 6단계: 응시 기록 분류·집계 (작업 6.11, 요구 18.1~18.5, Property 15)
+  // 기록은 바꾸지 않고 읽기만 한다. 분류 정보(attempt)가 없는 기록(기존 기록·직접 입력 문제)은 기존처럼 1건을 응시 1회로 센다.
+
+  var ATTEMPT_KIND_LABELS = { regular: "정규 응시", question: "문항별 연습", part: "집중 연습", legacy: "" };
+
+  /** 'regular' | 'question' | 'part' | 'legacy'. 묶음 id가 없는 정규 응시 기록은 묶을 수 없어 기존 기록처럼 센다. */
+  function attemptKindOf(record) {
+    var a = record && record.attempt && typeof record.attempt === "object" ? record.attempt : null;
+    var k = a ? a.kind : null;
+    if (k === "regular") return a.groupId != null && String(a.groupId) ? "regular" : "legacy";
+    return k === "question" || k === "part" ? k : "legacy";
+  }
+
+  /**
+   * 정규 응시 기록을 회차 묶음(groupId)으로 모은다. 묶음 구성(attempt.groupItems: 문항·배점·미작성 여부)은 같은 묶음 기록 중 하나에서 읽는다.
+   * 묶음 상태: done(모든 문항에 기록 또는 미작성 확인) | partial(기록이 없는 문항이 있음 = 실패·미저장) | unknown(구성을 모름, 예: 다른 기기 요약만 있음)
+   * 반환: { groups: [{ groupId, records, firstId, date, subject, items:[{itemId,label,status,recordId,score,maxScore,maxScoreConfirmed}]|null, status }], singles: [{ kind, record }] }
+   */
+  function groupRecords(history) {
+    var groups = [];
+    var byId = {};
+    var singles = [];
+    (Array.isArray(history) ? history : []).forEach(function (h) {
+      if (!h) return;
+      var kind = attemptKindOf(h);
+      if (kind !== "regular") { singles.push({ kind: kind, record: h }); return; }
+      var gid = String(h.attempt.groupId);
+      var g = byId[gid];
+      if (!g) {
+        g = byId[gid] = { groupId: gid, records: [], firstId: Number(h.id), date: String(h.date || ""), subject: String(h.subject || ""), layout: null };
+        groups.push(g);
+      }
+      g.records.push(h);
+      if (Number(h.id) < g.firstId) { g.firstId = Number(h.id); g.date = String(h.date || ""); g.subject = String(h.subject || ""); }
+      if (!g.layout && Array.isArray(h.attempt.groupItems) && h.attempt.groupItems.length) g.layout = h.attempt.groupItems;
+    });
+    groups.forEach(function (g) {
+      if (!g.layout) { g.items = null; g.status = "unknown"; return; }
+      g.items = g.layout.map(function (x) {
+        var rec = g.records.filter(function (r) { return r.attempt && String(r.attempt.itemId) === String(x && x.itemId); })[0];
+        return {
+          itemId: String(x && x.itemId), label: String((x && x.label) || ""),
+          status: rec ? "done" : x && x.empty === true ? "empty" : "missing",
+          recordId: rec ? rec.id : null,
+          score: rec && typeof rec.score === "number" ? rec.score : null,
+          maxScore: x && typeof x.maxScore === "number" ? x.maxScore : null,
+          maxScoreConfirmed: !!(x && x.maxScoreConfirmed === true),
+        };
+      });
+      g.status = g.items.every(function (it) { return it.status !== "missing"; }) ? "done" : "partial";
+      delete g.layout;
+    });
+    return { groups: groups, singles: singles };
+  }
+
+  /**
+   * 정규 통계 입력(요구 18.3·18.4, Property 15): 회차 묶음은 문항 수와 관계없이 1회, 분류 정보 없는 기존 기록은 1건씩.
+   * 문항별·집중 연습은 넣지 않고 수만 센다. 묶음 점수는 종합 참고 점수(조건을 못 맞추면 null)이고, 강사 점수처럼 등급을 붙이지 않는다.
+   * 반환: { count, entries:[{ type:'legacy'|'group', id, sortId, date, subject, score, status }], practice, partial }
+   */
+  function regularStats(history) {
+    var gr = groupRecords(history);
+    var es = root.CPLAExamSession;
+    var entries = [];
+    var practice = 0;
+    gr.singles.forEach(function (s) {
+      if (s.kind !== "legacy") { practice += 1; return; }
+      var h = s.record;
+      // 기존 기록의 점수는 기존 화면처럼 기록 값 그대로 넘긴다(숫자 문자열 포함, 표시하는 쪽이 판단한다).
+      entries.push({ type: "legacy", id: h.id, sortId: Number(h.id), date: String(h.date || ""), subject: String(h.subject || ""), score: h.score == null ? null : h.score, status: "done" });
+    });
+    var partial = 0;
+    gr.groups.forEach(function (g) {
+      if (g.status === "partial") partial += 1;
+      var c = g.items && es && es.compositeScore ? es.compositeScore(g.items) : { value: null };
+      entries.push({ type: "group", id: g.groupId, sortId: g.firstId, date: g.date, subject: g.subject, score: c.value, status: g.status });
+    });
+    entries.sort(function (a, b) { return (a.sortId || 0) - (b.sortId || 0); });
+    return { count: entries.length, entries: entries, practice: practice, partial: partial };
+  }
+
   var api = {
     VERSION: VERSION,
     LIMITS: LIMITS,
@@ -1269,6 +1350,10 @@
     filterMaterials: filterMaterials,
     collectCourses: collectCourses,
     summarizeExtraction: summarizeExtraction,
+    ATTEMPT_KIND_LABELS: ATTEMPT_KIND_LABELS,
+    attemptKindOf: attemptKindOf,
+    groupRecords: groupRecords,
+    regularStats: regularStats,
   };
 
   if (typeof module !== "undefined" && module.exports) module.exports = api;

@@ -1394,7 +1394,11 @@
       dueOutlines = db.outlines.filter(isDue);
       document.getElementById('due-fc-val').textContent = dueCards.length;
       document.getElementById('due-outline-val').textContent = dueOutlines.length;
-      document.getElementById('total-exams-val').textContent = examHistory().length;
+      // 6단계(요구 18.3·18.4): 정규 응시 수 = 회차 묶음(문항 수와 무관하게 1회) + 분류 정보 없는 기존 기록. 연습은 따로 보인다.
+      const examStats = window.CPLAStudyCore && window.CPLAStudyCore.regularStats ? window.CPLAStudyCore.regularStats(examHistory()) : null;
+      document.getElementById('total-exams-val').textContent = examStats ? examStats.count : examHistory().length;
+      const examSubEl = document.getElementById('total-exams-sub');
+      if (examSubEl) examSubEl.textContent = examStats ? [examStats.practice ? '연습 ' + examStats.practice + '회 별도' : '', examStats.partial ? '일부 실패 ' + examStats.partial + '회' : ''].filter(Boolean).join(' · ') : '';
       
       renderHistoryTable();
 
@@ -1414,17 +1418,27 @@
       if (filteredHistory.length === 0) {
           tbody.innerHTML = '<tr><td colspan="4" class="py-10 text-center text-gray-400">기록이 없습니다.</td></tr>';
       } else {
-          tbody.innerHTML = filteredHistory.slice(-5).reverse().map(h => `
+          // 6단계(요구 18.5·18.6·18.9): 모든 기록을 그대로 보이고 응시 종류를 붙인다. 정규 응시는 회차 요약, 학습자료실 문항은 최신 자료로 다시 풀기를 둔다.
+          const CORE = window.CPLAStudyCore;
+          tbody.innerHTML = filteredHistory.slice(-5).reverse().map(h => {
+            const kind = CORE && CORE.attemptKindOf ? CORE.attemptKindOf(h) : 'legacy';
+            const a = h.attempt || {};
+            const kindLabel = kind === 'legacy' ? '' : [CORE.ATTEMPT_KIND_LABELS[kind], a.scopeLabel].filter(Boolean).join(' · ');
+            const gid = kind === 'regular' ? String(a.groupId).replace(/[^A-Za-z0-9_-]/g, '') : '';
+            const latest = kind !== 'legacy' && a.scope && a.scope.questionId != null && db.questions.some(q => String(q.id) === String(a.scope.questionId));
+            return `
               <tr class="border-b border-gray-50 hover:bg-gray-50 group">
-                  <td class="py-3 px-2 text-[12px] text-gray-500 text-center">${h.date}</td>
-                  <td class="py-3 px-2 font-bold text-slate-700 text-[13px] text-center">${h.subject}</td>
-                  <td class="py-3 px-2 text-emerald-600 font-extrabold text-center">${h.score !== null && h.score !== undefined && h.score !== '' ? `${h.score}점` : '미확정'}</td>
+                  <td class="py-3 px-2 text-[12px] text-gray-500 text-center">${escapeHtml(h.date || '')}</td>
+                  <td class="py-3 px-2 font-bold text-slate-700 text-[13px] text-center">${escapeHtml(h.subject || '')}${kindLabel ? `<br><span class="text-[9px] font-bold text-indigo-500">${escapeHtml(kindLabel)}</span>` : ''}</td>
+                  <td class="py-3 px-2 text-emerald-600 font-extrabold text-center">${h.score !== null && h.score !== undefined && h.score !== '' ? `${escapeHtml(String(h.score))}점` : '미확정'}</td>
                   <td class="py-3 px-2 text-center whitespace-nowrap">
                       <button onclick="viewHistory(${h.id})" class="px-3 py-1 bg-emerald-50 text-emerald-600 text-[10px] font-bold rounded hover:bg-emerald-500 hover:text-white transition-all shadow-sm">결과</button>
                       <button onclick="retryExam(${h.id})" class="px-3 py-1 bg-blue-50 text-blue-600 text-[10px] font-bold rounded hover:bg-blue-500 hover:text-white transition-all shadow-sm ml-1"><i class="ri-refresh-line"></i> 재도전</button>
+                      ${gid ? `<button onclick="openRoundFromHistory('${gid}')" class="px-3 py-1 bg-indigo-50 text-indigo-600 text-[10px] font-bold rounded hover:bg-indigo-500 hover:text-white transition-all shadow-sm ml-1">회차</button>` : ''}
+                      ${latest ? `<button onclick="retryExamLatest(${h.id})" title="지금 학습자료실 자료로 다시 풉니다(동일 조건 재도전과 다름)" class="px-3 py-1 bg-slate-50 text-slate-600 text-[10px] font-bold rounded hover:bg-slate-500 hover:text-white transition-all shadow-sm ml-1">최신 자료</button>` : ''}
                   </td>
-              </tr>
-          `).join('');
+              </tr>`;
+          }).join('');
       }
     }
 
@@ -1440,19 +1454,146 @@
     function setExamTimeOption(minutes) {
       const timeEl = document.getElementById('exam-time');
       if (!timeEl || !minutes) return;
-      const val = String(minutes);
-      const exists = Array.from(timeEl.options).some(o => o.value === val);
-      if (!exists) { const opt = document.createElement('option'); opt.value = val; opt.textContent = `${val}분`; timeEl.appendChild(opt); }
-      timeEl.value = val;
-      const pagesEl = document.getElementById('exam-pages');
-      if (pagesEl) pagesEl.textContent = Math.max(1, Math.floor(Number(minutes) / 5) || 1);
+      timeEl.value = String(minutes); // 6단계: 시험시간은 직접 입력하고, 답안 분량은 시간과 따로 정한다(요구 26.3·26.4)
+      refreshExamPagesHint();
     }
+
+    // ===== 6단계: 응시 범위·방식·시험시간·권장 분량 (작업 6.14, 요구 13·14.16·26) =====
+
+    /** 지금 고른 응시 범위: 'question' | 'round' | 'part:<partId>'. 범위 선택이 없으면(직접 입력 문제 등) 'question'. */
+    function examScopeChoice() {
+      const box = document.getElementById('exam-scope-box');
+      const sel = document.getElementById('exam-scope-select');
+      return box && sel && !box.classList.contains('hidden') && sel.value ? sel.value : 'question';
+    }
+
+    function examSelectedQuestion() {
+      const el = document.getElementById('exam-question-select');
+      const id = el ? el.value : '';
+      return id ? db.questions.find(x => String(x.id) === String(id)) || null : null;
+    }
+
+    /** 범위의 사실: 확인된 배점 합계(모두 확인됐을 때만), 원본 시험시간, 예상 서버 요청 수(법학 문항당 3건·비법학 2건, 요구 14.16) */
+    function examScopeFacts(q, choice) {
+      const none = { confirmedPoints: null, durationMin: null, requests: null, items: 0, unconfirmed: 0 };
+      if (!q || !q.sourceMaterialId) return none;
+      const perItem = (x) => (isNonLawSubject(x.subject) ? 2 : 3);
+      const confirmed = (x) => (x.originalMaxScoreConfirmed === true && typeof x.originalMaxScore === 'number' && x.originalMaxScore > 0 ? x.originalMaxScore : null);
+      if (choice === 'round') {
+        const list = examRoundQuestions(q);
+        const pts = list.map(confirmed);
+        const round = examRoundForQuestion(q);
+        return {
+          confirmedPoints: pts.length && pts.every(p => p != null) ? pts.reduce((a, b) => a + b, 0) : null,
+          durationMin: round && Number(round.durationMin) > 0 ? Number(round.durationMin) : null,
+          requests: list.reduce((n, x) => n + perItem(x), 0), items: list.length, unconfirmed: pts.filter(p => p == null).length,
+        };
+      }
+      if (choice.indexOf('part:') === 0) {
+        const part = ((q.structure && q.structure.parts) || []).find(p => p && 'part:' + p.partId === choice);
+        // 물음 배점은 확인 절차가 없어 항상 미확인이다(5단계 resolveScope). 시간·분량·종합 점수에 쓰지 않는다.
+        return { confirmedPoints: null, durationMin: null, requests: perItem(q), items: 1, unconfirmed: 1, dependsOn: part && part.dependsOn ? part.dependsOn : null };
+      }
+      const c = confirmed(q);
+      return { confirmedPoints: c, durationMin: null, requests: perItem(q), items: 1, unconfirmed: c == null ? 1 : 0 };
+    }
+
+    const EXAM_MODE_LABELS = {
+      regular: '정규 응시: 회차 공통 타이머(닫아 둔 동안에도 시간이 흐르고 일시정지 없음)',
+      practice: '연습: 시간 제한 + 일시정지 가능',
+      untimed: '연습: 시간 제한 없음(경과 시간만 기록, 자동 제출 없음)',
+    };
+
+    /** 범위를 바꾸면 응시 방식 선택지, 기본 시험시간(원본 시간 → 확인된 배점 × 1분), 안내 문구를 다시 맞춘다. */
+    function onExamScopeChange() {
+      const ES = window.CPLAExamSession;
+      const q = examSelectedQuestion();
+      const choice = examScopeChoice();
+      const facts = examScopeFacts(q, choice);
+      const modeEl = document.getElementById('exam-mode');
+      if (modeEl) {
+        const want = choice === 'round' ? ['regular'] : ['practice', 'untimed'];
+        if (modeEl.dataset.modes !== want.join(',')) {
+          const prev = modeEl.value;
+          modeEl.innerHTML = want.map(m => `<option value="${m}">${escapeHtml(EXAM_MODE_LABELS[m])}</option>`).join('');
+          modeEl.value = want.includes(prev) ? prev : want[0];
+          modeEl.dataset.modes = want.join(',');
+        }
+      }
+      const minutes = ES && ES.defaultMinutes ? ES.defaultMinutes(facts) : null;
+      const timeEl = document.getElementById('exam-time');
+      if (minutes && timeEl) timeEl.value = String(minutes);
+      const note = document.getElementById('exam-scope-note');
+      if (note) {
+        const lines = [];
+        if (choice === 'round') lines.push(`정규 응시: 회차의 ${facts.items}문항을 한 시험으로 풉니다. 문항 탭으로 오가고, 제출하면 문항마다 하나씩 순서대로 채점합니다. 예상 서버 요청 약 ${facts.requests}건(법학 문항당 3건, 비법학 2건, 미작성 문항은 요청하지 않음).`);
+        else if (choice.indexOf('part:') === 0) lines.push('집중 연습: 이 물음과 필요한 공통 지문·추가 사실관계만 풉니다. 기록은 정규 응시 통계와 따로 셉니다.' + (facts.dependsOn ? ' ⚠ 이 물음은 선행 물음의 결론을 전제로 합니다. 혼자 풀기 어려우면 문항 전체로 응시해 주세요.' : ''));
+        else if (q && q.sourceMaterialId) lines.push(`문항별 연습: 이 문항의 모든 물음을 함께 풉니다. 기록은 정규 응시 통계와 따로 셉니다. 예상 서버 요청 ${facts.requests}건.`);
+        if (q && q.sourceMaterialId && facts.unconfirmed) lines.push('원본 배점이 확인되지 않은 문항이 있어 기본 시험시간·권장 분량·종합 참고 점수에 배점을 쓰지 않습니다.');
+        note.textContent = lines.join(' ');
+      }
+      refreshExamPagesHint();
+    }
+    window.onExamScopeChange = onExamScopeChange;
+
+    /** 권장 답안 분량은 확인된 배점으로만 정하고 시험시간과 무관하다(요구 26.3). 답안지는 최대 장 수까지 쓸 수 있다(요구 26.5). */
+    function refreshExamPagesHint() {
+      const ES = window.CPLAExamSession;
+      const el = document.getElementById('exam-pages');
+      const choice = examScopeChoice();
+      if (el && ES && ES.recommendedPages) {
+        const pages = ES.recommendedPages(examScopeFacts(examSelectedQuestion(), choice).confirmedPoints);
+        el.textContent = (pages ? `권장 ${pages}쪽${choice === 'round' ? '(회차 합계)' : ''}` : '권장 분량 미정(배점 미확인)') + ` · 문항당 최대 ${ES.SHEET_MAX_PAGES}쪽, 채점 답안 16,000자까지`;
+      }
+      const modeEl = document.getElementById('exam-mode');
+      const timeEl = document.getElementById('exam-time');
+      if (modeEl && timeEl) timeEl.disabled = modeEl.value === 'untimed';
+    }
+    window.refreshExamPagesHint = refreshExamPagesHint;
+
+    // 동일 조건 다시 풀기로 불러온 기록의 응시 분류. 문제가 그대로일 때만 새 기록에 잇는다(요구 18.8·18.11).
+    let examRetryAttempt = null;
+    function examRetryAttemptFor(qText) {
+      const r = examRetryAttempt;
+      if (!r || !r.attempt || !r.attempt.kind || String(qText || '').trim() !== r.question) return null;
+      const out = JSON.parse(JSON.stringify(r.attempt));
+      ['groupId', 'itemId', 'groupItems', 'status'].forEach(k => { delete out[k]; });
+      out.kind = r.attempt.kind === 'part' ? 'part' : 'question'; // 회차 묶음의 한 문항만 다시 풀면 문항별 연습이다
+      out.retryOf = r.recordId;
+      return out;
+    }
+
+    /** 최신 자료로 다시 풀기(요구 18.9): 기록의 응시 스냅샷이 아니라 지금 학습자료실 자료로 같은 범위를 준비한다. 동일 조건 다시 풀기(retryExam)와 다른 동작이다. */
+    function retryExamLatest(id) {
+      const record = findExamRecord(id);
+      const a = record && record.attempt;
+      const q = a && a.scope ? db.questions.find(x => String(x.id) === String(a.scope.questionId)) : null;
+      if (!q) { showMsg('원본 문항을 찾지 못해 최신 자료로 다시 풀 수 없습니다. [재도전](동일 조건 다시 풀기)을 이용해 주세요.'); return; }
+      if (examSession) { showMsg('진행 중인 시험이 있어 새로 준비하지 않았습니다. 시험 화면에서 이어서 풀어 주세요.'); return; }
+      examRetryAttempt = null;
+      navigate('exam');
+      ensureExamSubjectOption(String(q.subject || '').trim());
+      updateExamQList();
+      document.getElementById('exam-question-select').value = String(q.id);
+      previewQuestion();
+      const want = a.kind === 'regular' ? 'round' : a.kind === 'part' && a.scope.partId ? 'part:' + a.scope.partId : 'question';
+      const scopeSel = document.getElementById('exam-scope-select');
+      const found = !!(scopeSel && Array.from(scopeSel.options).some(o => o.value === want));
+      if (found) { scopeSel.value = want; onExamScopeChange(); }
+      document.getElementById('exam-room').style.display = 'none';
+      document.getElementById('exam-setup').style.display = 'block';
+      showMsg(found || want === 'question'
+        ? '지금 학습자료실 자료로 준비했습니다. 범위·시간을 확인하고 시작하세요.'
+        : '그때의 응시 범위(회차 전체 또는 물음)를 지금 자료에서 찾지 못해 문항 전체로 준비했습니다.');
+    }
+    window.retryExamLatest = retryExamLatest;
 
     function retryExam(id) {
       const record = findExamRecord(id);
       if(!record) return;
       // 동일 조건 다시 풀기는 기록에 남은 응시 당시의 문제·채점 기준·시간을 쓴다. 다른 기기 기록이면 그 기록 문서를 먼저 읽는다.
       if (record.summaryOnly) { withExamRecord(id, (r) => retryExam(r.id)); return; }
+      examRetryAttempt = record.attempt && typeof record.attempt === 'object' ? { recordId: record.id, question: String(record.question || '').trim(), attempt: record.attempt } : null;
 
       // ① 과목 복원 (목록에 없는 과목이면 옵션을 추가)
       ensureExamSubjectOption(String(record.subject || '').trim());
@@ -1548,7 +1689,9 @@
       const ctxSub = document.getElementById('chart-subjects');
       if(ctxSub) {
         const subCounts = {};
-        examHistory().forEach(h => { subCounts[h.subject] = (subCounts[h.subject] || 0) + 1; });
+        // 6단계(요구 18.3·18.4): 정규 통계만 센다(회차 묶음 1회, 연습 제외, 분류 없는 기존 기록은 1건씩).
+        const regularEntries = window.CPLAStudyCore && window.CPLAStudyCore.regularStats ? window.CPLAStudyCore.regularStats(examHistory()).entries : null;
+        (regularEntries || examHistory()).forEach(h => { subCounts[h.subject] = (subCounts[h.subject] || 0) + 1; });
         const subLabels = Object.keys(subCounts);
         const subData = Object.values(subCounts);
         
@@ -1562,9 +1705,11 @@
 
       const ctxScore = document.getElementById('chart-scores');
       if(ctxScore) {
-        const sortedHistory = [...examHistory()].sort((a,b) => a.id - b.id);
-        const scoreLabels = sortedHistory.map((h, i) => `${i+1}회차`);
-        const scoreData = sortedHistory.map(h => {
+        const scoreEntries = window.CPLAStudyCore && window.CPLAStudyCore.regularStats ? window.CPLAStudyCore.regularStats(examHistory()).entries : [...examHistory()].sort((a,b) => a.id - b.id);
+        const scoreLabels = scoreEntries.map((h, i) => `${i+1}회차`);
+        const scoreData = scoreEntries.map(h => {
+          // 점수가 없거나 종합 참고 점수를 계산하지 않은 회차는 0점으로 그리지 않고 비운다.
+          if (h.score == null || h.score === '') return null;
           const n = Number(h.score);
           return Number.isFinite(n) ? n : null;
         });
@@ -2807,6 +2952,37 @@
       if (id) { const q = db.questions.find(x => String(x.id) === String(id)); if (q) document.getElementById('exam-direct-q').value = q.question; } 
       else { document.getElementById('exam-direct-q').value = ''; }
       renderExamLibraryMaterials(id);
+      renderExamScopeOptions(id);
+    }
+
+    /** 같은 자료·회차의 등록 문항(문항 번호 순). 회차 id는 자료마다 겹치므로 자료 id까지 같아야 한다. */
+    function examRoundQuestions(q) {
+      if (!q || !q.sourceMaterialId) return [];
+      return db.questions.filter(x => x && x.sourceMaterialId === q.sourceMaterialId && x.sourceRoundId === q.sourceRoundId)
+        .sort((a, b) => (Number(a.sourceQuestionNo) || 0) - (Number(b.sourceQuestionNo) || 0));
+    }
+
+    /** 6단계(작업 6.14, 요구 13.5): 학습자료실 문항이면 응시 범위(문항 전체·회차 전체·실제 물음 하나)를 고른다. 직접 입력 문제는 기존과 같다. */
+    function renderExamScopeOptions(questionId) {
+      const box = document.getElementById('exam-scope-box');
+      const sel = document.getElementById('exam-scope-select');
+      if (!box || !sel) return;
+      const q = questionId ? db.questions.find(x => String(x.id) === String(questionId)) : null;
+      const S = window.CPLAStudyStructure;
+      if (!q || !q.sourceMaterialId) { sel.innerHTML = ''; box.classList.add('hidden'); onExamScopeChange(); return; }
+      const opts = [{ value: 'question', label: `제${q.sourceQuestionNo || 1}문 전체 — 문항별 연습` }];
+      const siblings = examRoundQuestions(q);
+      if (siblings.length >= 2) opts.push({ value: 'round', label: `회차 전체 ${siblings.length}문항 — 정규 응시` });
+      const st = q.structure;
+      if (S && S.isConfirmed && S.isConfirmed(st) && !st.single) {
+        (st.parts || []).forEach(p => { if (p && p.partId) opts.push({ value: 'part:' + p.partId, label: `${p.label || p.partId} — 집중 연습` }); });
+      }
+      const prev = sel.dataset.forQuestion === String(q.id) ? sel.value : 'question';
+      sel.innerHTML = opts.map(o => `<option value="${escapeHtml(o.value)}">${escapeHtml(o.label)}</option>`).join('');
+      sel.value = opts.some(o => o.value === prev) ? prev : 'question';
+      sel.dataset.forQuestion = String(q.id);
+      box.classList.toggle('hidden', opts.length < 2);
+      onExamScopeChange();
     }
 
     function toggleExamManager() {
@@ -2934,6 +3110,90 @@
       }
     }
 
+    /**
+     * 기록에 남길 응시 스냅샷 메타(요구 18.1·18.7·18.11): 응시 종류, 범위 식별자, 적용 자료, 자료 지문, 원본 배점(확인 여부와 함께).
+     * 문제·채점 기준 원문은 기록 본문(question·rubric)에 이미 시작 시점 값으로 있다. scopeItem: composeForScope의 항목(없으면 문항 전체).
+     */
+    function examAttemptMeta(kind, q, scopeItem, compose) {
+      const partId = scopeItem && scopeItem.partId ? scopeItem.partId : null;
+      const max = scopeItem ? scopeItem.originalMaxScore : q.originalMaxScore;
+      const confirmed = scopeItem ? scopeItem.maxScoreConfirmed === true : q.originalMaxScoreConfirmed === true;
+      return {
+        v: 1, kind,
+        scope: { materialId: q.sourceMaterialId || null, roundId: q.sourceRoundId || null, questionId: q.id, partId },
+        roundLabel: q.roundLabel || '',
+        scopeLabel: `제${q.sourceQuestionNo || 1}문` + (partId ? ' ' + ((scopeItem && scopeItem.label) || partId) : ''),
+        originalMaxScore: typeof max === 'number' ? max : null,
+        maxScoreConfirmed: confirmed && typeof max === 'number',
+        materialRev: examSourceFingerprint(q),
+        applied: compose && Array.isArray(compose.applied) ? compose.applied.slice() : [],
+      };
+    }
+
+    /**
+     * 6단계(작업 6.14, 요구 13·14.1·15.1·15.2): 회차 전체(정규 응시) 또는 물음 하나(집중 연습)를 시작한다.
+     * 문제·채점 자료는 어댑터의 범위 구성(composeForScope)이 만들고, 시작 시점 값을 세션 항목에 보존한다. 하나라도 막히면 시작하지 않는다.
+     */
+    function startScopedExam(selQ, choice, mode, time) {
+      const ADP = window.CPLAStudyAdapter;
+      if (!ADP || !ADP.composeForScope || !window.CPLAStudyStructure) { showMsg('응시 범위 모듈을 불러오지 못해 시작하지 않았습니다. 새로고침한 뒤 다시 시도해 주세요.'); return; }
+      const isRound = choice === 'round';
+      const targets = isRound
+        ? examRoundQuestions(selQ).map(q => ({ q, scope: { questionId: q.id } }))
+        : [{ q: selQ, scope: { questionId: selQ.id, partId: choice.slice(5) } }];
+      const notes = [];
+      const rMode = document.querySelector('input[name="rubric-mode"]:checked');
+      const extra = (rMode && rMode.value === 'text' ? document.getElementById('exam-rubric-text').value : examState.uploadedRubricText || '').trim();
+      if (extra) notes.push('회차·물음 응시에는 직접 붙인 채점평·채점 기준을 쓰지 않습니다(다른 문항 기준이 섞이지 않게). 학습자료실 자료만 적용합니다.');
+      const build = (confirmCommon) => targets.map(t => ({ t, r: ADP.composeForScope(db, t.scope, examMaterialSelection(t.q), confirmCommon ? { confirmCommon: true } : {}) }));
+      let built = build(false);
+      if (built.some(b => b.r.needsConfirm)) {
+        // [취소]는 시험을 시작하지 않는다. 세션·타이머를 만들기 전이라 아무 상태도 바뀌지 않는다.
+        const msg = ADP.commonConfirmMessage(examRoundForQuestion(selQ)) + (isRound ? '\n\n회차 전체 응시에서는 소속을 정하지 않은 공통 지문을 이 회차의 해당 문항에 함께 붙입니다.' : '');
+        if (!window.confirm(msg)) { showMsg('공통 지문 확인이 취소되어 시험을 시작하지 않았습니다.'); return; }
+        built = build(true);
+      }
+      const noOf = (q) => '제' + (q.sourceQuestionNo || '?') + '문';
+      const blocked = built.filter(b => b.r.blocked || !b.r.items.length);
+      if (blocked.length) { showMsg(blocked.map(b => noOf(b.t.q) + ': ' + (b.r.messages.join(' ') || '응시 범위를 확인하지 못했습니다.')).join(' ')); return; }
+      const ES = EXAM_SESSION;
+      const items = built.map(b => {
+        const it = b.r.items[0];
+        const q = b.t.q;
+        b.r.messages.forEach(m => notes.push(noOf(q) + ': ' + m));
+        (b.r.warnings || []).forEach(w => notes.push(noOf(q) + ': ' + w.message));
+        const missing = ADP.missingMaterials ? ADP.missingMaterials(q, examRoundForQuestion(q)) : [];
+        if (missing.length) notes.push(noOf(q) + ': 등록 때 있던 ' + missing.map(m => m.label).join('·') + '을(를) 찾을 수 없어 빼고 채점합니다.');
+        const rp = ES.annotateDecision(it.questionText);
+        if (!rp.run) notes.push(noOf(q) + ': ' + rp.reason);
+        return {
+          itemId: it.kind === 'part' ? 'p:' + q.id + ':' + it.partId : 'q:' + q.id,
+          label: noOf(q) + (it.kind === 'part' ? ' ' + (it.label || it.partId) : ''),
+          subject: q.subject, question: it.questionText, rubric: it.rubricText, time: mode === 'untimed' ? 0 : time,
+          scope: { sourceMaterialId: String(q.sourceMaterialId || '') || null, sourceRoundId: String(q.sourceRoundId || '') || null, sourceQuestionId: String(q.id) },
+          materialHash: examSourceFingerprint(q), answers: {}, currPage: 1, totalPage: ES.SHEET_MAX_PAGES,
+          attempt: examAttemptMeta(isRound ? 'regular' : 'part', q, it, it.meta && it.meta.rubric),
+        };
+      });
+      const first = items[0];
+      if (examState.timer) clearInterval(examState.timer);
+      examState = {
+        subject: first.subject, question: first.question, rubric: first.rubric, time: first.time, seconds: mode === 'untimed' ? 0 : time * 60,
+        totalPage: first.totalPage, currPage: 1, answers: {}, timer: null, uploadedRubricText: examState.uploadedRubricText, isSubmitting: false,
+        sourceMaterialId: first.scope.sourceMaterialId, sourceRoundId: first.scope.sourceRoundId, sourceQuestionId: first.scope.sourceQuestionId,
+        mode, attempt: first.attempt,
+      };
+      examRoundView = null;
+      openExamSession({
+        totalSeconds: examState.seconds, mode, attemptKind: isRound ? 'regular' : 'part',
+        groupId: isRound ? 'g' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7) : undefined,
+        items,
+      });
+      renderRoundPanel();
+      enterExamRoom(false);
+      if (notes.length) showMsg(notes.join(' '));
+    }
+
     function startExam() {
       // 보존된 임시 답안을 새 시험이 덮어쓰지 않게 한다(27.10). 복구 확인이 끝나고 처리(이어 풀기·삭제)된 뒤에만 시작한다.
       if (!examRecoveryChecked) { showMsg('임시 답안을 확인하는 중입니다. 잠시 후 다시 시작해 주세요.'); return; }
@@ -2941,6 +3201,8 @@
       // 새로고침 뒤 복구한 저장 못한 결과가 남아 있으면 새 시험이 그 세션을 덮지 않게 한다(27.10).
       if (pendingExamSave && pendingExamSave.recovered) { showMsg('저장하지 못한 채점 결과가 있습니다. 먼저 다시 저장하거나 내보내 주세요.'); renderExamPendingPanel(); return; }
       if (examSession) {
+        // 제출한 회차 응시는 답안 화면이 아니라 채점 상태로 돌아간다(완료 문항을 다시 채점하지 않게).
+        if (examSession.grading) { showMsg('채점이 끝나지 않은 회차 응시가 있습니다. 아래 회차 결과에서 이어서 채점하거나 마쳐 주세요.'); renderRoundPanel(); return; }
         showMsg('작성 중인 시험이 있어 시험 화면으로 돌아갑니다.');
         document.getElementById('exam-setup').style.display = 'none'; document.getElementById('exam-room').style.display = 'block';
         return;
@@ -2953,6 +3215,13 @@
       let baseRubric = '';
       const selQ = id ? db.questions.find(x => String(x.id) === String(id)) : null;
       if (selQ && !selQ.sourceMaterialId) baseRubric = selQ.rubric;
+
+      // 6단계(작업 6.14, 요구 13.5·26.4·26.7·26.10·26.11): 응시 범위와 방식. 정규 응시는 회차 전체만이고, 그 밖은 연습(일시정지)·시간 제한 없음이다.
+      const scopeChoice = selQ && selQ.sourceMaterialId ? examScopeChoice() : 'question';
+      const modeEl = document.getElementById('exam-mode');
+      const mode = scopeChoice === 'round' ? 'regular' : (modeEl && modeEl.value === 'untimed' ? 'untimed' : 'practice');
+      if (mode !== 'untimed' && !(Number.isInteger(time) && time >= 1 && time <= 600)) { showMsg('시험 시간을 1~600분 사이의 정수(분)로 입력해 주세요.'); return; }
+      if (scopeChoice !== 'question') { startScopedExam(selQ, scopeChoice, mode, time); return; }
 
       let finalRubricInput = '';
       const rMode = document.querySelector('input[name="rubric-mode"]:checked').value;
@@ -3027,7 +3296,8 @@
       if (redpenPlan && !redpenPlan.run) startNotes.push(redpenPlan.reason);
 
       if (examState.timer) clearInterval(examState.timer);
-      examState = { subject: sub, question: finalQuestion, rubric: combinedRubric, time: time, seconds: time * 60, totalPage: Math.floor(time / 5), currPage: 1, answers: {}, timer: null, uploadedRubricText: examState.uploadedRubricText, isSubmitting: false, sourceMaterialId: selQ && selQ.sourceMaterialId ? selQ.sourceMaterialId : null, sourceRoundId: selQ && selQ.sourceRoundId ? selQ.sourceRoundId : null, sourceQuestionId: id || null };
+      // 답안지 장 수는 시험시간과 따로 정한다(요구 26.3·26.5). 학습자료실 문항은 문항별 연습으로 분류하고, 직접 입력 문제는 기존 기록처럼 분류하지 않는다(요구 18.1·18.2).
+      examState = { subject: sub, question: finalQuestion, rubric: combinedRubric, time: mode === 'untimed' ? 0 : time, seconds: mode === 'untimed' ? 0 : time * 60, totalPage: EXAM_SESSION.SHEET_MAX_PAGES, currPage: 1, answers: {}, timer: null, uploadedRubricText: examState.uploadedRubricText, isSubmitting: false, sourceMaterialId: selQ && selQ.sourceMaterialId ? selQ.sourceMaterialId : null, sourceRoundId: selQ && selQ.sourceRoundId ? selQ.sourceRoundId : null, sourceQuestionId: id || null, mode, attempt: selQ && selQ.sourceMaterialId ? examAttemptMeta('question', selQ, null, libraryCompose) : examRetryAttemptFor(qText) };
 
       beginExamSession(selQ);
       enterExamRoom(false);
@@ -3044,23 +3314,104 @@
       document.getElementById('exam-setup').style.display = 'none'; document.getElementById('exam-room').style.display = 'block';
       document.getElementById('page-exam').classList.add('exam-running');
 
+      renderExamItemTabs();
       renderAnswerSheet();
       // 시험 시작 시 지문 패널은 기본으로 펼친 상태에서 시작한다.
       try { toggleExamPassage(true); } catch (e) {}
       updateTimerDisplay();
       syncExamFullscreenButton();
-      if (expired) { showMsg('시험 시간이 이미 지났습니다. 작성한 답안은 그대로이며, 확인한 뒤 직접 제출해 주세요.'); return; }
-      examState.timer = setInterval(() => {
-        examState.seconds--; updateTimerDisplay();
-        if (examState.seconds <= 0) { clearInterval(examState.timer); showMsg("⏰ 시간이 종료되었습니다! 자동 제출합니다."); performSubmitExam(); }
-      }, 1000);
+      syncExamPauseButton();
+      if (expired) {
+        // 정규 응시(회차 전체)는 시간이 끝나면 편집을 잠그고 답안을 보존한다(요구 26.9). 한 문항 응시는 기존처럼 확인 뒤 직접 제출한다.
+        if (examSession && examSession.items.length > 1) examState.locked = true;
+        applyExamLock();
+        showMsg('시험 시간이 이미 지났습니다. 작성한 답안은 그대로이며, 확인한 뒤 직접 제출해 주세요.');
+        return;
+      }
+      examState.timer = setInterval(examTimerTick, 1000);
+    }
+
+    /** 1초마다 남은 시간을 세션의 종료 예정 시각(연습은 멈춘 값)으로 다시 계산한다(요구 26.7·26.8, Property 22). 시간 제한 없음은 경과 시간을 보인다. */
+    function examTimerTick() {
+      const s = examSession;
+      const mode = s ? EXAM_SESSION.modeOf(s) : 'regular';
+      if (s && mode === 'untimed') { examState.seconds = EXAM_SESSION.elapsedSeconds(s, Date.now()); updateTimerDisplay(); return; }
+      examState.seconds = s ? EXAM_SESSION.remainingSeconds(s, Date.now()) : examState.seconds - 1;
+      updateTimerDisplay();
+      if ((s && s.timer && s.timer.paused) || examState.seconds > 0) return;
+      clearInterval(examState.timer);
+      if (s && s.items.length > 1) {
+        examState.locked = true;
+        applyExamLock();
+        saveExamSessionNow();
+        showMsg('⏰ 시간이 종료되었습니다. 작성한 답안은 그대로 보존했고 더 고칠 수 없습니다. 확인한 뒤 제출해 주세요.');
+        return;
+      }
+      showMsg("⏰ 시간이 종료되었습니다! 자동 제출합니다."); performSubmitExam();
     }
 
     function updateTimerDisplay() {
-      const m = Math.floor(examState.seconds / 60).toString().padStart(2, '0'); const s = (examState.seconds % 60).toString().padStart(2, '0');
+      const sec = Math.max(0, Math.floor(Number(examState.seconds) || 0));
+      const m = Math.floor(sec / 60).toString().padStart(2, '0'); const s = (sec % 60).toString().padStart(2, '0');
       const el = document.getElementById('timer'); el.textContent = `${m}:${s}`;
-      if (examState.seconds < 300) el.classList.add('text-rose-500'); else el.classList.remove('text-rose-500');
+      if (sec < 300 && examState.mode !== 'untimed') el.classList.add('text-rose-500'); else el.classList.remove('text-rose-500');
     }
+
+    /** 답안을 고칠 수 없는 상태: 정규 응시 시간 종료, 연습 일시정지, 회차 채점 시작 뒤(요구 26.9) */
+    function examEditingLocked() {
+      return !!(examState.locked || (examSession && (examSession.grading || (examSession.timer && examSession.timer.paused))));
+    }
+
+    function applyExamLock() {
+      const locked = examEditingLocked();
+      document.querySelectorAll('#answer-lines .row-input').forEach(el => { el.readOnly = locked; });
+      const sheet = document.getElementById('answer-sheet');
+      if (sheet) sheet.classList.toggle('opacity-60', locked);
+    }
+
+    function syncExamPauseButton() {
+      const btn = document.getElementById('exam-pause-btn');
+      if (!btn) return;
+      const pausable = !!examSession && EXAM_SESSION.modeOf(examSession) !== 'regular' && !examSession.grading;
+      btn.classList.toggle('hidden', !pausable);
+      btn.textContent = examSession && examSession.timer && examSession.timer.paused ? '▶ 재개' : '⏸ 일시정지';
+    }
+
+    /** 회차 전체 응시의 문항 탭(요구 14.1·14.2). 문항마다 답안을 따로 둔다. 한 문항 응시에서는 숨긴다. */
+    function renderExamItemTabs() {
+      const box = document.getElementById('exam-item-tabs');
+      if (!box) return;
+      const s = examSession;
+      if (!s || s.items.length < 2) { box.classList.add('hidden'); box.innerHTML = ''; return; }
+      box.innerHTML = s.items.map((it, i) => {
+        const on = i === s.activeIndex;
+        const chars = Object.values(on ? examState.answers : it.answers).join('').length;
+        return `<button type="button" role="tab" aria-selected="${on}" onclick="switchExamItem(${i})" class="px-3 py-1.5 rounded-lg border text-[11px] md:text-xs font-extrabold ${on ? 'bg-slate-900 text-white border-slate-900' : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'}">${escapeHtml(it.label || '문항 ' + (i + 1))} <span class="font-bold ${on ? 'text-slate-300' : 'text-slate-400'}">${chars.toLocaleString()}자</span></button>`;
+      }).join('');
+      box.classList.remove('hidden');
+    }
+
+    /** 다른 문항으로 옮긴다. 지금 답안을 먼저 세션에 넣고 바로 저장한다(요구 27.2). 타이머는 회차 공통 하나다(요구 26.7). */
+    function switchExamItem(i) {
+      const s = examSession;
+      if (!s || !s.items[i] || i === s.activeIndex) return;
+      flushExamActiveItem();
+      s.activeIndex = i;
+      const it = s.items[i];
+      Object.assign(examState, {
+        subject: it.subject, question: it.question, rubric: it.rubric, time: it.time,
+        totalPage: it.totalPage, currPage: Math.min(it.currPage, it.totalPage), answers: { ...it.answers },
+        sourceMaterialId: it.scope.sourceMaterialId, sourceRoundId: it.scope.sourceRoundId, sourceQuestionId: it.scope.sourceQuestionId,
+        attempt: it.attempt || null,
+      });
+      document.getElementById('room-subject').textContent = examState.subject;
+      document.getElementById('room-q-full').textContent = examState.question;
+      document.getElementById('room-total-page').textContent = examState.totalPage;
+      renderExamItemTabs();
+      renderAnswerSheet();
+      saveExamSessionNow();
+    }
+    window.switchExamItem = switchExamItem;
 
     const ANSWER_FONT_PX = 15;
     function measureAnswerCharWidth(fontPx) {
@@ -3119,6 +3470,7 @@
     }
 
     function distributePaste(input, idx, text) {
+      if (examEditingLocked()) return; // 잠긴 답안지(시간 종료·일시정지·채점 중)에는 붙여넣기·기호 삽입도 하지 않는다
       const inputs = Array.from(document.querySelectorAll('#answer-lines .row-input'));
       const startPos = input.selectionStart;
       const head = input.value.slice(0, startPos) + text + input.value.slice(input.selectionEnd);
@@ -3260,7 +3612,7 @@
         const wrapDiv = document.createElement('div'); wrapDiv.className = 'row-input-wrapper';
         const input = document.createElement('input');
         input.type = 'text'; input.className = 'row-input'; input.dataset.key = key; input.value = savedVal;
-        input.autocomplete = 'off'; input.spellcheck = false; input.maxLength = MAX_CHARS_PER_LINE;
+        input.autocomplete = 'off'; input.spellcheck = false; input.maxLength = MAX_CHARS_PER_LINE; input.readOnly = examEditingLocked();
         const indicator = document.createElement('span'); indicator.className = 'char-indicator';
         indicator.textContent = `${savedVal.length}/${MAX_CHARS_PER_LINE}`;
         if (savedVal.length >= MAX_CHARS_PER_LINE) indicator.classList.add('full');
@@ -3272,6 +3624,7 @@
       const totalBottom = document.getElementById('room-total-page-bottom'); if (totalBottom) totalBottom.textContent = examState.totalPage;
       refreshAnswerTotal();
       fitAnswerRowFonts(container);
+      applyExamLock();
 
       const inputs = container.querySelectorAll('.row-input');
       inputs.forEach((input, idx) => {
@@ -3418,24 +3771,23 @@
         return;
       }
       const seq = ++examSaveSeq;
-      const item = examSession.items[0];
-      // 채점이 끝난 뒤에는 답안이 확정돼 있다. 화면 상태(복구 직후엔 비어 있음)로 덮어쓰지 않는다.
-      if (!examSession.pendingResult) {
-        item.answers = { ...examState.answers };
-        item.currPage = examState.currPage;
-      }
+      flushExamActiveItem();
+      if (examSession.items.length > 1) renderExamItemTabs();
       const uid = examSession.uid;
       const savedAt = Date.now();
       let raw;
       try { raw = EXAM_SESSION.serializeSession(examSession, savedAt); } catch (e) {
         setExamSaveStatus('failed', String(e && e.message || e));
         notePendingPersist({ ok: false, errors: [e] });
+        noteRoundPersist({ ok: false });
         return;
       }
       setExamSaveStatus('saving');
-      const res = await writeExamSessionLayers(uid, raw, savedAt, !!examSession.pendingResult);
+      // 채점 결과가 든 쓰기(보존 결과·회차 채점 상태)는 쓴 값을 다시 읽어 확인한다.
+      const res = await writeExamSessionLayers(uid, raw, savedAt, !!(examSession.pendingResult || examSession.grading));
       if (seq !== examSaveSeq || !examSession) return;
       notePendingPersist(res);
+      noteRoundPersist(res);
       if (res.ok) {
         if (res.layer === 'indexedDB') examSessionIdbMayExist = true;
         const t = new Date(savedAt);
@@ -3462,17 +3814,67 @@
     }
 
     // 화면이 숨겨지거나 페이지를 떠날 때: localStorage 쓰기는 동기라 이 시점에도 끝난다.
-    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') saveExamSessionNow(); });
-    window.addEventListener('pagehide', () => { saveExamSessionNow(); });
+    // 연습 응시는 화면을 떠날 때 일시정지 상태로 저장하고(요구 26.12), 같은 화면으로 돌아오면 다시 흐른다. 정규 응시는 멈추지 않는다(요구 26.7).
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') { pauseExamForLeave(); saveExamSessionNow(); } else resumeExamAfterLeave();
+    });
+    window.addEventListener('pagehide', () => { pauseExamForLeave(); saveExamSessionNow(); });
+
+    let examAutoPaused = false; // 화면을 떠나 자동으로 멈췄는지(사용자가 누른 일시정지는 돌아와도 그대로 둔다)
+
+    /** 지금 보이는 문항의 답안·쪽을 세션 항목에 넣는다. 채점 결과가 있거나 회차 채점을 시작한 뒤에는 답안이 확정돼 있어 덮지 않는다. */
+    function flushExamActiveItem() {
+      const s = examSession;
+      if (!s || s.pendingResult || s.grading) return;
+      const item = s.items[s.activeIndex] || s.items[0];
+      if (!item) return;
+      item.answers = { ...examState.answers };
+      item.currPage = examState.currPage;
+    }
+
+    function pauseExamForLeave() {
+      const s = examSession;
+      if (!s || s.grading || s.pendingResult || EXAM_SESSION.modeOf(s) === 'regular' || (s.timer && s.timer.paused)) return;
+      flushExamActiveItem();
+      s.timer = EXAM_SESSION.pauseTimer(s, Date.now());
+      examAutoPaused = true;
+      applyExamLock();
+      syncExamPauseButton();
+    }
+
+    function resumeExamAfterLeave() {
+      if (!examAutoPaused) return;
+      examAutoPaused = false;
+      const s = examSession;
+      if (!s || s.grading || !s.timer || !s.timer.paused) return;
+      s.timer = EXAM_SESSION.resumeTimer(s, Date.now());
+      applyExamLock();
+      syncExamPauseButton();
+      saveExamSessionNow();
+    }
+
+    /** 연습 응시의 일시정지·재개(요구 26.10). 멈춘 동안은 답안을 고칠 수 없다(시간 밖 작성 방지). */
+    function toggleExamPause() {
+      const s = examSession;
+      if (!s || s.grading || s.pendingResult || EXAM_SESSION.modeOf(s) === 'regular') return;
+      flushExamActiveItem();
+      examAutoPaused = false;
+      const now = Date.now();
+      s.timer = s.timer && s.timer.paused ? EXAM_SESSION.resumeTimer(s, now) : EXAM_SESSION.pauseTimer(s, now);
+      examState.seconds = EXAM_SESSION.modeOf(s) === 'untimed' ? EXAM_SESSION.elapsedSeconds(s, now) : EXAM_SESSION.remainingSeconds(s, now);
+      updateTimerDisplay();
+      applyExamLock();
+      syncExamPauseButton();
+      saveExamSessionNow();
+    }
+    window.toggleExamPause = toggleExamPause;
 
     /** 시험 시작 시점의 문제·채점 자료·자료 지문·시험 시간을 세션으로 보존하고 자동 저장을 시작한다. */
     function beginExamSession(selQ) {
-      stopExamSessionAutosave();
-      const authKnown = examAuthChecked();
-      examSession = EXAM_SESSION.createSession({
-        uid: authKnown ? examCurrentUid() : null,
-        startedAt: Date.now(),
+      openExamSession({
         totalSeconds: examState.seconds,
+        mode: examState.mode,
+        attemptKind: examState.attempt ? examState.attempt.kind : undefined,
         items: [{
           subject: examState.subject,
           question: examState.question,
@@ -3483,10 +3885,19 @@
           answers: {},
           currPage: 1,
           totalPage: examState.totalPage,
+          attempt: examState.attempt || undefined,
         }],
       });
+    }
+
+    /** 세션을 만들고 자동 저장을 시작한다(한 문항·회차 전체·물음 응시 공통). 인증 확인 전이면 첫 저장 전에 uid를 확정한다. */
+    function openExamSession(opts) {
+      stopExamSessionAutosave();
+      const authKnown = examAuthChecked();
+      examSession = EXAM_SESSION.createSession(Object.assign({ uid: authKnown ? examCurrentUid() : null, startedAt: Date.now() }, opts));
       examSessionUidPending = !authKnown;
       examSessionIdbMayExist = false;
+      examAutoPaused = false;
       startExamSessionAutosave();
       saveExamSessionNow();
     }
@@ -3540,17 +3951,18 @@
         const s = examSession;
         stopExamSessionAutosave();
         try {
-          if (!s.pendingResult && s.items[0]) { s.items[0].answers = { ...examState.answers }; s.items[0].currPage = examState.currPage; }
+          flushExamActiveItem();
           const savedAt = Date.now();
           const raw = EXAM_SESSION.serializeSession(s, savedAt);
           // localStorage 쓰기는 이 호출 안에서 끝난다. 실패하면 IndexedDB(이전 uid의 DB)로 이어진다.
-          writeExamSessionLayers(s.uid, raw, savedAt, !!s.pendingResult).then((res) => {
+          writeExamSessionLayers(s.uid, raw, savedAt, !!(s.pendingResult || s.grading)).then((res) => {
             if (!res.ok) showMsg('계정이 바뀌어 응시 중이던 답안을 임시 저장하지 못했습니다.');
           }).catch(() => {});
         } catch (e) { showMsg('계정이 바뀌어 응시 중이던 답안을 임시 저장하지 못했습니다.'); }
       }
       examSession = null; examSessionUidPending = false; examSessionIdbMayExist = false; examSaveSeq++;
-      examRecovery = null; pendingExamSave = null;
+      examRecovery = null; pendingExamSave = null; examRoundView = null; examRetryAttempt = null;
+      renderRoundPanel();
       if (examState.timer) clearInterval(examState.timer);
       examState = { subject: '', question: '', rubric: '', time: 0, seconds: 0, totalPage: 5, currPage: 1, timer: null, answers: {}, uploadedRubricText: '' };
       setExamSaveStatus('idle');
@@ -3604,8 +4016,11 @@
         if (examRecovery) {
           renderExamSessionBanner();
           if (examRecovery.session) {
-            const pend = EXAM_SESSION.planRecoveryScreen(examRecovery.session) === 'pending_result';
-            customConfirm(examSessionRecoveryMessage(examRecovery) + (pend ? '\n\n보존된 채점 결과를 열까요? (나중에 모의고사 화면에서도 열 수 있습니다.)' : '\n\n이어서 풀까요? (나중에 모의고사 화면에서도 이어 풀 수 있습니다.)'), () => { navigate('exam'); resumeExamSession(); });
+            const screen = EXAM_SESSION.planRecoveryScreen(examRecovery.session);
+            const ask = screen === 'pending_result' ? '\n\n보존된 채점 결과를 열까요? (나중에 모의고사 화면에서도 열 수 있습니다.)'
+              : screen === 'round_grading' ? '\n\n회차 채점 상태를 열까요? (나중에 모의고사 화면에서도 열 수 있습니다.)'
+              : '\n\n이어서 풀까요? (나중에 모의고사 화면에서도 이어 풀 수 있습니다.)';
+            customConfirm(examSessionRecoveryMessage(examRecovery) + ask, () => { navigate('exam'); resumeExamSession(); });
           }
         }
       } catch (e) {
@@ -3628,19 +4043,30 @@
           'AI 채점은 다시 하지 않고, 보존된 결과(시험 시작 당시의 문제·채점 자료 포함)를 그대로 저장할 수 있습니다.',
         ].join('\n');
       }
-      const it = rec.session.items[0];
-      const chars = Object.values(it.answers).join('').length;
+      if (EXAM_SESSION.planRecoveryScreen(rec.session) === 'round_grading') {
+        const plan = EXAM_SESSION.nextGradingPlan(rec.session.grading);
+        return [
+          '제출한 회차 응시의 채점이 끝나지 않았습니다.',
+          `${escapeHtml(rec.session.items[0].subject)} · ${rec.session.items.length}문항 · 완료 ${plan.done.length} · 미작성 ${plan.skipEmpty.length} · 남은 문항 ${plan.toGrade.length + plan.grading.length} · 저장 대기 ${plan.toSave.length}`,
+          '완료한 문항은 다시 채점하지 않고, 남은 문항만 이어서 채점하거나 저장할 수 있습니다.',
+        ].join('\n');
+      }
+      const items = rec.session.items;
+      const it = items[rec.session.activeIndex] || items[0];
+      const chars = items.reduce((n, x) => n + Object.values(x.answers).join('').length, 0);
       const left = rec.remainingSeconds;
+      const mode = EXAM_SESSION.modeOf(rec.session);
       const lines = [
         '작성 중이던 답안이 있습니다.',
-        `${escapeHtml(it.subject)} · ${chars.toLocaleString()}자 · 저장 ${new Date(rec.session.savedAt).toLocaleString('ko-KR')}`,
-        left > 0 ? `남은 시험 시간 ${Math.floor(left / 60)}분 ${left % 60}초` : '시험 시간이 이미 지났습니다.',
+        `${escapeHtml(it.subject)}${items.length > 1 ? ' · ' + items.length + '문항(회차 전체)' : ''} · ${chars.toLocaleString()}자 · 저장 ${new Date(rec.session.savedAt).toLocaleString('ko-KR')}`,
+        mode === 'untimed' ? '시간 제한 없는 연습입니다.'
+          : left > 0 ? `남은 시험 시간 ${Math.floor(left / 60)}분 ${left % 60}초${mode === 'practice' ? '(연습: 멈춘 시간에서 이어집니다)' : ''}` : '시험 시간이 이미 지났습니다.',
         '문제와 채점 자료는 시험을 시작할 때 저장해 둔 내용을 씁니다.',
       ];
       if (rec.notices.some(n => n.code === 'material_changed')) lines.push('⚠ 시작 이후 학습자료실의 이 문항 자료가 바뀌었습니다. 이어 풀어도 시작 당시 자료로 채점합니다.');
       if (rec.notices.some(n => n.code === 'material_missing')) lines.push('⚠ 원본 문항이 삭제되었습니다. 보존된 문제와 채점 자료로 이어 풀 수 있습니다.');
       if (rec.notices.some(n => n.code === 'pending_result_invalid')) lines.push('⚠ 보존된 채점 결과를 읽을 수 없습니다. 자동으로 지우지 않았습니다. 답안은 이어 풀 수 있지만, 이어 풀면 이 보존본이 새 임시 저장으로 바뀝니다.');
-      if (!rec.hashChecked && it.scope.sourceQuestionId) lines.push('자료 버전은 클라우드 동기화 전이라 비교하지 못했습니다.');
+      if (!rec.hashChecked && items.some(x => x.scope.sourceQuestionId)) lines.push('자료 버전은 클라우드 동기화 전이라 비교하지 못했습니다.');
       return lines.join('\n');
     }
 
@@ -3653,7 +4079,8 @@
       textEl.innerHTML = examSessionRecoveryMessage(examRecovery).replace(/\n/g, '<br>');
       if (resumeBtn) {
         resumeBtn.classList.toggle('hidden', !examRecovery.session);
-        resumeBtn.textContent = examRecovery.session && EXAM_SESSION.planRecoveryScreen(examRecovery.session) === 'pending_result' ? '저장 못한 결과 열기' : '이어서 풀기';
+        const screen = examRecovery.session ? EXAM_SESSION.planRecoveryScreen(examRecovery.session) : 'answer';
+        resumeBtn.textContent = screen === 'pending_result' ? '저장 못한 결과 열기' : screen === 'round_grading' ? '회차 채점 상태 열기' : '이어서 풀기';
       }
       box.classList.remove('hidden');
     }
@@ -3663,26 +4090,51 @@
       const rec = examRecovery;
       if (!rec || !rec.session) return;
       const s = rec.session;
-      if (EXAM_SESSION.planRecoveryScreen(s) === 'pending_result') { showExamPendingResult(rec); return; }
-      const it = s.items[0];
-      const seconds = EXAM_SESSION.secondsLeft(s.timer, Date.now());
+      const screen = EXAM_SESSION.planRecoveryScreen(s);
+      if (screen === 'pending_result') { showExamPendingResult(rec); return; }
+      if (screen === 'round_grading') { openRecoveredRoundGrading(rec); return; }
+      const it = s.items[s.activeIndex] || s.items[0];
+      // 연습은 닫을 때 멈춰 둔 시간에서 이어진다(요구 26.12). 정규 응시는 닫아 둔 동안에도 시간이 흘렀다(종료 예정 시각, 요구 26.8).
+      if (s.timer && s.timer.paused) s.timer = EXAM_SESSION.resumeTimer(s, Date.now());
+      const mode = EXAM_SESSION.modeOf(s);
+      const seconds = mode === 'untimed' ? EXAM_SESSION.elapsedSeconds(s, Date.now()) : EXAM_SESSION.remainingSeconds(s, Date.now());
       if (examState.timer) clearInterval(examState.timer);
       examState = {
         subject: it.subject, question: it.question, rubric: it.rubric, time: it.time, seconds,
         totalPage: it.totalPage, currPage: Math.min(it.currPage, it.totalPage), answers: { ...it.answers }, timer: null,
         uploadedRubricText: '', isSubmitting: false,
         sourceMaterialId: it.scope.sourceMaterialId, sourceRoundId: it.scope.sourceRoundId, sourceQuestionId: it.scope.sourceQuestionId,
+        mode, attempt: it.attempt || null,
       };
       examSession = s;
       examSessionUidPending = false;
       examSessionIdbMayExist = rec.idbMayExist;
       examRecovery = null;
+      examAutoPaused = false;
       renderExamSessionBanner();
       startExamSessionAutosave();
-      enterExamRoom(seconds <= 0);
+      enterExamRoom(mode !== 'untimed' && seconds <= 0);
       setExamSaveStatus('saved', '이어 풀기로 복구됨');
     }
     window.resumeExamSession = resumeExamSession;
+
+    /** 새로고침 뒤 제출한 회차 응시를 연다. 요청 중에 끊긴 문항은 실패로 보고, 완료 문항은 그대로 둔다(요구 14.8). 자동으로 채점하지 않는다. */
+    function openRecoveredRoundGrading(rec) {
+      const s = rec.session;
+      s.grading = EXAM_SESSION.resumeGroup(s.grading);
+      if (examState.timer) clearInterval(examState.timer);
+      examSession = s;
+      examSessionUidPending = false;
+      examSessionIdbMayExist = rec.idbMayExist;
+      examRecovery = null;
+      examRoundView = null;
+      renderExamSessionBanner();
+      document.getElementById('exam-room').style.display = 'none';
+      document.getElementById('exam-setup').style.display = 'block';
+      saveExamSessionNow();
+      renderRoundPanel();
+      showMsg('회차 채점 상태를 열었습니다. 끝난 문항은 다시 채점하지 않고, 남은 문항만 이어서 채점할 수 있습니다.');
+    }
 
     /** 채점은 끝났지만 기록에 저장되지 않은 결과를 연다. 답안 입력 화면이 아니라 보존된 결과와 '다시 저장'을 보여 준다. */
     function showExamPendingResult(rec) {
@@ -3702,10 +4154,12 @@
     function discardExamSession() {
       const rec = examRecovery;
       if (!rec) return;
-      const pend = rec.session && EXAM_SESSION.planRecoveryScreen(rec.session) === 'pending_result';
-      customConfirm(pend
+      const screen = rec.session ? EXAM_SESSION.planRecoveryScreen(rec.session) : 'answer';
+      customConfirm(screen === 'pending_result'
         ? '채점은 끝났지만 기록에 저장되지 않은 결과를 삭제합니다. 되돌릴 수 없고 AI 채점을 다시 받아야 합니다. 먼저 「저장 못한 결과 열기」에서 내보내기를 권장합니다. 삭제할까요?'
-        : '저장된 임시 답안을 삭제합니다. 되돌릴 수 없습니다. 삭제할까요?', async () => {
+        : screen === 'round_grading'
+          ? '회차 응시 진행 상태를 삭제합니다. 이미 기록에 저장된 문항 결과는 그대로 남습니다. 저장하지 못한 결과와 채점하지 않은 답안은 지워지며 되돌릴 수 없습니다. 먼저 「회차 채점 상태 열기」에서 저장·내보내기를 권장합니다. 삭제할까요?'
+          : '저장된 임시 답안을 삭제합니다. 되돌릴 수 없습니다. 삭제할까요?', async () => {
         const errors = await removeExamSessionLayers(rec.session ? rec.session.uid : rec.uid, rec.idbMayExist);
         if (errors.length) { showMsg('임시 답안을 삭제하지 못했습니다. 저장 공간 접근을 확인해 주세요.'); return; }
         examRecovery = null;
@@ -3992,16 +4446,24 @@
 
     /** 답안지 줄을 채점 요청의 답안 문자열로 잇는다. 제출 전 길이 검사와 채점 요청이 같은 값을 쓴다. */
     function examFullAnswerText() {
+      return examAnswersText(examState.answers);
+    }
+
+    /** 답안지 줄(answers)을 답안 문자열로. 회차 전체 응시의 각 문항도 같은 식을 쓴다. */
+    function examAnswersText(answers) {
       // 줄과 줄 사이는 줄바꿈으로 잇는다. 40자 줄 끝 단어와 다음 줄 첫 단어가 공백 없이
       // 붙으면('여부' + '민사소송법') 트랙 B가 없는 법령명으로 오탐하므로 구분자를 유지한다.
+      const a = answers || {};
       return (window.CPLASheetLayout && window.CPLASheetLayout.answersToFullAnswer)
-        ? window.CPLASheetLayout.answersToFullAnswer(examState.answers)
-        : Object.keys(examState.answers).sort((a, b) => {
-            const [ap, al] = a.split('-').map(Number); const [bp, bl] = b.split('-').map(Number); return ap !== bp ? ap - bp : al - bl;
-          }).map(k => String(examState.answers[k] || '').replace(/\r/g, '')).filter(v => v.trim()).join('\n');
+        ? window.CPLASheetLayout.answersToFullAnswer(a)
+        : Object.keys(a).sort((x, y) => {
+            const [ap, al] = x.split('-').map(Number); const [bp, bl] = y.split('-').map(Number); return ap !== bp ? ap - bp : al - bl;
+          }).map(k => String(a[k] || '').replace(/\r/g, '')).filter(v => v.trim()).join('\n');
     }
 
     async function performSubmitExam() {
+      // 6단계: 회차 전체 응시(문항 여러 개)는 문항마다 하나씩 순서대로 채점한다(요구 14.3, submitRoundExam).
+      if (examSession && examSession.items.length > 1) { await submitRoundExam(); return; }
       // 저장하지 못한 채점 결과가 남아 있으면 먼저 그것부터 해소한다(새 채점이 이전 결과를 덮지 않게).
       if (pendingExamSave) {
         showMsg('저장하지 못한 채점 결과가 있습니다. 먼저 다시 저장해 주세요.');
@@ -4101,6 +4563,8 @@
             sourceRoundId: examState.sourceRoundId || null,
             sourceQuestionId: examState.sourceQuestionId || null,
           };
+          // 6단계(요구 18.1·18.7): 학습자료실 문항이면 응시 종류·범위·적용 자료를 남긴다. 직접 입력 문제는 기존 기록 모양 그대로다(요구 18.2).
+          if (examState.attempt) record.attempt = Object.assign({}, examState.attempt, { status: 'done' });
           // 채점 성공, 저장 실패: 기록을 보존하고 다시 저장하게 한다(14.9, 27.9, 27.10). 데이터를 지우지 않는다.
           const holdUnsaved = (detail) => {
             examSaveIndicator = null;
@@ -4159,6 +4623,353 @@
           showExamSubmitError(msg);
         },
       });
+    }
+
+    /* ===== 6단계: 회차 전체 응시 순차 채점·결과 요약 (작업 6.15·6.18, 요구 14) =====
+       문항마다 기존 채점 요청을 하나씩 순서대로 보낸다(문항 안의 사전 검증 병렬 처리는 기존 파이프라인 그대로).
+       상태 규칙은 exam-session.js(createGradingGroup·applyGradingResult·nextGradingPlan)에 있고, 묶음 상태는 세션(examSession.grading)에 둔다.
+       요청 전에 '채점 중'을 저장해 새로고침되면 실패로 보고 다시 묻는다. 완료(기록 저장 확인)·미작성 문항에는 다시 요청하지 않는다. */
+    let roundGradingBusy = false;   // 중복 제출·중복 채점 방지
+    let roundPersistFailed = false; // 회차 채점 상태를 기기에 임시 저장하지 못함(화면에 알리고 내보내기를 권한다)
+    let examRoundView = null;       // 끝난 회차 결과 요약(세션 정리 뒤에도 닫을 때까지) 또는 기록에서 연 요약
+
+    const ROUND_STATUS_TEXT = { pending: '대기', grading: '채점 중', done: '완료', failed: '실패', empty: '미작성', pendingSave: '저장 대기', missing: '기록 없음(실패·미저장)' };
+
+    function noteRoundPersist(res) {
+      if (!examSession || !examSession.grading) return;
+      roundPersistFailed = !(res && res.ok);
+      renderRoundPanel();
+    }
+
+    /** 제출: 문항별 답안 길이 검사(요구 17.3) → 미작성 문항 확인(요구 14.10) → 묶음 만들기 → 순차 채점 */
+    async function submitRoundExam() {
+      const s = examSession;
+      if (!s || roundGradingBusy) return;
+      if (s.grading) { runRoundGrading(); return; }
+      flushExamActiveItem();
+      const answered = s.items.map(it => !!examAnswersText(it.answers).trim());
+      if (!answered.some(Boolean)) { showMsg('작성한 답안이 없어 채점하지 않았습니다.'); return; }
+      const ADP = window.CPLAStudyAdapter;
+      for (let i = 0; i < s.items.length; i++) {
+        if (!answered[i] || !ADP || !ADP.checkRequestLimits) continue;
+        const it = s.items[i];
+        const ans = examAnswersText(it.answers);
+        const lim = ADP.checkRequestLimits({ answer: ans, body: { subject: it.subject, question: it.question, rubric: it.rubric, fullAnswer: ans } });
+        if (!lim.ok) { saveExamSessionNow(); showMsg((it.label || '') + ': ' + lim.message); return; }
+      }
+      const capCheck = window.CPLAStudyCore && window.CPLAStudyCore.checkCapacityFull ? window.CPLAStudyCore.checkCapacityFull(db, []) : null;
+      if (capCheck && !capCheck.ok) { showMsg(capCheck.message); return; }
+      const empty = s.items.filter((it, i) => !answered[i]);
+      const begin = async () => {
+        if (examSession !== s || s.grading || roundGradingBusy) return;
+        flushExamActiveItem();
+        let g = EXAM_SESSION.createGradingGroup(s.groupId, s.items.map(it => ({ itemId: it.itemId, hasAnswer: !!examAnswersText(it.answers).trim() })));
+        // 사용자가 확인한 미작성 문항에만 요청을 보내지 않는다. 실패한 문항은 미작성이 되지 않는다(요구 14.11).
+        EXAM_SESSION.nextGradingPlan(g).unanswered.forEach(id => { g = EXAM_SESSION.applyGradingResult(g, id, { type: 'empty' }); });
+        s.grading = g;
+        if (examState.timer) clearInterval(examState.timer);
+        exitFullScreen();
+        applyExamLock();
+        syncExamPauseButton();
+        await saveExamSessionNow();
+        runRoundGrading();
+      };
+      if (empty.length) {
+        customConfirm('미작성 문항: ' + empty.map(it => escapeHtml(it.label || it.itemId)).join(', ') + '\n\n이 문항은 미작성으로 처리하고 AI 채점 요청을 보내지 않습니다(종합 참고 점수에는 0점으로 들어갑니다). 제출할까요?', begin);
+      } else begin();
+    }
+
+    /** 문항 하나를 기존 채점 요청으로 채점한다. 결과 모양 검사는 한 문항 제출과 같다. */
+    async function gradeRoundItem(it) {
+      const fullAnswer = examAnswersText(it.answers);
+      const pack = gatherExamGroundingMaterials(it.subject, it.question, {
+        userAnswer: fullAnswer, maxItems: 14, maxTextPerItem: 1400, maxTotalChars: 36000,
+        debugGroundingLog: !!(window.localStorage && window.localStorage.getItem('debug_grounding') === '1'),
+      });
+      const result = await gradeAnswerViaServer({ subject: it.subject, question: it.question, rubric: it.rubric, fullAnswer, materials: pack.materials });
+      if (!result || typeof result !== 'object' || (result.insufficientGrounding !== true && typeof result.score !== 'number')) {
+        throw new Error('채점 결과를 받지 못했습니다. 잠시 후 다시 시도해 주세요.');
+      }
+      return { result, fullAnswer };
+    }
+
+    function roundErrorText(e) {
+      const raw = String((e && e.message) || '');
+      if (/network|fetch|failed\s+to\s+fetch|load\s+failed/i.test(raw)) return '네트워크 상태를 확인한 뒤 다시 시도해 주세요.';
+      if (/^HTTP\s5\d\d/i.test(raw) || /서버 처리|서버가 잠시|Server error/i.test(raw)) return '서버가 잠시 응답하지 않습니다. 잠시 후 다시 시도해 주세요.';
+      return raw || '채점 요청에 실패했습니다.';
+    }
+
+    /** 묶음 구성(문항·원본 배점·확인 여부·미작성). 각 기록에 같이 넣어 기록만으로도 묶음 상태와 종합 참고 점수를 다시 셀 수 있게 한다. */
+    function roundGroupItems(s) {
+      return s.items.map(it => {
+        const gi = s.grading.items.find(x => x.itemId === it.itemId);
+        const a = it.attempt || {};
+        return { itemId: it.itemId, label: it.label || '', maxScore: typeof a.originalMaxScore === 'number' ? a.originalMaxScore : null, maxScoreConfirmed: a.maxScoreConfirmed === true, empty: !!(gi && gi.status === 'empty') };
+      });
+    }
+
+    function buildRoundRecord(s, it, graded) {
+      const result = graded.result;
+      result.details = result.details || {};
+      ['issue', 'law', 'logic', 'conclusion', 'format'].forEach(k => { result.details[k] = result.details[k] || 0; });
+      result.next3 = result.next3 || [];
+      const id = SPLIT && SPLIT.freeRecordId ? SPLIT.freeRecordId(Date.now(), examHistory()) : Date.now();
+      return {
+        id, date: getToday(), subject: it.subject, question: it.question, rubric: it.rubric, time: it.time,
+        score: result.score, feedback: result, fullAnswer: graded.fullAnswer, answerLines: { ...it.answers },
+        sourceMaterialId: it.scope.sourceMaterialId || null, sourceRoundId: it.scope.sourceRoundId || null, sourceQuestionId: it.scope.sourceQuestionId || null,
+        attempt: Object.assign({}, it.attempt || {}, { v: 1, kind: 'regular', groupId: s.groupId, itemId: it.itemId, status: 'done', groupItems: roundGroupItems(s) }),
+      };
+    }
+
+    /** 같은 묶음·문항의 기록이 이미 있는가(저장 직후 중단 등). 있으면 다시 채점하지 않는다(요구 14.7). */
+    function findRoundRecord(groupId, itemId) {
+      return examHistory().find(h => h && !h.summaryOnly && h.attempt && String(h.attempt.groupId) === String(groupId) && h.attempt.itemId === itemId) || null;
+    }
+
+    /**
+     * 기록 하나를 저장한다. 계정·동기화·중복 판단은 한 문항 다시 저장과 같은 planResave·resavePending이다(채점 요청 없음).
+     * 반환 { ok, message? }. ok는 기기 저장(또는 2D 기록 저장소 저장)이 확인됐을 때만 참이다.
+     */
+    async function persistRoundRecord(record) {
+      try {
+        if (examRecordSplitOn()) {
+          const plan = EXAM_SESSION.planResave({ ...examResaveCtx(), history: examHistory(), recordId: record.id });
+          if (plan.action === 'blocked') return { ok: false, message: plan.message };
+          if (plan.action === 'save') {
+            const res = await ATTEMPTS.save(record);
+            if (!res.ok) return { ok: false, message: '채점 결과를 기록에 저장하지 못했습니다. 결과는 보존했습니다. ' + (res.message || '') };
+            markStudiedToday('exam');
+          }
+          return { ok: true };
+        }
+        const res = EXAM_SESSION.resavePending({ ctx: examResaveCtx(), history: db.history, record, saveDB: () => saveDB() });
+        if (res.status === 'saved') markStudiedToday('exam');
+        if (res.status === 'saved' || res.status === 'already_saved') return { ok: true };
+        return { ok: false, message: res.message || '채점 결과를 이 기기에 저장하지 못했습니다. 결과는 보존했습니다. 저장 공간을 확인한 뒤 [저장 다시 시도]를 눌러 주세요.' };
+      } catch (e) {
+        return { ok: false, message: '채점 결과를 저장하지 못했습니다. 결과는 보존했습니다. ' + String((e && e.message) || e) };
+      }
+    }
+
+    function setRoundProgress(s) {
+      const el = document.getElementById('loading-progress');
+      if (!el) return;
+      if (!s || !s.grading) { el.textContent = ''; return; }
+      const finished = s.grading.items.filter(x => x.status === 'done' || x.status === 'empty').length;
+      el.textContent = `회차 채점 ${finished}/${s.grading.items.length}문항 · ` + s.items.map(it => {
+        const gi = s.grading.items.find(x => x.itemId === it.itemId);
+        return (it.label || '') + ' ' + (ROUND_STATUS_TEXT[gi ? gi.status : 'pending'] || '');
+      }).join(' · ');
+    }
+
+    /**
+     * 순차 채점. 먼저 저장 대기 결과를 채점 요청 없이 다시 저장하고(요구 14.9), saveOnly가 아니면 남은 문항(대기·실패)을 하나씩 채점한다.
+     * 계정이 바뀌거나 세션이 바뀌면 멈춘다(그 결과는 새 범위에 넣지 않는다).
+     */
+    async function runRoundGrading(opts) {
+      const s = examSession;
+      if (!s || !s.grading || roundGradingBusy) return;
+      const saveOnly = !!(opts && opts.saveOnly);
+      roundGradingBusy = true;
+      const gen = authGuard.generation;
+      const live = () => examSession === s && gen === authGuard.generation;
+      showLoading(saveOnly ? '보존한 채점 결과를 저장하고 있습니다…' : '회차 채점을 시작합니다…');
+      setRoundProgress(s);
+      try {
+        for (const id of EXAM_SESSION.nextGradingPlan(s.grading).toSave) {
+          const gi = s.grading.items.find(x => x.itemId === id);
+          const res = await persistRoundRecord(gi.record);
+          if (!live()) return;
+          if (res.ok) s.grading = EXAM_SESSION.applyGradingResult(s.grading, id, { type: 'saved' });
+          else if (res.message) showMsg(res.message);
+        }
+        await saveExamSessionNow();
+        if (!saveOnly) {
+          for (const id of EXAM_SESSION.nextGradingPlan(s.grading).toGrade) {
+            if (!live()) return;
+            const it = s.items.find(x => x.itemId === id);
+            const existing = findRoundRecord(s.groupId, id);
+            if (existing) {
+              s.grading = EXAM_SESSION.applyGradingResult(s.grading, id, { type: 'existing', recordId: existing.id });
+              await saveExamSessionNow();
+              continue;
+            }
+            s.grading = EXAM_SESSION.applyGradingResult(s.grading, id, { type: 'start' });
+            await saveExamSessionNow(); // 요청 전에 '채점 중'을 남긴다. 끊기면 다시 열 때 실패로 보고 다시 묻는다.
+            setRoundProgress(s);
+            renderRoundPanel();
+            let outcome;
+            try {
+              const graded = await gradeRoundItem(it);
+              if (!live()) return;
+              const record = buildRoundRecord(s, it, graded);
+              const saved = await persistRoundRecord(record);
+              if (!live()) return;
+              if (!saved.ok && saved.message) showMsg(saved.message);
+              outcome = saved.ok ? { type: 'success', recordId: record.id, saved: true } : { type: 'success', recordId: record.id, saved: false, record };
+            } catch (e) {
+              if (!live()) return;
+              outcome = { type: 'fail', error: roundErrorText(e) };
+            }
+            s.grading = EXAM_SESSION.applyGradingResult(s.grading, id, outcome);
+            await saveExamSessionNow();
+            setRoundProgress(s);
+            renderRoundPanel();
+          }
+        }
+      } finally {
+        roundGradingBusy = false;
+        const pEl = document.getElementById('loading-progress');
+        if (pEl) pEl.textContent = '';
+        hideLoading();
+      }
+      if (live()) finishRoundGrading(s);
+    }
+    window.runRoundGrading = runRoundGrading;
+    window.retryRoundSaves = () => runRoundGrading({ saveOnly: true });
+
+    /** 채점을 마친 뒤: 모두 완료(기록 저장 확인)·미작성이면 임시 세션을 정리하고 요약만 남긴다. 일부 실패·저장 대기면 세션을 그대로 둔다. */
+    function finishRoundGrading(s) {
+      document.getElementById('exam-room').style.display = 'none';
+      document.getElementById('exam-setup').style.display = 'block';
+      if (EXAM_SESSION.groupStatus(s.grading) === 'done') {
+        examRoundView = Object.assign(roundViewFromSession(s), { live: false });
+        clearExamSessionAfterRecorded(); // 모든 문항이 저장 확인(done) 또는 미작성(empty)이다(요구 27.8)
+        showMsg('회차 채점이 끝났습니다. 문항별 결과와 빨간펜 첨삭은 [결과·첨삭]에서 볼 수 있습니다.');
+      } else {
+        showMsg('일부 문항의 채점이나 저장이 끝나지 않았습니다. 성공한 결과는 보존했고, 남은 문항만 다시 채점할 수 있습니다.');
+      }
+      renderRoundPanel();
+    }
+
+    /** 진행 중인 회차 세션의 화면 모델. 점수는 저장한 기록(또는 저장 대기 결과)에서 읽는다. */
+    function roundViewFromSession(s) {
+      const first = s.items[0] || {};
+      const a0 = first.attempt || {};
+      return {
+        live: true,
+        title: [first.subject, a0.roundLabel].filter(Boolean).join(' · ') || '회차 응시',
+        status: EXAM_SESSION.groupStatus(s.grading),
+        items: s.items.map(it => {
+          const gi = s.grading.items.find(x => x.itemId === it.itemId) || { status: 'pending' };
+          const rec = gi.status === 'pendingSave' ? gi.record : gi.recordId != null ? findExamRecord(gi.recordId) : null;
+          const a = it.attempt || {};
+          return {
+            itemId: it.itemId, label: it.label || it.itemId, status: gi.status, error: gi.error || '',
+            recordId: gi.status === 'done' ? gi.recordId : null,
+            score: rec && typeof rec.score === 'number' ? rec.score : null,
+            maxScore: typeof a.originalMaxScore === 'number' ? a.originalMaxScore : null, maxScoreConfirmed: a.maxScoreConfirmed === true,
+          };
+        }),
+      };
+    }
+
+    /** 기록에서 연 회차 요약(요구 18.3·18.5). 묶음 구성을 모르는 다른 기기 요약만 있으면 기록 목록만 보인다. */
+    function roundViewFromHistory(groupId) {
+      const CORE = window.CPLAStudyCore;
+      const g = CORE && CORE.groupRecords ? CORE.groupRecords(examHistory()).groups.find(x => x.groupId === String(groupId)) : null;
+      if (!g) return null;
+      const a0 = (g.records[0] && g.records[0].attempt) || {};
+      const items = g.items || g.records.map(r => ({ itemId: String((r.attempt && r.attempt.itemId) || r.id), label: (r.attempt && r.attempt.scopeLabel) || '', status: 'done', recordId: r.id, score: typeof r.score === 'number' ? r.score : null, maxScore: null, maxScoreConfirmed: false }));
+      return { live: false, title: [g.subject, a0.roundLabel, g.date].filter(Boolean).join(' · ') || '회차 응시', status: g.status, items };
+    }
+
+    function openRoundFromHistory(groupId) {
+      const view = roundViewFromHistory(groupId);
+      if (!view) { showMsg('이 회차 응시 기록을 찾지 못했습니다.'); return; }
+      examRoundView = view;
+      navigate('exam');
+      if (!examSession) { document.getElementById('exam-room').style.display = 'none'; document.getElementById('exam-setup').style.display = 'block'; }
+      renderRoundPanel();
+    }
+    window.openRoundFromHistory = openRoundFromHistory;
+
+    function closeRoundPanel() { examRoundView = null; renderRoundPanel(); }
+    window.closeRoundPanel = closeRoundPanel;
+
+    /** 저장하지 못한 회차 결과를 파일로 내려받는다(기록 하나에 파일 하나, 가져오기 기능은 없다). */
+    function exportRoundPending() {
+      const s = examSession;
+      const list = s && s.grading ? s.grading.items.filter(x => x.status === 'pendingSave' && x.record) : [];
+      if (!list.length) { showMsg('내보낼 결과가 없습니다.'); return; }
+      list.forEach((x, i) => setTimeout(() => {
+        try {
+          const payload = EXAM_SESSION.buildExportPayload({ uid: s.uid, savedAt: Date.now(), record: x.record });
+          const url = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' }));
+          const el = document.createElement('a');
+          el.href = url; el.download = EXAM_SESSION.exportFileName(payload);
+          document.body.appendChild(el); el.click(); el.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+        } catch (e) { showMsg('내보내기에 실패했습니다: ' + String((e && e.message) || e)); }
+      }, i * 400));
+      showMsg('저장하지 못한 결과 ' + list.length + '건을 파일로 내보냅니다. 파일을 안전한 곳에 보관해 주세요.');
+    }
+    window.exportRoundPending = exportRoundPending;
+
+    /** 회차 응시를 여기서 마친다(사용자 확인 뒤에만). 저장한 기록은 남고, 저장 대기 결과·채점하지 않은 답안은 지운다. */
+    function abandonRoundGrading() {
+      const s = examSession;
+      if (!s || !s.grading || roundGradingBusy) return;
+      const plan = EXAM_SESSION.nextGradingPlan(s.grading);
+      customConfirm('회차 응시를 여기서 마칩니다. 이미 기록에 저장된 문항 결과는 그대로 남습니다.' +
+        (plan.toSave.length ? `\n⚠ 저장하지 못한 결과 ${plan.toSave.length}건은 지워집니다. 먼저 [저장 못한 결과 내보내기]를 권합니다.` : '') +
+        (plan.toGrade.length ? `\n채점하지 않은 문항 ${plan.toGrade.length}개의 답안도 지워집니다.` : '') + '\n\n마칠까요?', async () => {
+        if (examSession !== s || roundGradingBusy) return;
+        examRoundView = Object.assign(roundViewFromSession(s), { live: false });
+        const uid = s.uid;
+        const wrote = !examSessionUidPending;
+        const idb = examSessionIdbMayExist;
+        stopExamSessionAutosave();
+        examSession = null; examSessionUidPending = false; examSessionIdbMayExist = false; examSaveSeq++;
+        roundPersistFailed = false;
+        setExamSaveStatus('idle');
+        renderRoundPanel();
+        const errors = wrote ? await removeExamSessionLayers(uid, idb) : [];
+        if (errors.length) showMsg('임시 저장을 정리하지 못했습니다. 다음에 열면 복구 안내가 나올 수 있습니다.');
+      });
+    }
+    window.abandonRoundGrading = abandonRoundGrading;
+
+    /** 회차 결과 요약(요구 14.5·14.12~14.15): 문항별 상태·점수·원본 배점, 조건을 맞출 때만 종합 참고 점수. 각 문항은 기존 결과 화면·빨간펜으로 연다. */
+    function renderRoundPanel() {
+      const box = document.getElementById('exam-round-panel');
+      if (!box) return;
+      const live = !!(examSession && examSession.grading);
+      const view = live ? roundViewFromSession(examSession) : examRoundView;
+      if (!view) { box.classList.add('hidden'); box.innerHTML = ''; return; }
+      const comp = EXAM_SESSION.compositeScore(view.items);
+      const plan = live ? EXAM_SESSION.nextGradingPlan(examSession.grading) : null;
+      const statusText = { done: '완료', partial: '일부 실패', grading: '채점 진행 중', unknown: '구성 확인 불가(다른 기기 요약)' }[view.status] || '';
+      const btn = 'inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-[11px] font-extrabold active:scale-95 ';
+      const rows = view.items.map(it => `<tr class="border-t border-indigo-100">` +
+        `<td class="py-1.5 px-2 text-left font-bold text-slate-700">${escapeHtml(it.label)}</td>` +
+        `<td class="py-1.5 px-2 font-bold ${it.status === 'failed' || it.status === 'missing' ? 'text-rose-600' : 'text-slate-600'}">${escapeHtml(ROUND_STATUS_TEXT[it.status] || it.status)}${it.error ? `<br><span class="text-[10px] font-normal">${escapeHtml(it.error)}</span>` : ''}</td>` +
+        `<td class="py-1.5 px-2 font-extrabold text-emerald-700">${typeof it.score === 'number' ? escapeHtml(String(it.score)) + '점' : '-'}</td>` +
+        `<td class="py-1.5 px-2 text-slate-600">${typeof it.maxScore === 'number' ? escapeHtml(String(it.maxScore)) + '점' + (it.maxScoreConfirmed ? '' : ' (미확인)') : '미확인'}</td>` +
+        `<td class="py-1.5 px-2">${it.status === 'done' && it.recordId != null ? `<button type="button" onclick="viewHistory(${Number(it.recordId)})" class="${btn}bg-white border border-indigo-200 text-indigo-700">결과·첨삭</button>` : ''}</td></tr>`).join('');
+      const compLine = comp.value != null
+        ? `<p class="text-[12px] font-extrabold text-indigo-900 mt-2">종합 참고 점수 ${escapeHtml((Math.round(comp.value * 10) / 10).toFixed(1))}점</p>` +
+          `<p class="text-[10px] text-slate-500">각 문항의 CPLA 100점 기준 점수를 원본 배점(합계 ${escapeHtml(String(comp.totalMax))}점)으로 가중 평균한 참고값입니다. 미작성 문항은 0점으로 넣었습니다. 강사 채점 점수가 아니며 등급을 붙이지 않습니다.</p>`
+        : `<p class="text-[11px] text-slate-500 mt-2">종합 참고 점수: 계산하지 않음 — ${escapeHtml(comp.message || '')}</p>`;
+      const buttons = [];
+      if (live && !roundGradingBusy) {
+        if (plan.toGrade.length) buttons.push(`<button type="button" onclick="runRoundGrading()" class="${btn}bg-indigo-600 hover:bg-indigo-700 text-white"><i class="ri-refresh-line"></i>${plan.failed.length ? '실패한 문항만 다시 채점' : '남은 문항 이어서 채점'} (${plan.toGrade.length})</button>`);
+        if (plan.toSave.length) {
+          buttons.push(`<button type="button" onclick="retryRoundSaves()" class="${btn}bg-rose-600 hover:bg-rose-700 text-white"><i class="ri-save-line"></i>저장 다시 시도 (${plan.toSave.length})</button>`);
+          buttons.push(`<button type="button" onclick="exportRoundPending()" class="${btn}bg-white border border-slate-300 text-slate-700"><i class="ri-download-2-line"></i>저장 못한 결과 내보내기(JSON)</button>`);
+        }
+        buttons.push(`<button type="button" onclick="abandonRoundGrading()" class="${btn}bg-white border border-slate-300 text-slate-600">회차 응시 마치기</button>`);
+      }
+      if (!live) buttons.push(`<button type="button" onclick="closeRoundPanel()" class="${btn}bg-white border border-slate-300 text-slate-600">닫기</button>`);
+      box.innerHTML =
+        `<p class="text-[12px] md:text-[13px] font-extrabold text-indigo-900">회차 응시 결과 · ${escapeHtml(view.title)}${statusText ? ' · ' + escapeHtml(statusText) : ''}</p>` +
+        `<div class="overflow-x-auto mt-2"><table class="w-full text-center text-[11px] md:text-xs"><thead><tr class="text-[10px] text-slate-400 font-bold"><th class="py-1 px-2 text-left">문항</th><th class="py-1 px-2">상태</th><th class="py-1 px-2">점수(CPLA 100점)</th><th class="py-1 px-2">원본 배점</th><th class="py-1 px-2"></th></tr></thead><tbody>${rows}</tbody></table></div>` +
+        compLine +
+        (live && roundPersistFailed ? `<p class="text-[11px] font-bold text-rose-700 mt-1">⚠ 채점 진행 상태를 이 기기에 임시 저장하지 못했습니다. 이 화면을 닫으면 저장 대기 결과를 잃을 수 있으니 먼저 내보내 주세요.</p>` : '') +
+        `<div class="mt-2 flex flex-wrap gap-2">${buttons.join('')}</div>`;
+      box.classList.remove('hidden');
     }
 
     function buildExamDimensionRows(fb, subject) {

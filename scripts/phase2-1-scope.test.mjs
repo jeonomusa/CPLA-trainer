@@ -754,8 +754,10 @@ test("app.js 연결: 시작 전 문제·채점 기준 길이 검사, 참조 지�
 
 test("배포 파일: 5단계 테스트가 등록되어 있고 바꾼 파일의 캐시 버전을 올렸다", () => {
   const html = readFileSync(new URL("../index.html", import.meta.url), "utf8");
-  for (const f of ["study-core", "study-structure", "exam-session", "study-library"]) assert.ok(html.includes("js/" + f + ".js?v=20261229a"), f);
-  for (const f of ["rubric-verify", "study-adapter", "app"]) assert.ok(html.includes("js/" + f + ".js?v=20261229b"), f); // 5단계 QA 결함 수정
+  for (const f of ["study-structure", "study-library"]) assert.ok(html.includes("js/" + f + ".js?v=20261229a"), f);
+  for (const f of ["study-adapter"]) assert.ok(html.includes("js/" + f + ".js?v=20261229b"), f); // 5단계 QA 결함 수정
+  // 6단계(회차 응시와 기록 관리)에서 study-core·exam-session·rubric-verify·app을 20261230a로 올렸다.
+  for (const f of ["study-core", "exam-session", "rubric-verify", "app"]) assert.ok(html.includes("js/" + f + ".js?v=20261230a"), f);
   const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
   assert.ok(pkg.scripts.test.includes("scripts/phase2-1-scope.test.mjs"));
   assert.doesNotMatch(SRC("study-structure.js"), /document\.|localStorage|indexedDB|fetch\(/, "구조 모듈은 순수 함수");

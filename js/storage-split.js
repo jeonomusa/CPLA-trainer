@@ -200,7 +200,13 @@
 
   /** 다른 기기 기록 중 상세를 아직 받지 않은 것. 목록·통계에 필요한 필드만 있다. */
   function summaryRecord(s) {
-    return { id: s.id, attemptId: s.attemptId, date: s.date, subject: s.subject, score: s.score, summaryOnly: true };
+    var out = { id: s.id, attemptId: s.attemptId, date: s.date, subject: s.subject, score: s.score, summaryOnly: true };
+    // 6단계: 응시 종류·회차 묶음이 있는 기록은 다른 기기에서도 정규·연습 통계를 나눠 셀 수 있게 분류만 남긴다(원문은 넣지 않는다).
+    if (s.kind) {
+      out.attempt = { kind: s.kind, status: s.status || "done" };
+      if (s.groupId != null) out.attempt.groupId = String(s.groupId);
+    }
+    return out;
   }
 
   /**

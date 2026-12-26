@@ -29,6 +29,8 @@
   <div id="loading-overlay">
     <div class="spinner"></div>
     <div id="loading-text" class="text-lg font-bold text-slate-700">처리 중입니다...</div>
+    <!-- 회차 전체 응시의 문항별 진행률(app.js). #loading-text는 채점 파이프라인이 쓰므로 따로 둔다. -->
+    <div id="loading-progress" class="text-xs md:text-sm font-bold text-slate-500 mt-2 px-4 text-center" aria-live="polite"></div>
   </div>
   <div id="message-box"></div>
 
@@ -96,6 +98,7 @@
         <div class="neo-card p-4 md:p-6 flex flex-col items-center justify-center text-center">
           <span class="text-[10px] font-bold text-gray-400 uppercase mb-2">누적 모의고사</span>
           <span class="text-2xl md:text-3xl font-extrabold text-slate-800" id="total-exams-val">0</span>
+          <span class="text-[10px] font-bold text-gray-400 mt-1" id="total-exams-sub"></span>
         </div>
       </div>
 
@@ -530,6 +533,8 @@
         </div>
         <!-- 채점은 끝났지만 기록에 저장하지 못한 결과(N1, 2.22). 내용은 app.js(renderExamPendingPanel)가 채운다. -->
         <div id="exam-pending-panel" class="hidden mb-4 md:mb-6 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-left" aria-live="polite"></div>
+        <!-- 회차 전체 응시의 채점 상태·결과 요약(6단계). 내용은 app.js(renderRoundPanel)가 채운다. -->
+        <div id="exam-round-panel" class="hidden mb-4 md:mb-6 rounded-xl border border-indigo-200 bg-indigo-50/40 px-4 py-3 text-left" aria-live="polite"></div>
         <div class="space-y-4 md:space-y-6">
           <div><label class="text-[11px] md:text-xs font-bold text-gray-500 block mb-2">과목</label>
             <select id="exam-subject" onchange="updateExamQList()" class="w-full p-3 md:p-4 bg-gray-50 rounded-xl font-bold border-none outline-none focus:ring-2 focus:ring-emerald-500">
@@ -572,6 +577,13 @@
             <p id="exam-library-material-note" class="text-[10px] text-slate-500 mt-2 leading-relaxed"></p>
           </div>
 
+          <!-- 6단계: 응시 범위(문항 전체·회차 전체·물음 하나). 학습자료실 문항에서만 보인다. -->
+          <div id="exam-scope-box" class="hidden p-3 md:p-4 rounded-xl border border-slate-200 bg-white">
+            <label for="exam-scope-select" class="text-[10px] md:text-xs font-bold text-slate-600 block mb-2">응시 범위</label>
+            <select id="exam-scope-select" onchange="onExamScopeChange()" class="w-full p-2.5 md:p-3 bg-gray-50 rounded-lg text-xs md:text-sm font-bold border-none outline-none focus:ring-2 focus:ring-emerald-500"></select>
+            <p id="exam-scope-note" class="text-[10px] text-slate-500 mt-2 leading-relaxed"></p>
+          </div>
+
           <textarea id="exam-direct-q" class="w-full h-24 md:h-32 p-3 md:p-4 bg-gray-50 rounded-xl text-[13px] md:text-sm font-medium outline-none resize-y focus:ring-2 focus:ring-emerald-500" placeholder="문제를 입력하세요."></textarea>
           
           <div class="p-3 md:p-4 bg-emerald-50/50 rounded-xl border border-emerald-100">
@@ -604,15 +616,21 @@
           
           <div class="grid grid-cols-2 gap-3 md:gap-4">
             <div>
-              <label class="text-[10px] md:text-xs font-bold text-gray-500 mb-1 md:mb-2 block">시험 시간</label>
-              <select id="exam-time" class="w-full p-3 md:p-4 bg-gray-50 rounded-xl text-xs md:text-sm font-bold border-none outline-none focus:ring-2 focus:ring-emerald-500" onchange="document.getElementById('exam-pages').innerText = this.value / 5">
-                <option value="25">25분</option><option value="50">50분</option><option value="75">75분</option><option value="100" selected>100분</option>
-              </select>
+              <label for="exam-time" class="text-[10px] md:text-xs font-bold text-gray-500 mb-1 md:mb-2 block">시험 시간(분, 직접 입력)</label>
+              <input type="number" id="exam-time" list="exam-time-presets" min="1" max="600" step="1" value="100" inputmode="numeric" class="w-full p-3 md:p-4 bg-gray-50 rounded-xl text-xs md:text-sm font-bold border-none outline-none focus:ring-2 focus:ring-emerald-500 disabled:opacity-50">
+              <datalist id="exam-time-presets"><option value="25"></option><option value="50"></option><option value="75"></option><option value="100"></option></datalist>
             </div>
             <div>
-              <label class="text-[10px] md:text-xs font-bold text-gray-500 mb-1 md:mb-2 block">답안 분량</label>
-              <div class="p-3 md:p-4 bg-emerald-50 text-emerald-600 font-extrabold rounded-xl text-center text-xs md:text-sm"><span id="exam-pages">20</span> 페이지</div>
+              <label class="text-[10px] md:text-xs font-bold text-gray-500 mb-1 md:mb-2 block">권장 답안 분량</label>
+              <div class="p-3 md:p-4 bg-emerald-50 text-emerald-600 font-extrabold rounded-xl text-center text-[11px] md:text-xs leading-relaxed"><span id="exam-pages">권장 분량 미정(배점 미확인)</span></div>
             </div>
+          </div>
+          <div>
+            <label for="exam-mode" class="text-[10px] md:text-xs font-bold text-gray-500 mb-1 md:mb-2 block">응시 방식</label>
+            <select id="exam-mode" onchange="refreshExamPagesHint()" class="w-full p-3 md:p-4 bg-gray-50 rounded-xl text-xs md:text-sm font-bold border-none outline-none focus:ring-2 focus:ring-emerald-500">
+              <option value="practice" selected>연습: 시간 제한 + 일시정지 가능</option>
+              <option value="untimed">연습: 시간 제한 없음(경과 시간만 기록, 자동 제출 없음)</option>
+            </select>
           </div>
           <button onclick="startExam()" class="w-full py-3 md:py-4 bg-slate-900 text-white rounded-xl font-bold text-sm md:text-lg hover:bg-slate-800 active:scale-95 transition-all">⏱️ 시험 시작</button>
         </div>
@@ -625,9 +643,12 @@
               <button type="button" id="exam-passage-btn" onclick="toggleExamPassage()" title="문제 지문 열기/닫기" class="px-3 md:px-4 py-2 md:py-2.5 bg-white border border-slate-200 text-slate-600 font-bold text-[11px] md:text-xs rounded-lg hover:bg-slate-50 active:scale-95 whitespace-nowrap"><i class="ri-file-text-line"></i> 지문</button>
               <span class="text-base md:text-xl font-extrabold text-emerald-600 truncate hidden sm:inline" id="room-subject">과목명</span>
             </div>
-            <div class="flex flex-col items-end">
-              <div id="timer" class="text-3xl md:text-4xl font-black text-slate-800 font-mono whitespace-nowrap">100:00</div>
-              <span id="exam-save-status" class="text-[10px] font-bold mt-0.5" aria-live="polite"></span>
+            <div class="flex items-center gap-2">
+              <button type="button" id="exam-pause-btn" onclick="toggleExamPause()" class="hidden px-3 py-2 bg-white border border-slate-200 text-slate-600 font-bold text-[10px] md:text-xs rounded-lg hover:bg-slate-50 active:scale-95 whitespace-nowrap">⏸ 일시정지</button>
+              <div class="flex flex-col items-end">
+                <div id="timer" class="text-3xl md:text-4xl font-black text-slate-800 font-mono whitespace-nowrap">100:00</div>
+                <span id="exam-save-status" class="text-[10px] font-bold mt-0.5" aria-live="polite"></span>
+              </div>
             </div>
           </div>
           <div class="bg-white px-3 py-2 border border-gray-200 rounded-xl flex items-center justify-between gap-3 md:gap-5 shadow-sm">
@@ -637,6 +658,9 @@
             <button type="button" id="exam-submit-btn" onclick="submitExam(false)" class="px-4 md:px-6 py-2 md:py-3 bg-rose-500 hover:bg-rose-600 text-white font-bold text-xs md:text-sm rounded-lg active:scale-95 disabled:opacity-50 disabled:pointer-events-none whitespace-nowrap">제출</button>
           </div>
         </div>
+
+        <!-- 회차 전체 응시의 문항 탭(6단계). 한 문항 응시에서는 숨긴다. -->
+        <div id="exam-item-tabs" class="hidden flex flex-wrap gap-1.5 mb-3" role="tablist" aria-label="문항 이동"></div>
 
         <div class="space-y-4">
           <div class="w-full">
@@ -929,18 +953,18 @@
 
   <script src="js/sheet-layout.js?v=20261215f"></script>
   <script src="js/pdf-extract.js?v=20261215p2"></script>
-  <script src="js/rubric-verify.js?v=20261229b"></script>
-  <script src="js/study-core.js?v=20261229a"></script>
+  <script src="js/rubric-verify.js?v=20261230a"></script>
+  <script src="js/study-core.js?v=20261230a"></script>
   <script src="js/study-structure.js?v=20261229a"></script>
-  <script src="js/storage-split.js?v=20261224a"></script>
+  <script src="js/storage-split.js?v=20261230a"></script>
   <script src="js/study-idb.js?v=20261225a"></script>
   <script src="js/study-adapter.js?v=20261229b"></script>
-  <script src="js/exam-session.js?v=20261229a"></script>
+  <script src="js/exam-session.js?v=20261230a"></script>
   <script src="js/account-guard.js?v=20261219b"></script>
   <script src="js/attempt-store.js?v=20261225a"></script>
   <script src="js/library-store.js?v=20261225a"></script>
   <script src="js/data-reset.js?v=20261226a"></script>
-  <script src="js/app.js?v=20261229b"></script>
+  <script src="js/app.js?v=20261230a"></script>
   <script src="js/grading-pipeline.js?v=20261215f"></script>
   <script src="js/study-library.js?v=20261229a"></script>
   <script src="js/redpen-matcher.js?v=20261215g"></script>
