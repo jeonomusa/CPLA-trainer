@@ -214,10 +214,9 @@ test("배포 파일: viewport 확대 허용, 화면 요소, 캐시 버전, 테�
   assert.ok(/id="exam-tree" class="hidden"/.test(html) && html.includes('class="exam-setup-grid"') && html.includes('id="exam-rubric-box"'));
   assert.ok(!html.includes('id="room-curr-page-bottom"'), "쪽 번호는 상단 한 곳에만");
   for (const f of ["study-library", "exam-session"]) assert.ok(html.includes("js/" + f + ".js?v=20261231a"), f);
-  // 7단계 보완에서 app.js·app.css를 20261231b로 올렸다.
-  assert.ok(html.includes("js/app.js?v=20261231b") && !html.includes("js/app.js?v=20261231a"), "app");
-  // 밝은 회색 바탕 대비 보완에서 app.css를 20261231c로 올렸다.
-  assert.ok(html.includes("css/app.css?v=20261231c") && !/css\/app\.css\?v=20261231[ab]/.test(html), "CSS 캐시 버전");
+  // 7단계 잔여 수정에서 app.js·app.css를 20261231d로 올렸다.
+  assert.ok(html.includes("js/app.js?v=20261231d") && !/js\/app\.js\?v=20261231[abc]/.test(html), "app");
+  assert.ok(html.includes("css/app.css?v=20261231d") && !/css\/app\.css\?v=20261231[abc]/.test(html), "CSS 캐시 버전");
   assert.ok(html.includes("js/sheet-layout.js?v=20261215f") && html.includes("js/redpen.js?v=20261217a"), "답안지·빨간펜(보호 파일)은 바꾸지 않았다");
   const css = readFileSync(new URL("../css/app.css", import.meta.url), "utf8");
   assert.ok(css.includes("@media print") && css.includes("prefers-reduced-motion"), "인쇄 규격 유지, 움직임 줄이기 존중");
@@ -226,6 +225,30 @@ test("배포 파일: viewport 확대 허용, 화면 요소, 캐시 버전, 테�
 });
 
 // ───────────────────────── 7단계 보완(QA 부분 통과 4건 대응) ─────────────────────────
+
+test("7단계 잔여: 고정 막대가 초점 칸을 가릴 때만 실제 막대 위치만큼 스크롤하고, 고정이 아니면 그대로 둔다", () => {
+  const from = APP.indexOf("function keepFocusClearOfBars("), to = APP.indexOf("function getExamRoomEl(", from);
+  assert.ok(from > 0 && to > from);
+  const moved = [];
+  let position = "sticky";
+  const bars = { "#exam-topbar": { top: 70, bottom: 200 }, "#exam-setup .exam-start-bar": { top: 600, bottom: 668 } };
+  const sandbox = {
+    document: { addEventListener() {}, querySelector: (s) => ({ contains: () => false, getBoundingClientRect: () => bars[s] }) },
+    window: { getComputedStyle: () => ({ position }), scrollBy: (x, y) => moved.push(y) },
+    isExamRoomFullscreen: () => false,
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(APP.slice(from, to), sandbox, { filename: "app-focus.js" });
+  const at = (where, top, bottom) => ({ closest: (s) => (s.includes(where) ? {} : null), getBoundingClientRect: () => ({ top, bottom }) });
+  const run = (el) => { moved.length = 0; sandbox.keepFocusClearOfBars(el); return moved.slice(); };
+  same(run(at("#answer-sheet", 150, 194)), [-58], "상단 막대 아래로 8px 띄운다");
+  same(run(at("#answer-sheet", 300, 344)), [], "가리지 않으면 그대로");
+  same(run(at("#exam-setup", 590, 640)), [48], "시작 막대 위로 8px 띄운다");
+  same(run(at("#exam-setup", 500, 540)), []);
+  same(run(at("#passage-drawer", 10, 40)), [], "고정 지문 패널 안의 초점은 옮기지 않는다");
+  position = "static";
+  same(run(at("#answer-sheet", 150, 194)), [], "고정을 해제한 화면에서는 스크롤하지 않는다");
+});
 
 test("7단계 보완: 긴 안내는 자르지 않고 길이만큼 오래 보이며(3~12초), 새 안내가 앞 안내의 숨김 예약을 지운다", () => {
   const from = APP.indexOf("let msgHideTimer = null;"), to = APP.indexOf("function escapeHtml(", from);
@@ -255,13 +278,15 @@ test("7단계 보완: 좁은 화면 지문 패널은 답안지 위(시험 화면
   assert.ok(room > 0 && tabs > room && drawer > tabs && drawer < sheet, "지문 패널은 문항 탭 뒤, 답안지 앞");
   assert.equal((html.match(/onclick="startExam\(\)"/g) || []).length, 1, "시작 버튼은 하나");
   assert.ok(/<div class="exam-start-bar">\s*<button onclick="startExam\(\)"/.test(html), "시작 버튼은 화면 아래에 붙는 막대 안");
-  assert.ok(html.includes('class="res-later w-full rounded-2xl') && html.includes('id="res-grounded-explain-card" class="res-later') && html.includes('class="res-last grid'), "모바일에서 학습 도구를 총평·감점 뒤로");
+  const order = ['id="res-hero-card"', 'id="res-precheck-panel"', 'id="res-next"', 'id="res-legacy-wrap"', "retryFromLastExamResult()", 'id="res-grounded-explain-card"', 'id="res-my-answer"'].map((k) => html.indexOf(k));
+  assert.ok(order.every((v, i) => v > 0 && (i === 0 || v > order[i - 1])), "문서 순서(=키보드 순서)가 점수·총평·피드백 다음에 학습 도구: " + order.join(","));
   for (const fn of ["retryFromLastExamResult()", "saveLastExamWeaknessFlashcards()", "explainLastExamDeductionWithAI()", "runGroundedExamExplain()"]) assert.ok(html.includes(fn), "기존 기능 유지: " + fn);
   const css = readFileSync(new URL("../css/app.css", import.meta.url), "utf8");
   assert.ok(css.includes("#exam-room #passage-drawer { position: relative !important;") && css.includes('#exam-room #passage-drawer:not([data-open="1"]) { display: none; }'), "1023px 이하는 문서 흐름 안에서 펼치고 접는다");
   assert.ok(css.includes("#message-box { white-space: normal;"), "긴 안내 줄바꿈");
   assert.ok(css.includes("main .text-slate-300, main .text-slate-400 { color: #64748b; }"), "연한 글자 대비 보완");
-  assert.ok(css.includes("#result-container > .res-later { order: 10; }") && css.includes(".desktop-nav-btn { padding: 8px 9px;"));
+  assert.ok(!/#result-container[^{]*\{[^}]*\border\s*:/.test(css), "결과 화면은 CSS로 순서를 바꾸지 않는다");
+  assert.ok(css.includes(".desktop-nav-btn { padding: 8px 9px;"));
   const panel = appBody("function renderRoundPanel(");
   assert.ok(panel.indexOf("compLine +") > 0 && panel.indexOf("compLine +") < panel.indexOf('<ul class="mt-2">'), "종합 참고 점수를 문항 목록보다 먼저");
   assert.ok(panel.includes("exam-round-slot"), "결과 버튼이 없는 문항도 같은 칸");

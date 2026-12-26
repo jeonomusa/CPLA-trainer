@@ -1044,7 +1044,7 @@ test("연결부 고정(firebase.js·index.html·study-library.js): 계정 uid로
   // 5단계(범위별 채점 자료)에서 study-core·study-structure·study-adapter·exam-session·app·study-library를 20261229a로 올렸다. 순서 조건은 그대로다.
   // 5단계 QA 결함 수정에서 rubric-verify·study-adapter·app을 20261229b로 올렸다.
   // 7단계(UI/UX)에서 app.js·study-library.js를 20261231a로, 7단계 보완에서 app.js를 20261231b로 올렸다. 순서 조건은 그대로다.
-  assert.ok(pos("js/library-store.js") < pos("js/app.js?v=20261231b") && pos("js/app.js") < pos("js/study-library.js?v=20261231a") && pos("js/study-library.js") < pos("js/firebase.js?v=20261225a"));
+  assert.ok(pos("js/library-store.js") < pos("js/app.js?v=20261231d") && pos("js/app.js") < pos("js/study-library.js?v=20261231a") && pos("js/study-library.js") < pos("js/firebase.js?v=20261225a"));
   assert.ok(!/study-library\.js\?v=(20261227[a-f]|20261229a)/.test(html), "study-library.js 이전 캐시 버전이 남지 않음");
   assert.ok(html.includes("js/rubric-verify.js?v=20261230a") && !/rubric-verify\.js\?v=20261229b/.test(html), "고친 rubric-verify.js의 캐시 버전을 올렸다");
   assert.ok(!/(storage-split|app|study-library)\.js\?v=20261222a|library-store\.js\?v=20261223a/.test(html), "2E 캐시 버전이 남지 않음");

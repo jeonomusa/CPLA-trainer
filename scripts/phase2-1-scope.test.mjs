@@ -760,7 +760,7 @@ test("배포 파일: 5단계 테스트가 등록되어 있고 바꾼 파일의 �
   for (const f of ["study-core", "rubric-verify"]) assert.ok(html.includes("js/" + f + ".js?v=20261230a"), f);
   // 7단계(UI/UX)에서 study-library·exam-session·app을 20261231a로, 7단계 보완에서 app을 20261231b로 올렸다.
   for (const f of ["study-library", "exam-session"]) assert.ok(html.includes("js/" + f + ".js?v=20261231a"), f);
-  assert.ok(html.includes("js/app.js?v=20261231b"), "app");
+  assert.ok(html.includes("js/app.js?v=20261231d"), "app");
   const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
   assert.ok(pkg.scripts.test.includes("scripts/phase2-1-scope.test.mjs"));
   assert.doesNotMatch(SRC("study-structure.js"), /document\.|localStorage|indexedDB|fetch\(/, "구조 모듈은 순수 함수");

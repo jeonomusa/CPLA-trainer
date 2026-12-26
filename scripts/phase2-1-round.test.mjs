@@ -493,7 +493,7 @@ test("배포 파일: 6단계 화면 요소·캐시 버전·테스트 등록", ()
   for (const f of ["rubric-verify", "study-core", "storage-split"]) assert.ok(html.includes("js/" + f + ".js?v=20261230a"), f);
   // 7단계(UI/UX)에서 exam-session·app을 20261231a로, 7단계 보완에서 app을 20261231b로 올렸다.
   assert.ok(html.includes("js/exam-session.js?v=20261231a"), "exam-session");
-  assert.ok(html.includes("js/app.js?v=20261231b"), "app");
+  assert.ok(html.includes("js/app.js?v=20261231d"), "app");
   const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
   assert.ok(pkg.scripts.test.includes("scripts/phase2-1-round.test.mjs"));
   assert.doesNotMatch(SRC("exam-session.js"), /document\.|fetch\(|XMLHttpRequest/, "세션 모듈은 화면·요청을 모른다(저장소 io는 주입)");

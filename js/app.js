@@ -318,6 +318,27 @@
       );
     }
 
+    /** 7단계 보완: 고정 막대(시험 상단 막대·시험 시작 막대)가 초점 칸을 가리면 지금 막대 위치만큼 스크롤한다. 막대가 고정이 아니면 아무것도 하지 않는다. */
+    function keepFocusClearOfBars(el) {
+      if (!el || !el.closest) return;
+      const inRoom = !!el.closest('#answer-sheet, #exam-item-tabs') && !el.closest('#symbol-menu');
+      if (!inRoom && !el.closest('#exam-setup')) return;
+      const bar = document.querySelector(inRoom ? '#exam-topbar' : '#exam-setup .exam-start-bar');
+      if (!bar || bar.contains(el) || window.getComputedStyle(bar).position !== 'sticky') return;
+      const r = el.getBoundingClientRect(), b = bar.getBoundingClientRect(), gap = 8;
+      let dy = 0;
+      if (inRoom) { if (r.top < b.bottom + gap) dy = r.top - b.bottom - gap; }
+      else if (r.bottom > b.top - gap && r.top < b.bottom) dy = r.bottom - b.top + gap;
+      if (dy) (inRoom && isExamRoomFullscreen() ? getExamRoomEl() : window).scrollBy(0, dy);
+    }
+    // 마우스로 누른 버튼·체크칸은 옮기지 않는다(누르는 중에 화면이 움직이면 클릭이 빗나간다). 키보드 초점과 글자 입력칸만 :focus-visible이다.
+    document.addEventListener('focusin', (e) => {
+      const el = e.target;
+      let visible = false;
+      try { visible = !!(el && el.matches && el.matches(':focus-visible')); } catch (err) {}
+      if (visible) requestAnimationFrame(() => keepFocusClearOfBars(el)); // 브라우저의 기본 초점 스크롤이 끝난 뒤에 잰다
+    });
+
     function getExamRoomEl() {
       return document.getElementById('exam-room');
     }
