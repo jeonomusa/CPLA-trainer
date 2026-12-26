@@ -463,7 +463,9 @@
 
     function showLoading(msg) { document.getElementById('loading-text').textContent = msg; document.getElementById('loading-overlay').style.display = 'flex'; }
     function hideLoading() { document.getElementById('loading-overlay').style.display = 'none'; }
-    function showMsg(text) { const box = document.getElementById('message-box'); if (box) { box.textContent = text; box.style.display = 'block'; setTimeout(() => box.style.display = 'none', 3000); } }
+    // 7단계 보완: 긴 안내(배점표 제외 사유 등)는 줄바꿈하고 길이만큼 오래 보인다(3~12초). 새 안내가 오면 앞 안내의 숨김 예약을 지운다.
+    let msgHideTimer = null;
+    function showMsg(text) { const box = document.getElementById('message-box'); if (box) { box.textContent = text; box.style.display = 'block'; clearTimeout(msgHideTimer); msgHideTimer = setTimeout(() => box.style.display = 'none', Math.min(12000, Math.max(3000, String(text).length * 80))); } }
     
     function escapeHtml(s) {
       return String(s)
@@ -1541,12 +1543,9 @@
       const round = examRoundForQuestion(q);
       const part = choice.indexOf('part:') === 0 ? ((q.structure && q.structure.parts) || []).find(p => p && 'part:' + p.partId === choice) : null;
       const no = '제' + (q.sourceQuestionNo || 1) + '문';
-      const kind = choice === 'round' ? '정규 응시' : part ? '집중 연습' : '문항별 연습';
+      // 7단계 보완: 응시 방식 칸과 겹치던 긴 설명 대신 종류 옆에 짧게 적는다(요구 13.3).
+      const kind = choice === 'round' ? '정규 응시(공통 타이머, 일시정지 없음)' : (part ? '집중 연습' : '문항별 연습') + '(일시정지 가능, 정규 통계와 별도)';
       const range = choice === 'round' ? (q.roundLabel || '회차') + ' 전체 ' + facts.items + '문항' : part ? no + ' · ' + (part.label || part.partId) : no + ' 전체';
-      const about = choice === 'round'
-        ? '회차 전체를 한 시험으로 풉니다. 공통 타이머이고 일시정지가 없으며, 제출하면 문항마다 순서대로 채점합니다.'
-        : part ? '이 물음과 필요한 지문만 풉니다. 일시정지할 수 있고, 정규 응시 통계와 따로 셉니다.'
-          : '이 문항의 모든 물음을 풉니다. 일시정지할 수 있고, 정규 응시 통계와 따로 셉니다.';
       const score = choice === 'round'
         ? (facts.confirmedPoints != null ? '합계 ' + facts.confirmedPoints + '점' : '미확인 ' + facts.unconfirmed + '문항')
         : part ? '미확인(물음 배점은 확인 절차가 없습니다)' : (ES && ES.maxScoreText ? ES.maxScoreText(q.originalMaxScore, q.originalMaxScoreConfirmed === true) : '미확인');
@@ -1556,7 +1555,6 @@
       if (facts.dependsOn) warns.push('이 물음은 선행 물음의 결론을 전제로 합니다. 혼자 풀기 어려우면 문항 전체로 응시해 주세요.');
       if (facts.unconfirmed) warns.push('배점이 확인되지 않아 기본 시험시간·권장 분량·종합 참고 점수에 쓰지 않습니다.');
       return `<dl class="exam-summary">${rows.map(([k, v]) => `<dt>${escapeHtml(k)}</dt><dd>${escapeHtml(v)}</dd>`).join('')}</dl>` +
-        `<p class="mt-1">${escapeHtml(about)}</p>` +
         warns.map(w => `<p class="mt-1 text-amber-700 font-bold">⚠ ${escapeHtml(w)}</p>`).join('');
     }
     window.onExamScopeChange = onExamScopeChange;
@@ -3811,6 +3809,8 @@
       const btn = document.getElementById('exam-passage-btn');
       if (btn) btn.classList.toggle('is-active', next);
       try { localStorage.setItem('cpla_passage_open', next ? '1' : '0'); } catch (e) {}
+      // 7단계 보완: 1023px 이하에서는 패널이 답안지 위(문서 흐름 안)에 펼쳐지므로, 아래쪽에서 열면 패널이 보이게 옮긴다.
+      if (next && window.matchMedia && window.matchMedia('(max-width: 1023.98px)').matches && drawer.scrollIntoView) drawer.scrollIntoView({ block: 'nearest' });
       const relayout = () => {
         const c = document.getElementById('answer-lines');
         if (c) fitAnswerRowFonts(c);
@@ -5085,7 +5085,8 @@
         `<p class="text-[11px] font-bold ${it.status === 'failed' || it.status === 'missing' ? 'text-rose-600' : 'text-slate-500'}">${escapeHtml(ROUND_STATUS_TEXT[it.status] || it.status)}${it.error ? ` · <span class="font-normal">${escapeHtml(it.error)}</span>` : ''}</p></div>` +
         `<dl class="exam-round-nums"><div><dt>AI 채점</dt><dd class="text-emerald-700">${typeof it.score === 'number' ? escapeHtml(EXAM_SESSION.aiScoreText(it.score)) : '-'}</dd></div>` +
         `<div><dt>원본 배점</dt><dd>${escapeHtml(EXAM_SESSION.maxScoreText(it.maxScore, it.maxScoreConfirmed))}</dd></div></dl>` +
-        (it.status === 'done' && it.recordId != null ? `<button type="button" onclick="viewHistory(${Number(it.recordId)})" class="${btn}bg-white border border-indigo-200 text-indigo-700">결과·첨삭</button>` : '') +
+        // 결과 버튼이 없는 문항도 같은 칸을 비워 두어 점수·배점·버튼 위치를 문항마다 맞춘다.
+        (it.status === 'done' && it.recordId != null ? `<button type="button" onclick="viewHistory(${Number(it.recordId)})" class="${btn}bg-white border border-indigo-200 text-indigo-700">결과·첨삭</button>` : '<span class="exam-round-slot" aria-hidden="true"></span>') +
         `</li>`).join('');
       const compLine = comp.value != null
         ? `<p class="text-[13px] font-extrabold text-indigo-900 mt-2">종합 참고 점수 ${escapeHtml(EXAM_SESSION.compositeText(comp.value))} <span class="text-[10px] font-bold text-slate-500">(100점 기준 참고값)</span></p>` +
@@ -5103,8 +5104,9 @@
       if (!live) buttons.push(`<button type="button" onclick="closeRoundPanel()" class="${btn}bg-white border border-slate-300 text-slate-600">닫기</button>`);
       box.innerHTML =
         `<p class="text-[12px] md:text-[13px] font-extrabold text-indigo-900">회차 응시 결과 · ${escapeHtml(view.title)}${statusText ? ' · ' + escapeHtml(statusText) : ''}</p>` +
-        `<ul class="mt-2">${rows}</ul>` +
+        // 7단계 보완: 종합 참고 점수(또는 계산하지 않은 사유)를 문항 목록보다 먼저 보인다.
         compLine +
+        `<ul class="mt-2">${rows}</ul>` +
         (live && roundPersistFailed ? `<p class="text-[11px] font-bold text-rose-700 mt-1">⚠ 채점 진행 상태를 이 기기에 임시 저장하지 못했습니다. 이 화면을 닫으면 저장 대기 결과를 잃을 수 있으니 먼저 내보내 주세요.</p>` : '') +
         `<div class="mt-2 flex flex-wrap gap-2">${buttons.join('')}</div>`;
       box.classList.remove('hidden');

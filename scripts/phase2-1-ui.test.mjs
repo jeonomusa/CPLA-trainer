@@ -213,11 +213,56 @@ test("배포 파일: viewport 확대 허용, 화면 요소, 캐시 버전, 테�
   assert.ok(!/user-scalable\s*=\s*no|maximum-scale/.test(html));
   assert.ok(/id="exam-tree" class="hidden"/.test(html) && html.includes('class="exam-setup-grid"') && html.includes('id="exam-rubric-box"'));
   assert.ok(!html.includes('id="room-curr-page-bottom"'), "쪽 번호는 상단 한 곳에만");
-  for (const f of ["app", "study-library", "exam-session"]) assert.ok(html.includes("js/" + f + ".js?v=20261231a"), f);
-  assert.ok(html.includes("css/app.css?v=20261231a"), "CSS 캐시 버전");
+  for (const f of ["study-library", "exam-session"]) assert.ok(html.includes("js/" + f + ".js?v=20261231a"), f);
+  // 7단계 보완에서 app.js·app.css를 20261231b로 올렸다.
+  assert.ok(html.includes("js/app.js?v=20261231b") && !html.includes("js/app.js?v=20261231a"), "app");
+  // 밝은 회색 바탕 대비 보완에서 app.css를 20261231c로 올렸다.
+  assert.ok(html.includes("css/app.css?v=20261231c") && !/css\/app\.css\?v=20261231[ab]/.test(html), "CSS 캐시 버전");
   assert.ok(html.includes("js/sheet-layout.js?v=20261215f") && html.includes("js/redpen.js?v=20261217a"), "답안지·빨간펜(보호 파일)은 바꾸지 않았다");
   const css = readFileSync(new URL("../css/app.css", import.meta.url), "utf8");
   assert.ok(css.includes("@media print") && css.includes("prefers-reduced-motion"), "인쇄 규격 유지, 움직임 줄이기 존중");
   const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
   assert.ok(pkg.scripts.test.includes("scripts/phase2-1-ui.test.mjs"));
+});
+
+// ───────────────────────── 7단계 보완(QA 부분 통과 4건 대응) ─────────────────────────
+
+test("7단계 보완: 긴 안내는 자르지 않고 길이만큼 오래 보이며(3~12초), 새 안내가 앞 안내의 숨김 예약을 지운다", () => {
+  const from = APP.indexOf("let msgHideTimer = null;"), to = APP.indexOf("function escapeHtml(", from);
+  assert.ok(from > 0 && to > from);
+  const box = { textContent: "", style: { display: "none" } };
+  const delays = [];
+  let cleared = 0;
+  const sandbox = {
+    document: { getElementById: (id) => (id === "message-box" ? box : null) },
+    setTimeout: (fn, ms) => { delays.push(ms); return delays.length; },
+    clearTimeout: () => { cleared += 1; },
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(APP.slice(from, to), sandbox, { filename: "app-showmsg.js" });
+  sandbox.showMsg("짧은 안내");
+  sandbox.showMsg("가".repeat(100));
+  sandbox.showMsg("가".repeat(500));
+  same(delays, [3000, 8000, 12000]);
+  assert.equal(cleared, 3);
+  assert.equal(box.textContent, "가".repeat(500), "안내 문구를 자르지 않는다");
+  assert.equal(box.style.display, "block");
+});
+
+test("7단계 보완: 좁은 화면 지문 패널은 답안지 위(시험 화면 안)에 있고, 시작 버튼은 하나이며, 결과 화면 순서·글자 대비·안내 줄바꿈·종합 점수 우선 표시가 있다", () => {
+  const html = HTML();
+  const room = html.indexOf('id="exam-room"'), tabs = html.indexOf('id="exam-item-tabs"'), drawer = html.indexOf('id="passage-drawer"'), sheet = html.indexOf('id="answer-sheet"');
+  assert.ok(room > 0 && tabs > room && drawer > tabs && drawer < sheet, "지문 패널은 문항 탭 뒤, 답안지 앞");
+  assert.equal((html.match(/onclick="startExam\(\)"/g) || []).length, 1, "시작 버튼은 하나");
+  assert.ok(/<div class="exam-start-bar">\s*<button onclick="startExam\(\)"/.test(html), "시작 버튼은 화면 아래에 붙는 막대 안");
+  assert.ok(html.includes('class="res-later w-full rounded-2xl') && html.includes('id="res-grounded-explain-card" class="res-later') && html.includes('class="res-last grid'), "모바일에서 학습 도구를 총평·감점 뒤로");
+  for (const fn of ["retryFromLastExamResult()", "saveLastExamWeaknessFlashcards()", "explainLastExamDeductionWithAI()", "runGroundedExamExplain()"]) assert.ok(html.includes(fn), "기존 기능 유지: " + fn);
+  const css = readFileSync(new URL("../css/app.css", import.meta.url), "utf8");
+  assert.ok(css.includes("#exam-room #passage-drawer { position: relative !important;") && css.includes('#exam-room #passage-drawer:not([data-open="1"]) { display: none; }'), "1023px 이하는 문서 흐름 안에서 펼치고 접는다");
+  assert.ok(css.includes("#message-box { white-space: normal;"), "긴 안내 줄바꿈");
+  assert.ok(css.includes("main .text-slate-300, main .text-slate-400 { color: #64748b; }"), "연한 글자 대비 보완");
+  assert.ok(css.includes("#result-container > .res-later { order: 10; }") && css.includes(".desktop-nav-btn { padding: 8px 9px;"));
+  const panel = appBody("function renderRoundPanel(");
+  assert.ok(panel.indexOf("compLine +") > 0 && panel.indexOf("compLine +") < panel.indexOf('<ul class="mt-2">'), "종합 참고 점수를 문항 목록보다 먼저");
+  assert.ok(panel.includes("exam-round-slot"), "결과 버튼이 없는 문항도 같은 칸");
 });

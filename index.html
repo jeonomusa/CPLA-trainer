@@ -9,7 +9,7 @@
   <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
   <link href="https://cdn.jsdelivr.net/npm/remixicon@3.5.0/fonts/remixicon.css" rel="stylesheet">
   <script src="js/config.js"></script>
-  <link rel="stylesheet" href="css/app.css?v=20261231a">
+  <link rel="stylesheet" href="css/app.css?v=20261231c">
 </head>
 <body class="pb-24">
 
@@ -636,8 +636,11 @@
               <option value="untimed">연습: 시간 제한 없음(경과 시간만 기록, 자동 제출 없음)</option>
             </select>
           </div>
-          <button onclick="startExam()" class="w-full py-3 md:py-4 bg-slate-900 text-white rounded-xl font-bold text-sm md:text-lg hover:bg-slate-800 active:scale-95 transition-all">⏱️ 시험 시작</button>
         </div>
+        </div>
+        <!-- 7단계 보완: 시작 버튼 하나를 카드 아래에 두고, 긴 목록을 보는 동안에도 화면 아래에 붙어 있게 한다(css .exam-start-bar). -->
+        <div class="exam-start-bar">
+          <button onclick="startExam()" class="w-full py-3 md:py-4 bg-slate-900 text-white rounded-xl font-bold text-sm md:text-lg hover:bg-slate-800 active:scale-95 transition-all">⏱️ 시험 시작</button>
         </div>
       </div>
       
@@ -667,6 +670,15 @@
         <!-- 회차 전체 응시의 문항 탭(6단계). 한 문항 응시에서는 숨긴다. -->
         <div id="exam-item-tabs" class="hidden flex flex-wrap gap-1.5 mb-3" role="tablist" aria-label="문항 이동"></div>
 
+        <!-- 문제 지문 패널. 1024px 이상은 왼쪽에 붙는 고정 패널, 1023px 이하는 답안지 위에서 펼치고 접는다(css). 7단계 보완: 시험 화면 안으로 옮겼다. -->
+        <aside id="passage-drawer" class="fixed top-0 left-0 h-full bg-white shadow-2xl z-[70] -translate-x-full transition-transform duration-200 flex flex-col" aria-label="문제 지문">
+          <div class="flex items-center justify-between px-5 py-3 border-b border-slate-200 bg-slate-50">
+            <span class="text-xs font-bold text-slate-600 tracking-wider">문제 지문</span>
+            <button type="button" onclick="toggleExamPassage(false)" class="text-slate-600 hover:text-slate-900 text-sm font-bold px-2 min-h-[44px]">접기 ✕</button>
+          </div>
+          <div id="room-q-full" class="flex-1 overflow-y-auto px-5 py-4 text-[15px] md:text-base leading-[1.8] text-slate-700 whitespace-pre-wrap"></div>
+        </aside>
+
         <div class="space-y-4">
           <div class="w-full">
             <div id="answer-sheet" class="bg-white border-2 border-slate-300 rounded-xl overflow-hidden shadow-sm mx-auto w-full">
@@ -689,14 +701,6 @@
             </div>
           </div>
         </div>
-
-        <aside id="passage-drawer" class="fixed top-0 left-0 h-full bg-white shadow-2xl z-[70] -translate-x-full transition-transform duration-200 flex flex-col">
-          <div class="flex items-center justify-between px-5 py-3 border-b border-slate-200 bg-slate-50">
-            <span class="text-xs font-bold text-slate-500 tracking-wider">문제 지문</span>
-            <button type="button" onclick="toggleExamPassage(false)" class="text-slate-400 hover:text-slate-700 text-sm font-bold px-2">닫기 ✕</button>
-          </div>
-          <div id="room-q-full" class="flex-1 overflow-y-auto px-5 py-4 text-[15px] md:text-base leading-[1.8] text-slate-700 whitespace-pre-wrap"></div>
-        </aside>
       </div>
     </div>
 
@@ -764,7 +768,8 @@
         <!-- 감점 포인트 · 쟁점 핵심 체크 · 인용 법령 정확도 검증 -->
         <div id="res-precheck-panel" class="space-y-4 md:space-y-5"></div>
 
-        <div class="w-full rounded-2xl border border-slate-200 bg-white p-5 md:p-6 shadow-sm">
+        <!-- res-later·res-last: 모바일(767px 이하)에서만 총평·감점·잘한 점·부족한 점·조언 뒤로 순서를 옮긴다(css). 넓은 화면 순서와 기능은 그대로다. -->
+        <div class="res-later w-full rounded-2xl border border-slate-200 bg-white p-5 md:p-6 shadow-sm">
           <h3 class="text-[15px] font-bold text-slate-800 mb-3 flex items-center gap-2"><i class="ri-compass-discover-line text-slate-500"></i> 결과 한눈에 보기 · 복습 연결</h3>
           <div class="grid grid-cols-2 md:grid-cols-4 gap-2 md:gap-3 mb-3">
             <div class="bg-white rounded-xl border border-slate-200 p-2.5 md:p-3 text-center shadow-sm">
@@ -804,7 +809,7 @@
           <p class="text-[10px] text-slate-400 mt-2 leading-snug"><i class="ri-information-line"></i> 「AI 감점·보완 설명」은 채점 요약만 넣습니다. 저장한 카드·개요 등만 근거로 하는 해설은 아래 카드에서 받으세요.</p>
         </div>
 
-        <div id="res-grounded-explain-card" class="neo-card p-4 md:p-6 border-t-4 border-t-teal-600 bg-gradient-to-br from-teal-50/40 to-white">
+        <div id="res-grounded-explain-card" class="res-later neo-card p-4 md:p-6 border-t-4 border-t-teal-600 bg-gradient-to-br from-teal-50/40 to-white">
           <div class="flex flex-col md:flex-row md:items-start md:justify-between gap-3 mb-3">
             <div>
               <h3 class="font-bold text-sm md:text-base text-slate-800 flex items-center gap-2"><i class="ri-bookmark-3-fill text-teal-600"></i> 자료 기반 해설</h3>
@@ -823,7 +828,7 @@
           <div id="res-grounded-explain-panel" class="hidden text-[11px] md:text-[13px] leading-relaxed p-3 md:p-4 bg-white border border-teal-100 rounded-xl text-slate-700 shadow-inner"></div>
         </div>
 
-        <div id="res-grounding-used-wrap" class="neo-card p-4 md:p-6 border border-slate-200 bg-slate-50/60 hidden">
+        <div id="res-grounding-used-wrap" class="res-later neo-card p-4 md:p-6 border border-slate-200 bg-slate-50/60 hidden">
           <details id="res-grounding-used-details" class="group">
             <summary class="cursor-pointer font-bold text-sm text-slate-800 list-none flex items-center gap-2">
               <i class="ri-arrow-down-s-line group-open:rotate-180 transition-transform"></i>
@@ -860,7 +865,7 @@
           <ul class="text-[11px] md:text-[13px] leading-relaxed text-slate-700 pl-4 list-disc space-y-1 md:space-y-2" id="res-next"></ul>
         </div>
         
-        <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 md:gap-6">
+        <div class="res-last grid grid-cols-1 lg:grid-cols-2 gap-4 md:gap-6">
           <div class="neo-card p-4 md:p-6 border-t-4 border-t-indigo-500 bg-indigo-50/10 flex flex-col h-[400px]">
             <h4 class="font-bold text-sm md:text-base text-indigo-700 mb-2 md:mb-3 flex items-center gap-1 shrink-0"><i class="ri-file-list-3-line"></i> 모범답안 및 채점기준</h4>
             <div id="res-rubric" class="text-[12px] md:text-[13px] leading-relaxed text-slate-600 whitespace-pre-wrap flex-1 overflow-y-auto p-3 bg-white border border-indigo-100 rounded-lg shadow-inner"></div>
@@ -872,7 +877,7 @@
           </div>
         </div>
 
-        <button onclick="navigate('dashboard')" class="w-full py-3 md:py-4 bg-slate-100 text-slate-600 text-sm md:text-base font-bold rounded-xl hover:bg-slate-200">대시보드로 돌아가기</button>
+        <button onclick="navigate('dashboard')" class="res-last w-full py-3 md:py-4 bg-slate-100 text-slate-600 text-sm md:text-base font-bold rounded-xl hover:bg-slate-200">대시보드로 돌아가기</button>
       </div>
 
       <!-- 빨간펜 첨삭 답안지 뷰 (탭을 열 때 1회만 채운다) -->
@@ -969,7 +974,7 @@
   <script src="js/attempt-store.js?v=20261225a"></script>
   <script src="js/library-store.js?v=20261225a"></script>
   <script src="js/data-reset.js?v=20261226a"></script>
-  <script src="js/app.js?v=20261231a"></script>
+  <script src="js/app.js?v=20261231b"></script>
   <script src="js/grading-pipeline.js?v=20261215f"></script>
   <script src="js/study-library.js?v=20261231a"></script>
   <script src="js/redpen-matcher.js?v=20261215g"></script>
