@@ -2,14 +2,14 @@
 <html lang="ko">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>노무사 아웃풋 트레이너 - AI Master</title>
   <script src="https://cdn.tailwindcss.com"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
   <link href="https://cdn.jsdelivr.net/npm/remixicon@3.5.0/fonts/remixicon.css" rel="stylesheet">
   <script src="js/config.js"></script>
-  <link rel="stylesheet" href="css/app.css?v=20261215p2">
+  <link rel="stylesheet" href="css/app.css?v=20261231a">
 </head>
 <body class="pb-24">
 
@@ -115,7 +115,7 @@
 
       <div class="neo-card p-4 md:p-6 mb-6">
         <div class="flex justify-between items-center mb-4">
-          <h3 class="font-bold text-slate-800 flex items-center gap-2 text-sm md:text-base"><i class="ri-line-chart-line text-rose-500"></i> 모의고사 점수 추이</h3>
+          <h3 class="font-bold text-slate-800 flex items-center gap-2 text-sm md:text-base"><i class="ri-line-chart-line text-rose-500"></i> 모의고사 점수 추이 <span class="text-[10px] font-bold text-slate-400">100점 기준 · 회차는 종합 참고 점수</span></h3>
         </div>
         <div class="chart-wrapper"><canvas id="chart-scores"></canvas></div>
       </div>
@@ -140,7 +140,7 @@
               <tr class="text-[10px] md:text-[11px] font-bold text-gray-400 uppercase border-b border-gray-100">
                 <th class="pb-3 px-2 text-center">날짜</th>
                 <th class="pb-3 px-2 text-center">과목</th>
-                <th class="pb-3 px-2 text-center">점수</th>
+                <th class="pb-3 px-2 text-center">AI 점수</th>
                 <th class="pb-3 px-2 text-center">관리</th>
               </tr>
             </thead>
@@ -520,10 +520,9 @@
     
     <!-- 실전 모의고사 -->
     <div id="page-exam" class="page-content">
-      <h2 class="text-2xl font-extrabold text-slate-800 mb-2 flex items-center gap-2"><i class="ri-edit-box-line"></i> 실전 모의고사</h2>
-      <p class="text-sm text-gray-500 mb-6">강사님의 채점평을 바탕으로 가장 깐깐하게 채점받고, 부족한 점을 점검하세요!</p>
-      
-      <div id="exam-setup" class="neo-card p-6 md:p-8 max-w-2xl mx-auto">
+      <h2 class="text-2xl font-extrabold text-slate-800 mb-6 flex items-center gap-2"><i class="ri-edit-box-line"></i> 실전 모의고사</h2>
+
+      <div id="exam-setup" class="neo-card p-6 md:p-8 mx-auto">
         <div id="exam-session-recover" class="hidden mb-4 md:mb-6 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-left">
           <p class="text-[11px] md:text-xs font-bold text-amber-900 leading-relaxed" id="exam-session-recover-text"></p>
           <div class="mt-2 flex gap-2">
@@ -535,15 +534,19 @@
         <div id="exam-pending-panel" class="hidden mb-4 md:mb-6 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-left" aria-live="polite"></div>
         <!-- 회차 전체 응시의 채점 상태·결과 요약(6단계). 내용은 app.js(renderRoundPanel)가 채운다. -->
         <div id="exam-round-panel" class="hidden mb-4 md:mb-6 rounded-xl border border-indigo-200 bg-indigo-50/40 px-4 py-3 text-left" aria-live="polite"></div>
-        <div class="space-y-4 md:space-y-6">
+        <!-- 7단계: 넓은 화면(실제 카드 너비 기준)은 왼쪽 시험 선택, 오른쪽 응시 조건. 좁으면 한 줄로 쌓는다(css .exam-setup-grid). -->
+        <div class="exam-setup-grid">
+        <div class="exam-setup-pick space-y-4 md:space-y-5">
           <div><label class="text-[11px] md:text-xs font-bold text-gray-500 block mb-2">과목</label>
             <select id="exam-subject" onchange="updateExamQList()" class="w-full p-3 md:p-4 bg-gray-50 rounded-xl font-bold border-none outline-none focus:ring-2 focus:ring-emerald-500">
               <option>노동법</option><option>인사노무관리</option><option>행정쟁송법</option><option>민사소송법</option>
             </select>
           </div>
+          <!-- 7단계(요구 12): 학습자료실 회차 목록. 회차는 접힌 채 시작하고, 고르기만 한다. 내용은 app.js(renderExamTree)가 채운다. -->
+          <div id="exam-tree" class="hidden" aria-label="학습자료실 회차 목록"></div>
           <div>
             <div class="flex justify-between items-center mb-2">
-              <label class="text-[11px] md:text-xs font-bold text-gray-500 block">문제 선택</label>
+              <label for="exam-question-select" class="text-[11px] md:text-xs font-bold text-gray-500 block">직접 등록 문제 · 직접 입력</label>
               <button onclick="toggleExamManager()" class="text-[10px] md:text-xs font-bold text-blue-500 bg-blue-50 px-2 py-1 rounded hover:bg-blue-100"><i class="ri-edit-line"></i> 관리</button>
             </div>
             <select id="exam-question-select" onchange="previewQuestion()" class="w-full p-3 md:p-4 bg-gray-50 rounded-xl font-bold border-none outline-none focus:ring-2 focus:ring-emerald-500">
@@ -568,6 +571,16 @@
             </div>
           </div>
           
+          <textarea id="exam-direct-q" class="w-full h-24 md:h-32 p-3 md:p-4 bg-gray-50 rounded-xl text-[13px] md:text-sm font-medium outline-none resize-y focus:ring-2 focus:ring-emerald-500" placeholder="문제를 입력하세요."></textarea>
+        </div>
+        <div class="exam-setup-cond space-y-4 md:space-y-5">
+          <!-- 6단계 응시 범위 + 7단계 선택 요약(범위·응시 종류·원본 배점·예상 요청 수). 학습자료실 문항에서만 보인다. -->
+          <div id="exam-scope-box" class="hidden p-3 md:p-4 rounded-xl border border-slate-200 bg-white">
+            <label for="exam-scope-select" class="text-[10px] md:text-xs font-bold text-slate-600 block mb-2">선택한 시험</label>
+            <select id="exam-scope-select" onchange="onExamScopeChange()" class="w-full p-2.5 md:p-3 mb-2 bg-gray-50 rounded-lg text-xs md:text-sm font-bold border-none outline-none focus:ring-2 focus:ring-emerald-500"></select>
+            <div id="exam-scope-note" class="text-[11px] text-slate-600 leading-relaxed" aria-live="polite"></div>
+          </div>
+
           <div id="exam-library-materials" class="hidden p-3 md:p-4 rounded-xl border border-indigo-100 bg-indigo-50/40">
             <div class="flex items-center justify-between mb-2">
               <label class="text-[10px] md:text-xs font-bold text-indigo-800 flex items-center gap-1"><i class="ri-links-line"></i> 학습자료실 강사 자료</label>
@@ -576,17 +589,8 @@
             <div id="exam-library-material-rows" class="space-y-1.5"></div>
             <p id="exam-library-material-note" class="text-[10px] text-slate-500 mt-2 leading-relaxed"></p>
           </div>
-
-          <!-- 6단계: 응시 범위(문항 전체·회차 전체·물음 하나). 학습자료실 문항에서만 보인다. -->
-          <div id="exam-scope-box" class="hidden p-3 md:p-4 rounded-xl border border-slate-200 bg-white">
-            <label for="exam-scope-select" class="text-[10px] md:text-xs font-bold text-slate-600 block mb-2">응시 범위</label>
-            <select id="exam-scope-select" onchange="onExamScopeChange()" class="w-full p-2.5 md:p-3 bg-gray-50 rounded-lg text-xs md:text-sm font-bold border-none outline-none focus:ring-2 focus:ring-emerald-500"></select>
-            <p id="exam-scope-note" class="text-[10px] text-slate-500 mt-2 leading-relaxed"></p>
-          </div>
-
-          <textarea id="exam-direct-q" class="w-full h-24 md:h-32 p-3 md:p-4 bg-gray-50 rounded-xl text-[13px] md:text-sm font-medium outline-none resize-y focus:ring-2 focus:ring-emerald-500" placeholder="문제를 입력하세요."></textarea>
           
-          <div class="p-3 md:p-4 bg-emerald-50/50 rounded-xl border border-emerald-100">
+          <div id="exam-rubric-box" class="p-3 md:p-4 bg-emerald-50/50 rounded-xl border border-emerald-100">
             <div class="flex justify-between items-center mb-3">
               <label class="text-[10px] md:text-xs font-bold text-emerald-700 flex items-center gap-1"><i class="ri-file-text-line"></i> 강사 채점평 및 주의사항 (선택)</label>
               <div class="flex gap-3">
@@ -634,6 +638,7 @@
           </div>
           <button onclick="startExam()" class="w-full py-3 md:py-4 bg-slate-900 text-white rounded-xl font-bold text-sm md:text-lg hover:bg-slate-800 active:scale-95 transition-all">⏱️ 시험 시작</button>
         </div>
+        </div>
       </div>
       
       <div id="exam-room" class="hidden">
@@ -674,10 +679,10 @@
               </div>
               <div id="symbol-menu" class="hidden fixed z-[80] bg-white border border-slate-200 rounded-xl shadow-xl p-2 grid grid-cols-5 gap-1"></div>
               <div id="answer-lines" class="bg-white"></div>
-              <div class="p-3 md:p-4 bg-gray-50 border-t border-gray-200 grid grid-cols-3 items-center gap-2">
-                <button onclick="changePage(-1)" class="justify-self-start px-3 md:px-4 py-1.5 md:py-2 bg-white border border-gray-200 rounded-lg text-[11px] md:text-xs font-bold">◀ 이전 장</button>
-                <span class="justify-self-center text-xs md:text-sm font-extrabold text-slate-700 whitespace-nowrap"><span id="room-curr-page-bottom">1</span> / <span id="room-total-page-bottom">20</span> 장</span>
-                <button onclick="changePage(1)" class="justify-self-end px-3 md:px-4 py-1.5 md:py-2 bg-white border border-gray-200 rounded-lg text-[11px] md:text-xs font-bold">다음 장 ▶</button>
+              <!-- 7단계: 쪽 번호는 상단 막대 한 곳에만 둔다(중복 표시 제거). -->
+              <div class="p-3 md:p-4 bg-gray-50 border-t border-gray-200 flex items-center justify-between gap-2">
+                <button onclick="changePage(-1)" class="px-3 md:px-4 py-1.5 md:py-2 bg-white border border-gray-200 rounded-lg text-[11px] md:text-xs font-bold">◀ 이전 장</button>
+                <button onclick="changePage(1)" class="px-3 md:px-4 py-1.5 md:py-2 bg-white border border-gray-200 rounded-lg text-[11px] md:text-xs font-bold">다음 장 ▶</button>
               </div>
                 </div>
               </div>
@@ -942,7 +947,7 @@
   </main>
 
   <div class="fixed bottom-0 left-0 right-0 h-16 md:h-20 bg-white border-t border-gray-100 flex md:hidden items-center justify-around px-2 z-50 shadow-[0_-4px_10px_rgba(0,0,0,0.05)] overflow-x-auto no-scrollbar">
-    <button class="nav-btn active flex-1 min-w-[50px]" id="m-nav-dashboard" onclick="navigate('dashboard')"><i class="ri-dashboard-line text-lg"></i><span class="text-[9px] whitespace-nowrap">홈</span></button>
+    <button class="nav-btn active flex-1 min-w-[50px]" id="m-nav-dashboard" onclick="navigate('dashboard')"><i class="ri-dashboard-line text-lg"></i><span class="text-[9px] whitespace-nowrap">대시보드</span></button>
     <button class="nav-btn flex-1 min-w-[50px]" id="m-nav-library" onclick="navigate('library')"><i class="ri-folder-download-line text-lg"></i><span class="text-[9px] whitespace-nowrap">자료실</span></button>
     <button class="nav-btn flex-1 min-w-[50px]" id="m-nav-flashcard" onclick="navigate('flashcard')"><i class="ri-stack-line text-lg"></i><span class="text-[9px] whitespace-nowrap">카드</span></button>
     <button class="nav-btn flex-1 min-w-[50px]" id="m-nav-blank" onclick="navigate('blank')"><i class="ri-edit-2-line text-lg"></i><span class="text-[9px] whitespace-nowrap">빈칸</span></button>
@@ -959,14 +964,14 @@
   <script src="js/storage-split.js?v=20261230a"></script>
   <script src="js/study-idb.js?v=20261225a"></script>
   <script src="js/study-adapter.js?v=20261229b"></script>
-  <script src="js/exam-session.js?v=20261230a"></script>
+  <script src="js/exam-session.js?v=20261231a"></script>
   <script src="js/account-guard.js?v=20261219b"></script>
   <script src="js/attempt-store.js?v=20261225a"></script>
   <script src="js/library-store.js?v=20261225a"></script>
   <script src="js/data-reset.js?v=20261226a"></script>
-  <script src="js/app.js?v=20261230a"></script>
+  <script src="js/app.js?v=20261231a"></script>
   <script src="js/grading-pipeline.js?v=20261215f"></script>
-  <script src="js/study-library.js?v=20261229a"></script>
+  <script src="js/study-library.js?v=20261231a"></script>
   <script src="js/redpen-matcher.js?v=20261215g"></script>
   <script src="js/redpen.js?v=20261217a"></script>
 

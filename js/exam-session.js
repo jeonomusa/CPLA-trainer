@@ -727,6 +727,59 @@
     };
   }
 
+  // ===== 7단계: 점수 표시 규칙(요구 14.14·29.3) =====
+  // AI 채점 점수(CPLA 100점 기준), 사용자가 확인한 원본 배점, 종합 참고 점수를 서로 다른 문구로 보인다.
+
+  function finiteNum(v) {
+    return typeof v === "number" && isFinite(v);
+  }
+
+  /** AI 채점 점수. 숫자가 아니면(근거 부족 등) 0점이 아니라 미확정이다. */
+  function aiScoreText(score) {
+    return finiteNum(score) ? String(score) + " / 100" : "미확정";
+  }
+
+  /** 원본 배점. 사용자가 확인한 값만 숫자로 보인다. 미확인 판독값은 숫자를 보이지 않아 확정 배점과 섞이지 않게 한다. */
+  function maxScoreText(maxScore, confirmed) {
+    return confirmed === true && finiteNum(maxScore) && maxScore > 0 ? maxScore + "점" : "미확인";
+  }
+
+  /** 종합 참고 점수(100점 기준 가중 평균). 값이 없으면 빈 문자열이고, 사유는 compositeScore의 message를 쓴다. */
+  function compositeText(value) {
+    return finiteNum(value) ? (Math.round(value * 10) / 10).toFixed(1) + " / 100" : "";
+  }
+
+  /**
+   * 응시 화면 표시용으로 문제 문자열을 지문과 질문으로 나눈다(요구 15.3). 채점에 보내는 문자열은 바꾸지 않는다.
+   * - separator: 공통 지문·참조 지문을 이은 구분 문자열(study-adapter COMMON_SEPARATOR). 앞 조각은 지문, 마지막 조각은 질문이다.
+   * - partPieces: 집중 연습이면 { passage, extraFacts } 원문 조각. 질문 조각이 정확히 그 글로 시작할 때만 떼어 낸다.
+   * 결과 조각의 text + after를 이으면 원래 문자열과 같다(무손실). 나눌 수 없으면 조각 하나를 돌려준다.
+   */
+  function splitExamQuestion(text, opts) {
+    var o = opts || {};
+    var s = String(text == null ? "" : text);
+    var sep = typeof o.separator === "string" && o.separator ? o.separator : "";
+    var partSep = typeof o.partSeparator === "string" ? o.partSeparator : "\n\n";
+    var chunks = sep ? s.split(sep) : [s];
+    var out = [];
+    for (var i = 0; i < chunks.length - 1; i++) out.push({ kind: "passage", label: "지문", text: chunks[i], after: sep });
+    var rest = chunks[chunks.length - 1];
+    var pp = o.partPieces || null;
+    function take(piece, kind, label) {
+      if (!piece || rest.length <= piece.length || rest.indexOf(piece) !== 0) return;
+      var tail = rest.slice(piece.length);
+      var after = partSep && tail.indexOf(partSep) === 0 ? partSep : "";
+      out.push({ kind: kind, label: label, text: piece, after: after });
+      rest = tail.slice(after.length);
+    }
+    if (pp) {
+      take(pp.passage, "passage", "공통 지문");
+      take(pp.extraFacts, "facts", "추가 사실관계");
+    }
+    out.push({ kind: "question", label: o.questionLabel || "문제", text: rest, after: "" });
+    return out;
+  }
+
   var api = {
     VERSION: "1.2.0",
     EXPORT_KIND: EXPORT_KIND,
@@ -746,6 +799,10 @@
     groupStatus: groupStatus,
     compositeScore: compositeScore,
     COMPOSITE_REASONS: COMPOSITE_REASONS,
+    aiScoreText: aiScoreText,
+    maxScoreText: maxScoreText,
+    compositeText: compositeText,
+    splitExamQuestion: splitExamQuestion,
     annotateDecision: annotateDecision,
     makePendingResult: makePendingResult,
     normalizePendingResult: normalizePendingResult,

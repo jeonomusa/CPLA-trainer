@@ -1524,15 +1524,40 @@
       const timeEl = document.getElementById('exam-time');
       if (minutes && timeEl) timeEl.value = String(minutes);
       const note = document.getElementById('exam-scope-note');
-      if (note) {
-        const lines = [];
-        if (choice === 'round') lines.push(`정규 응시: 회차의 ${facts.items}문항을 한 시험으로 풉니다. 문항 탭으로 오가고, 제출하면 문항마다 하나씩 순서대로 채점합니다. 예상 서버 요청 약 ${facts.requests}건(법학 문항당 3건, 비법학 2건, 미작성 문항은 요청하지 않음).`);
-        else if (choice.indexOf('part:') === 0) lines.push('집중 연습: 이 물음과 필요한 공통 지문·추가 사실관계만 풉니다. 기록은 정규 응시 통계와 따로 셉니다.' + (facts.dependsOn ? ' ⚠ 이 물음은 선행 물음의 결론을 전제로 합니다. 혼자 풀기 어려우면 문항 전체로 응시해 주세요.' : ''));
-        else if (q && q.sourceMaterialId) lines.push(`문항별 연습: 이 문항의 모든 물음을 함께 풉니다. 기록은 정규 응시 통계와 따로 셉니다. 예상 서버 요청 ${facts.requests}건.`);
-        if (q && q.sourceMaterialId && facts.unconfirmed) lines.push('원본 배점이 확인되지 않은 문항이 있어 기본 시험시간·권장 분량·종합 참고 점수에 배점을 쓰지 않습니다.');
-        note.textContent = lines.join(' ');
-      }
+      if (note) note.innerHTML = q && q.sourceMaterialId ? examScopeSummaryHtml(q, choice, facts) : '';
+      // 회차·물음 응시는 준비 화면의 직접 입력 문제·채점 기준을 쓰지 않으므로(startScopedExam) 그 칸을 숨긴다. 문항 전체 응시와 직접 입력은 그대로다.
+      const scoped = choice !== 'question';
+      const rubricBox = document.getElementById('exam-rubric-box');
+      if (rubricBox) rubricBox.classList.toggle('hidden', scoped);
+      const directQ = document.getElementById('exam-direct-q');
+      if (directQ) directQ.classList.toggle('hidden', scoped);
       refreshExamPagesHint();
+      renderExamTree();
+    }
+
+    /** 7단계(작업 7.2, 요구 13.1·13.3·14.16·15.4): 고른 범위, 응시 종류, 원본 배점(확인된 값만 숫자), 예상 서버 요청 수, 공통 지문 유무. */
+    function examScopeSummaryHtml(q, choice, facts) {
+      const ES = window.CPLAExamSession;
+      const round = examRoundForQuestion(q);
+      const part = choice.indexOf('part:') === 0 ? ((q.structure && q.structure.parts) || []).find(p => p && 'part:' + p.partId === choice) : null;
+      const no = '제' + (q.sourceQuestionNo || 1) + '문';
+      const kind = choice === 'round' ? '정규 응시' : part ? '집중 연습' : '문항별 연습';
+      const range = choice === 'round' ? (q.roundLabel || '회차') + ' 전체 ' + facts.items + '문항' : part ? no + ' · ' + (part.label || part.partId) : no + ' 전체';
+      const about = choice === 'round'
+        ? '회차 전체를 한 시험으로 풉니다. 공통 타이머이고 일시정지가 없으며, 제출하면 문항마다 순서대로 채점합니다.'
+        : part ? '이 물음과 필요한 지문만 풉니다. 일시정지할 수 있고, 정규 응시 통계와 따로 셉니다.'
+          : '이 문항의 모든 물음을 풉니다. 일시정지할 수 있고, 정규 응시 통계와 따로 셉니다.';
+      const score = choice === 'round'
+        ? (facts.confirmedPoints != null ? '합계 ' + facts.confirmedPoints + '점' : '미확인 ' + facts.unconfirmed + '문항')
+        : part ? '미확인(물음 배점은 확인 절차가 없습니다)' : (ES && ES.maxScoreText ? ES.maxScoreText(q.originalMaxScore, q.originalMaxScoreConfirmed === true) : '미확인');
+      const rows = [['범위', range + ' · ' + kind], ['원본 배점', score], ['예상 서버 요청', '약 ' + facts.requests + '건(법학 문항당 3건, 비법학 2건' + (choice === 'round' ? ', 미작성 문항은 요청 안 함' : '') + ')']];
+      if (round && String(round.commonText || '').trim()) rows.push(['공통 지문', '있음(적용 문항이면 문제 앞에 붙여 보이고 채점합니다)']);
+      const warns = [];
+      if (facts.dependsOn) warns.push('이 물음은 선행 물음의 결론을 전제로 합니다. 혼자 풀기 어려우면 문항 전체로 응시해 주세요.');
+      if (facts.unconfirmed) warns.push('배점이 확인되지 않아 기본 시험시간·권장 분량·종합 참고 점수에 쓰지 않습니다.');
+      return `<dl class="exam-summary">${rows.map(([k, v]) => `<dt>${escapeHtml(k)}</dt><dd>${escapeHtml(v)}</dd>`).join('')}</dl>` +
+        `<p class="mt-1">${escapeHtml(about)}</p>` +
+        warns.map(w => `<p class="mt-1 text-amber-700 font-bold">⚠ ${escapeHtml(w)}</p>`).join('');
     }
     window.onExamScopeChange = onExamScopeChange;
 
@@ -2937,11 +2962,14 @@
 
     function updateExamQList() {
       const sub = document.getElementById('exam-subject').value; const sel = document.getElementById('exam-question-select'); sel.innerHTML = '<option value="">직접 입력하기</option>';
+      // 7단계(요구 12.1): 학습자료실 문항은 회차 목록(#exam-tree)에서 고른다. 이 칸이 선택 상태를 담으므로 옵션은 두되 펼친 목록에서는 숨긴다.
+      const treeOn = !!(document.getElementById('exam-tree') && window.CPLAStudyStructure && window.CPLAStudyStructure.buildExamTree);
       db.questions.filter(q => q.subject === sub).forEach(q => {
         const opt = document.createElement('option'); opt.value = String(q.id);
         opt.textContent = q.sourceMaterialId
           ? `[자료실] ${q.roundLabel || '회차'} · 제${q.sourceQuestionNo || 1}문 · ${String(q.question || '').substring(0, 24)}`
           : `[추출] ${q.question.substring(0, 30)}...`;
+        if (treeOn && q.sourceMaterialId) { opt.hidden = true; opt.disabled = true; }
         sel.appendChild(opt);
       });
       previewQuestion();
@@ -2953,6 +2981,7 @@
       else { document.getElementById('exam-direct-q').value = ''; }
       renderExamLibraryMaterials(id);
       renderExamScopeOptions(id);
+      renderExamTree();
     }
 
     /** 같은 자료·회차의 등록 문항(문항 번호 순). 회차 id는 자료마다 겹치므로 자료 id까지 같아야 한다. */
@@ -2981,9 +3010,82 @@
       sel.innerHTML = opts.map(o => `<option value="${escapeHtml(o.value)}">${escapeHtml(o.label)}</option>`).join('');
       sel.value = opts.some(o => o.value === prev) ? prev : 'question';
       sel.dataset.forQuestion = String(q.id);
-      box.classList.toggle('hidden', opts.length < 2);
+      // 7단계(작업 7.2): 이 칸은 선택 요약이기도 하다. 학습자료실 문항이면 늘 보이고, 고를 범위가 하나뿐이면 범위 칸만 숨긴다.
+      box.classList.remove('hidden');
+      sel.classList.toggle('hidden', opts.length < 2);
       onExamScopeChange();
     }
+
+    const examTreeOpen = new Set(); // 펼쳐 둔 회차(트리 노드 id). 목록을 다시 그려도 유지한다.
+
+    /** 7단계(작업 7.1, 요구 12): 회차 중심 모의고사 목록. 회차는 접힌 채 시작하고, 항목을 누르면 고르기만 한다(시험은 시작 버튼으로만). */
+    function renderExamTree() {
+      const box = document.getElementById('exam-tree');
+      if (!box) return;
+      const S = window.CPLAStudyStructure;
+      const ES = window.CPLAExamSession;
+      const sub = (document.getElementById('exam-subject') || {}).value;
+      const rounds = S && S.buildExamTree ? S.buildExamTree({ questions: db.questions, studyRounds: db.studyRounds }).rounds.filter(r => r.subject === sub) : [];
+      if (!rounds.length) { box.classList.add('hidden'); box.innerHTML = ''; return; }
+      const ms = (v, ok) => (ES && ES.maxScoreText ? ES.maxScoreText(v, ok) : '미확인');
+      const selId = (document.getElementById('exam-question-select') || {}).value || '';
+      const scopeEl = document.getElementById('exam-scope-select');
+      const scope = scopeEl && scopeEl.value ? scopeEl.value : 'question';
+      const item = (node, qid, sc, title, meta, on, cls) =>
+        `<button type="button" class="exam-tree-item${cls ? ' ' + cls : ''}${on ? ' is-on' : ''}" aria-pressed="${on ? 'true' : 'false'}" data-node="${escapeHtml(node)}" data-qid="${escapeHtml(String(qid))}" data-scope="${escapeHtml(sc)}" onclick="pickExamTree(this)">` +
+        `<span class="exam-tree-title">${escapeHtml(title)}</span>${meta ? `<span class="exam-tree-meta">${escapeHtml(meta)}</span>` : ''}</button>`;
+      box.innerHTML = `<p class="exam-tree-head">학습자료실 회차</p>` + rounds.map(r => {
+        const kids = r.children || [];
+        const inRound = kids.some(c => String(c.questionId) === selId);
+        // 확인된 배점만 더한다. 하나라도 미확인이면 합계를 보이지 않는다(요구 29.3).
+        const allOk = kids.length > 0 && kids.every(c => c.maxScoreConfirmed === true && typeof c.maxScore === 'number' && c.maxScore > 0);
+        const sum = allOk ? kids.reduce((a, c) => a + c.maxScore, 0) : null;
+        const meta = [r.questionCount + '문항', sum != null ? '배점 합계 ' + sum + '점' : '배점 미확인 포함', r.materialTitle || ''].filter(Boolean).join(' · ');
+        const rows = [];
+        if (kids.length >= 2) rows.push(item(r.id, kids[0].questionId, 'round', '회차 전체 응시', '정규 응시 · ' + kids.length + '문항', inRound && scope === 'round', ''));
+        kids.forEach(c => {
+          const on = String(c.questionId) === selId;
+          rows.push(item(r.id, c.questionId, 'question', c.questionNo != null ? '제' + c.questionNo + '문' : '문항', '문항별 연습 · 배점 ' + ms(c.maxScore, c.maxScoreConfirmed), on && scope === 'question', ''));
+          (c.children || []).forEach(p => rows.push(item(r.id, c.questionId, 'part:' + p.partId, String(p.label || p.partId), '집중 연습', on && scope === 'part:' + p.partId, 'exam-tree-part')));
+        });
+        return `<details class="exam-tree-round" data-node="${escapeHtml(r.id)}"${examTreeOpen.has(r.id) || inRound ? ' open' : ''} ontoggle="examTreeToggle(this)">` +
+          `<summary><span class="exam-tree-title">${escapeHtml(r.label || '회차')}</span><span class="exam-tree-meta">${escapeHtml(meta)}</span></summary>` +
+          `<div class="exam-tree-body">${rows.join('')}</div></details>`;
+      }).join('');
+      box.classList.remove('hidden');
+    }
+
+    /** 트리에서 고른 항목을 기존 선택 칸(문제·응시 범위)에 넣는다. 시험은 시작하지 않는다(요구 12.3·13.2). */
+    function pickExamTree(btn) {
+      const sel = document.getElementById('exam-question-select');
+      if (!btn || !btn.dataset || !sel) return;
+      const { qid, scope, node } = btn.dataset;
+      if (node) examTreeOpen.add(node);
+      sel.value = qid;
+      if (sel.value !== qid) return; // 지금 과목 목록에 없는 문항
+      previewQuestion();
+      const scopeEl = document.getElementById('exam-scope-select');
+      if (scopeEl && scopeEl.value !== scope && Array.from(scopeEl.options).some(o => o.value === scope)) { scopeEl.value = scope; onExamScopeChange(); }
+      // 목록을 다시 그렸으니 키보드 초점을 같은 항목으로 돌려 둔다.
+      const again = Array.from(document.querySelectorAll('#exam-tree .exam-tree-item')).find(b => b.dataset.qid === qid && b.dataset.scope === scope);
+      if (again) again.focus();
+    }
+    window.pickExamTree = pickExamTree;
+    window.examTreeToggle = (el) => { if (!el || !el.dataset) return; if (el.open) examTreeOpen.add(el.dataset.node); else examTreeOpen.delete(el.dataset.node); };
+
+    /** 7단계(요구 19.3): 학습자료실에서 그 회차를 펼친 모의고사 준비 화면으로 온다. 고르거나 시험을 시작하지는 않는다. */
+    function openExamRound(materialId, roundId) {
+      const qs = db.questions.filter(q => q && q.sourceMaterialId === materialId && q.sourceRoundId === roundId);
+      navigate('exam');
+      if (!qs.length || examSession) return; // 진행 중인 응시가 있으면 그 화면을 그대로 둔다
+      const node = 'round:' + String(materialId) + '~' + String(roundId);
+      examTreeOpen.add(node);
+      ensureExamSubjectOption(qs[0].subject);
+      updateExamQList();
+      const d = Array.from(document.querySelectorAll('#exam-tree details')).find(x => x.dataset.node === node);
+      if (d && d.scrollIntoView) d.scrollIntoView({ block: 'nearest' });
+    }
+    window.openExamRound = openExamRound;
 
     function toggleExamManager() {
       const view = document.getElementById('exam-manager-view'); view.classList.toggle('hidden');
@@ -3310,6 +3412,7 @@
     function enterExamRoom(expired) {
       document.getElementById('room-subject').textContent = examState.subject;
       document.getElementById('room-q-full').textContent = examState.question; document.getElementById('room-total-page').textContent = examState.totalPage;
+      renderExamPassage();
       document.getElementById('char-count').textContent = '0';
       document.getElementById('exam-setup').style.display = 'none'; document.getElementById('exam-room').style.display = 'block';
       document.getElementById('page-exam').classList.add('exam-running');
@@ -3406,6 +3509,7 @@
       });
       document.getElementById('room-subject').textContent = examState.subject;
       document.getElementById('room-q-full').textContent = examState.question;
+      renderExamPassage();
       document.getElementById('room-total-page').textContent = examState.totalPage;
       renderExamItemTabs();
       renderAnswerSheet();
@@ -3660,6 +3764,38 @@
         firstEmpty.focus();
         try { firstEmpty.setSelectionRange(firstEmpty.value.length, firstEmpty.value.length); } catch (e) {}
       }
+    }
+
+    /** 집중 연습이면 그 물음의 앞 지문·추가 사실관계 원문(표시용). 구조를 다시 찾지 못하면 null(나누지 않음). */
+    function examPartPieces() {
+      const a = examState && examState.attempt;
+      const sc = a && a.scope;
+      const S = window.CPLAStudyStructure;
+      if (!a || a.kind !== 'part' || !sc || !sc.partId || !S || !S.revalidateStructure || !S.isConfirmed) return null;
+      const q = db.questions.find(x => String(x.id) === String(sc.questionId));
+      if (!q || !q.structure) return null;
+      const st = S.revalidateStructure(q.structure, q.question);
+      if (!S.isConfirmed(st)) return null;
+      const part = (st.parts || []).find(p => p && p.partId === sc.partId);
+      const cut = (r) => (r && typeof r.s === 'number' && typeof r.e === 'number' ? String(q.question || '').slice(r.s, r.e) : '');
+      return { passage: cut(st.passage), extraFacts: part ? cut(part.extraFacts) : '' };
+    }
+
+    /** 7단계(작업 7.3, 요구 15.3): 문제 패널에서 지문과 질문을 나눠 보인다. 채점에 쓰는 examState.question은 바꾸지 않는다. */
+    function renderExamPassage() {
+      const box = document.getElementById('room-q-full');
+      const ES = window.CPLAExamSession;
+      if (!box || !ES || !ES.splitExamQuestion) return;
+      const ADP = window.CPLAStudyAdapter;
+      const a = examState.attempt;
+      const pieces = ES.splitExamQuestion(examState.question, {
+        separator: ADP && ADP.COMMON_SEPARATOR,
+        partSeparator: window.CPLAStudyStructure && window.CPLAStudyStructure.PART_SEPARATOR,
+        partPieces: examPartPieces(),
+        questionLabel: a && a.kind === 'part' ? '응시 물음' : '문제',
+      });
+      if (pieces.length < 2) return; // 나눌 지문이 없으면 기존 표시(textContent) 그대로
+      box.innerHTML = pieces.map(p => `<section class="exam-q-piece exam-q-${p.kind}"><p class="exam-q-label">${escapeHtml(p.label)}</p><div>${escapeHtml(String(p.text).replace(/^\n+|\n+$/g, ''))}</div></section>`).join('');
     }
 
     function toggleExamPassage(force) {
@@ -4943,15 +5079,17 @@
       const plan = live ? EXAM_SESSION.nextGradingPlan(examSession.grading) : null;
       const statusText = { done: '완료', partial: '일부 실패', grading: '채점 진행 중', unknown: '구성 확인 불가(다른 기기 요약)' }[view.status] || '';
       const btn = 'inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-[11px] font-extrabold active:scale-95 ';
-      const rows = view.items.map(it => `<tr class="border-t border-indigo-100">` +
-        `<td class="py-1.5 px-2 text-left font-bold text-slate-700">${escapeHtml(it.label)}</td>` +
-        `<td class="py-1.5 px-2 font-bold ${it.status === 'failed' || it.status === 'missing' ? 'text-rose-600' : 'text-slate-600'}">${escapeHtml(ROUND_STATUS_TEXT[it.status] || it.status)}${it.error ? `<br><span class="text-[10px] font-normal">${escapeHtml(it.error)}</span>` : ''}</td>` +
-        `<td class="py-1.5 px-2 font-extrabold text-emerald-700">${typeof it.score === 'number' ? escapeHtml(String(it.score)) + '점' : '-'}</td>` +
-        `<td class="py-1.5 px-2 text-slate-600">${typeof it.maxScore === 'number' ? escapeHtml(String(it.maxScore)) + '점' + (it.maxScoreConfirmed ? '' : ' (미확인)') : '미확인'}</td>` +
-        `<td class="py-1.5 px-2">${it.status === 'done' && it.recordId != null ? `<button type="button" onclick="viewHistory(${Number(it.recordId)})" class="${btn}bg-white border border-indigo-200 text-indigo-700">결과·첨삭</button>` : ''}</td></tr>`).join('');
+      // 7단계(작업 7.5·제안 B·C): 좁은 화면에서도 읽히는 문항 목록. AI 채점 점수·확인된 원본 배점·종합 참고 점수를 다른 이름으로 보인다.
+      const rows = view.items.map(it => `<li class="exam-round-item">` +
+        `<div class="min-w-0"><p class="text-[13px] font-extrabold text-slate-800">${escapeHtml(it.label)}</p>` +
+        `<p class="text-[11px] font-bold ${it.status === 'failed' || it.status === 'missing' ? 'text-rose-600' : 'text-slate-500'}">${escapeHtml(ROUND_STATUS_TEXT[it.status] || it.status)}${it.error ? ` · <span class="font-normal">${escapeHtml(it.error)}</span>` : ''}</p></div>` +
+        `<dl class="exam-round-nums"><div><dt>AI 채점</dt><dd class="text-emerald-700">${typeof it.score === 'number' ? escapeHtml(EXAM_SESSION.aiScoreText(it.score)) : '-'}</dd></div>` +
+        `<div><dt>원본 배점</dt><dd>${escapeHtml(EXAM_SESSION.maxScoreText(it.maxScore, it.maxScoreConfirmed))}</dd></div></dl>` +
+        (it.status === 'done' && it.recordId != null ? `<button type="button" onclick="viewHistory(${Number(it.recordId)})" class="${btn}bg-white border border-indigo-200 text-indigo-700">결과·첨삭</button>` : '') +
+        `</li>`).join('');
       const compLine = comp.value != null
-        ? `<p class="text-[12px] font-extrabold text-indigo-900 mt-2">종합 참고 점수 ${escapeHtml((Math.round(comp.value * 10) / 10).toFixed(1))}점</p>` +
-          `<p class="text-[10px] text-slate-500">각 문항의 CPLA 100점 기준 점수를 원본 배점(합계 ${escapeHtml(String(comp.totalMax))}점)으로 가중 평균한 참고값입니다. 미작성 문항은 0점으로 넣었습니다. 강사 채점 점수가 아니며 등급을 붙이지 않습니다.</p>`
+        ? `<p class="text-[13px] font-extrabold text-indigo-900 mt-2">종합 참고 점수 ${escapeHtml(EXAM_SESSION.compositeText(comp.value))} <span class="text-[10px] font-bold text-slate-500">(100점 기준 참고값)</span></p>` +
+          `<p class="text-[10px] text-slate-500">각 문항의 AI 채점 점수(100점 기준)를 확인된 원본 배점(합계 ${escapeHtml(String(comp.totalMax))}점)으로 가중 평균했습니다. 미작성 문항은 0점으로 넣었습니다. 강사 채점 점수가 아니며 등급을 붙이지 않습니다.</p>`
         : `<p class="text-[11px] text-slate-500 mt-2">종합 참고 점수: 계산하지 않음 — ${escapeHtml(comp.message || '')}</p>`;
       const buttons = [];
       if (live && !roundGradingBusy) {
@@ -4965,7 +5103,7 @@
       if (!live) buttons.push(`<button type="button" onclick="closeRoundPanel()" class="${btn}bg-white border border-slate-300 text-slate-600">닫기</button>`);
       box.innerHTML =
         `<p class="text-[12px] md:text-[13px] font-extrabold text-indigo-900">회차 응시 결과 · ${escapeHtml(view.title)}${statusText ? ' · ' + escapeHtml(statusText) : ''}</p>` +
-        `<div class="overflow-x-auto mt-2"><table class="w-full text-center text-[11px] md:text-xs"><thead><tr class="text-[10px] text-slate-400 font-bold"><th class="py-1 px-2 text-left">문항</th><th class="py-1 px-2">상태</th><th class="py-1 px-2">점수(CPLA 100점)</th><th class="py-1 px-2">원본 배점</th><th class="py-1 px-2"></th></tr></thead><tbody>${rows}</tbody></table></div>` +
+        `<ul class="mt-2">${rows}</ul>` +
         compLine +
         (live && roundPersistFailed ? `<p class="text-[11px] font-bold text-rose-700 mt-1">⚠ 채점 진행 상태를 이 기기에 임시 저장하지 못했습니다. 이 화면을 닫으면 저장 대기 결과를 잃을 수 있으니 먼저 내보내 주세요.</p>` : '') +
         `<div class="mt-2 flex flex-wrap gap-2">${buttons.join('')}</div>`;

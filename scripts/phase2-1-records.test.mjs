@@ -742,7 +742,8 @@ test("연결부 고정(firebase.js·index.html): 로그인 계정 uid와 세대 
   assert.ok(pos("js/study-core.js") < pos("js/storage-split.js?v=20261230a") && pos("js/storage-split.js") < pos("js/study-idb.js?v=20261225a"));
   // attempt-store는 account-guard의 stableStringify·fallbackHash를 쓰므로 그 뒤에 불러온다.
   // 5단계 QA 결함 수정(자료 선택 체크박스)에서 app.js를 20261229b로 올렸다. 순서 조건은 그대로다.
-  assert.ok(pos("js/account-guard.js") < pos("js/attempt-store.js?v=20261225a") && pos("js/attempt-store.js") < pos("js/app.js?v=20261230a") && pos("js/app.js") < pos("js/firebase.js?v=20261225a"));
+  // 7단계(UI/UX)에서 app.js를 20261231a로 올렸다. 순서 조건은 그대로다.
+  assert.ok(pos("js/account-guard.js") < pos("js/attempt-store.js?v=20261225a") && pos("js/attempt-store.js") < pos("js/app.js?v=20261231a") && pos("js/app.js") < pos("js/firebase.js?v=20261225a"));
   assert.ok(!/attempt-store\.js\?v=20261220c|storage-split\.js\?v=20261222a/.test(html), "2E 캐시 버전이 남지 않음");
   assert.ok(!/storage-split\.js\?v=20261220b|app\.js\?v=20261220b|firebase\.js\?v=20261220a/.test(html), "2D 캐시 버전이 남지 않음");
   assert.ok(!/study-idb\.js\?v=20261215p2/.test(html), "study-idb.js 캐시 버전을 올렸다");

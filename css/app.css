@@ -241,6 +241,79 @@
         #lib-wizard .neo-card { padding: 14px; }
     }
 
+    /* ===================== 7단계 UI/UX ===================== */
+    /* 모의고사 준비: 카드의 실제 너비가 넉넉할 때만 2열(왼쪽 시험 선택, 오른쪽 응시 조건). 좁으면(iPad 세로·모바일) 한 줄로 쌓는다. */
+    #exam-setup { container-type: inline-size; }
+    .exam-setup-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1rem 1.5rem; align-items: start; }
+    @container (min-width: 760px) { .exam-setup-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); } }
+
+    /* 회차 중심 모의고사 목록(트리) */
+    #exam-tree { border: 1px solid #e2e8f0; border-radius: 12px; background: #fff; padding: 6px; }
+    .exam-tree-head { font-size: 11px; font-weight: 800; color: #64748b; padding: 4px 6px 6px; }
+    .exam-tree-round + .exam-tree-round { border-top: 1px solid #f1f5f9; }
+    .exam-tree-round > summary { position: relative; display: flex; flex-direction: column; justify-content: center; gap: 2px; min-height: 44px; padding: 6px 8px 6px 28px; border-radius: 8px; cursor: pointer; list-style: none; }
+    .exam-tree-round > summary::-webkit-details-marker { display: none; }
+    .exam-tree-round > summary::before { content: '▸'; position: absolute; left: 10px; top: 50%; transform: translateY(-50%); color: #94a3b8; font-size: 12px; }
+    .exam-tree-round[open] > summary::before { content: '▾'; }
+    .exam-tree-round > summary:hover { background: #f8fafc; }
+    .exam-tree-body { display: flex; flex-direction: column; gap: 4px; padding: 2px 4px 8px 20px; }
+    .exam-tree-item { display: flex; flex-direction: column; align-items: flex-start; justify-content: center; gap: 2px; width: 100%; min-height: 44px; padding: 6px 10px; text-align: left; background: #fff; border: 1px solid #e2e8f0; border-radius: 10px; }
+    .exam-tree-item:hover { background: #f8fafc; }
+    .exam-tree-item.is-on { background: #ecfdf5; border-color: #10b981; box-shadow: inset 3px 0 0 #10b981; }
+    .exam-tree-part { margin-left: 16px; width: calc(100% - 16px); }
+    .exam-tree-title { font-size: 13px; font-weight: 800; color: #0f172a; word-break: keep-all; }
+    .exam-tree-meta { font-size: 11px; font-weight: 700; color: #64748b; word-break: keep-all; }
+    .exam-tree-round > summary:focus-visible, .exam-tree-item:focus-visible { outline: 2px solid #10b981; outline-offset: 2px; }
+
+    /* 선택 요약 */
+    .exam-summary { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 2px 10px; margin: 0; }
+    .exam-summary dt { font-weight: 700; color: #94a3b8; white-space: nowrap; }
+    .exam-summary dd { margin: 0; font-weight: 700; color: #334155; word-break: keep-all; }
+
+    /* 응시 화면 문제 패널: 지문과 질문을 나눠 보인다 */
+    .exam-q-piece + .exam-q-piece { margin-top: 1rem; }
+    .exam-q-label { font-size: 11px; font-weight: 800; color: #64748b; margin-bottom: 4px; letter-spacing: 0.02em; }
+    .exam-q-passage, .exam-q-facts { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 12px; padding: 10px 12px; }
+    .exam-q-question { border-left: 3px solid #10b981; padding-left: 12px; }
+
+    /* iPad 세로·좁은 화면: 문제 패널을 답안지 위에 펼치고 접는다(답안지 폭을 빼앗지 않는다). 1024px 이상은 기존처럼 왼쪽에 붙인다. */
+    @media (max-width: 1023.98px) {
+        :root { --passage-w: min(88vw, 480px); }
+        body.passage-open #page-exam { padding-left: 0; }
+        #exam-room:fullscreen.passage-open { padding-left: 24px; }
+    }
+    @media (max-width: 1023.98px) {
+        #exam-room:-webkit-full-screen.passage-open { padding-left: 24px; }
+    }
+
+    /* 회차 결과 요약: 좁은 화면에서도 읽히는 문항 목록 */
+    .exam-round-item { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; padding: 10px 0; border-top: 1px solid #e0e7ff; }
+    .exam-round-item > div:first-child { flex: 1 1 160px; }
+    .exam-round-nums { display: flex; gap: 16px; margin: 0; }
+    .exam-round-nums dt { font-size: 10px; font-weight: 700; color: #94a3b8; }
+    .exam-round-nums dd { margin: 0; font-size: 13px; font-weight: 800; color: #334155; font-variant-numeric: tabular-nums; }
+
+    /* 학습자료실 검토 화면: PC·태블릿 가로에서만 넓힌다(다른 화면 너비는 그대로) */
+    @media (min-width: 1024px) {
+        body.lib-wide main:has(#page-library.active) { max-width: 1440px; }
+    }
+    .lib-pane-btn { flex: 1; min-height: 44px; border-radius: 9px; font-size: 12px; font-weight: 800; color: #64748b; }
+    .lib-pane-btn[aria-pressed="true"] { background: #fff; color: #0f172a; box-shadow: 0 1px 3px rgba(15,23,42,.12); }
+
+    @media (max-width: 767px) {
+        /* 모바일: 원본 PDF와 추출 자료를 전환해서 본다 */
+        #lib-review-grid[data-pane="text"] .lib-viewer-card { display: none; }
+        #lib-review-grid[data-pane="pdf"] #lib-review-right,
+        #lib-review-grid[data-pane="pdf"] .rank-1 > :not(.lib-viewer-card) { display: none; }
+        /* 주요 조작의 터치 영역 44px 이상 */
+        #page-library button, #exam-setup button, #exam-topbar button, #exam-round-panel button { min-height: 44px; }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+        .page-content { animation: none; }
+        #page-exam, #passage-drawer { transition: none !important; }
+    }
+
     /* ===================== 인쇄 / PDF (@media print) ===================== */
     @media print {
         @page { size: A4 portrait; margin: 12mm; }

@@ -475,6 +475,10 @@
                 '\')" class="px-3 py-1.5 rounded-lg bg-white border border-slate-200 text-[11px] font-bold text-slate-700 hover:bg-slate-50">' +
                 (r.status === "approved" ? "자료 보기" : "검토") +
                 "</button>" +
+                // 7단계(요구 19.3): 등록한 회차는 그 회차를 펼친 모의고사 준비 화면으로 바로 간다(고르거나 시작하지는 않음).
+                (r.status === "approved" && r.questionCount
+                  ? '<button onclick="CPLAStudyLibrary.goExamRound(\'' + esc(v.materialId) + "','" + esc(r.roundId) + '\')" class="px-3 py-1.5 rounded-lg bg-slate-900 text-white text-[11px] font-bold hover:bg-slate-800">모의고사 준비</button>'
+                  : "") +
                 "</div></li>"
               );
             })
@@ -764,6 +768,7 @@
       discardConfirmed(S.review);
     } else if (S.wizard && S.wizard.step > 1 && !confirm("등록을 닫을까요? 추출한 텍스트는 이 기기에 남아 있어 [검토·등록]에서 이어갈 수 있습니다.")) return;
     S.wizard = null;
+    setWide(false);
     var box = el("lib-wizard");
     if (box) box.classList.add("hidden");
     ["lib-pane-materials", "lib-pane-convert", "library-tabs"].forEach(function (id) {
@@ -775,9 +780,15 @@
     refreshOriginals().then(render);
   }
 
+  /** 7단계(요구 19.5·19.6): 원문 검토 화면에서만 본문 최대 너비를 넓힌다(css body.lib-wide). 다른 화면은 그대로다. */
+  function setWide(on) {
+    if (typeof document !== "undefined" && document.body && document.body.classList) document.body.classList.toggle("lib-wide", !!on);
+  }
+
   function wizardShell(title, bodyHtml, footerHtml) {
     var box = el("lib-wizard");
     if (!box) return;
+    setWide(!!title.wide);
     box.classList.remove("hidden");
     ["lib-pane-materials", "lib-pane-convert", "library-tabs"].forEach(function (id) {
       var n = el(id);
@@ -952,6 +963,7 @@
 
   function closeWizardSilently() {
     S.wizard = null;
+    setWide(false);
     var box = el("lib-wizard");
     if (box) box.classList.add("hidden");
     ["lib-pane-materials", "lib-pane-convert", "library-tabs"].forEach(function (id) {
@@ -1423,7 +1435,8 @@
         approved: !!(stored && stored.status === "approved"),
         // 2E: 화면을 연 때의 회차 판. 저장할 때 넘겨 다른 기기의 수정을 덮지 않게 한다(분리 회차가 아니면 null).
         libBase: libStore() ? libStore().baseToken(materialId, roundId) : null,
-        aiUsage: { boundaries: 0, visual: 0, rubric: 0 },
+        // 7단계(요구 20.2): 저장된 회차의 완료한 AI 요청 수를 이어 센다. 다시 열 때 0으로 덮지 않는다.
+        aiUsage: restoreAiUsage(stored && stored.aiUsage),
         checked: true, // 3단계 검증 상태(verifyState·completeness)를 기록할지. 기존 회차는 아래에서 끈다
         reviewedGaps: {},
       };
@@ -1755,7 +1768,7 @@
     var out = [];
     if (!r || !r.drafts) return out;
     var sh = r.drafts.shared || {};
-    if (String(sh.gradingRubric || "").trim()) out.push({ key: "shared", label: "회차 공통 배점표", text: sh.gradingRubric, holder: sh, q: null });
+    if (String(sh.gradingRubric || "").trim()) out.push({ key: "shared", label: "강사 배점표", text: sh.gradingRubric, holder: sh, q: null });
     (r.drafts.questions || []).forEach(function (q) {
       if (String(q.gradingRubric || "").trim()) out.push({ key: "q" + q.questionNo, label: "제" + q.questionNo + "문 전용 배점표", text: q.gradingRubric, holder: q, q: q });
     });
@@ -2407,7 +2420,8 @@
       (r.approved ? badge("등록됨", "done") : "") +
       "</div>" +
       '<div class="flex flex-wrap gap-2">' +
-      '<button onclick="CPLAStudyLibrary.runBoundaries()" class="px-3 py-2 rounded-xl bg-indigo-600 text-white text-[11px] font-bold hover:bg-indigo-700">' + (segCount ? "AI로 자료 분리 다시 실행" : "AI로 자료 분리") + "</button>" +
+      // 7단계(요구 19.3): 처음 분리할 때만 주요 버튼이고, 다시 실행은 보조 버튼이다(주요 행동은 아래 [다음: 모의고사 등록]).
+      '<button onclick="CPLAStudyLibrary.runBoundaries()" class="' + (segCount ? "px-3 py-2 rounded-xl bg-white border border-slate-200 text-slate-700 text-[11px] font-bold hover:bg-slate-50" : "px-3 py-2 rounded-xl bg-indigo-600 text-white text-[11px] font-bold hover:bg-indigo-700") + '">' + (segCount ? "AI로 자료 분리 다시 실행" : "AI로 자료 분리") + "</button>" +
       '<button onclick="CPLAStudyLibrary.analyzeVisuals()" class="px-3 py-2 rounded-xl bg-white border border-slate-200 text-slate-700 text-[11px] font-bold hover:bg-slate-50">도식·표 확인(이 회차만)</button>' +
       '<button onclick="CPLAStudyLibrary.verifyScoresNow()" class="px-3 py-2 rounded-xl bg-white border border-slate-200 text-slate-700 text-[11px] font-bold hover:bg-slate-50">배점표 검증</button>' +
       '<button onclick="CPLAStudyLibrary.runAiRubricCompare()" class="px-3 py-2 rounded-xl bg-white border border-slate-200 text-slate-600 text-[11px] font-bold hover:bg-slate-50">AI 배점 구조 대조(보조)</button>' +
@@ -2418,12 +2432,20 @@
       completenessHtml(r, comp) +
       otherSegmentsHtml(r) +
       commonScopeHtml(r) +
-      '<div class="grid grid-cols-1 md:grid-cols-2 gap-4 items-start">' +
+      // 7단계(요구 19.8): 모바일에서는 원본 PDF와 추출 자료를 전환해 본다. md 이상에서는 버튼이 숨고 나란히 보인다.
+      '<div class="md:hidden flex gap-1 bg-slate-100 rounded-xl p-1" role="group" aria-label="보기 전환">' +
+      '<button type="button" id="lib-pane-btn-text" aria-pressed="' + (S.viewer.pane === "pdf" ? "false" : "true") + '" onclick="CPLAStudyLibrary.setPane(\'text\')" class="lib-pane-btn">추출 자료</button>' +
+      '<button type="button" id="lib-pane-btn-pdf" aria-pressed="' + (S.viewer.pane === "pdf" ? "true" : "false") + '" onclick="CPLAStudyLibrary.setPane(\'pdf\')" class="lib-pane-btn">원본 PDF</button>' +
+      "</div>" +
+      '<div id="lib-review-grid" data-pane="' + (S.viewer.pane === "pdf" ? "pdf" : "text") + '" class="grid grid-cols-1 md:grid-cols-2 gap-4 items-start">' +
       '<div class="rank-1">' + leftPaneHtml() + viewerHtml() + "</div>" +
       '<div id="lib-review-right" class="min-w-0">' + rightPaneHtml() + "</div>" +
       "</div>" +
       errorBannerHtml() +
-      '<div id="lib-ai-usage" class="text-[10px] text-slate-400">AI 호출 — 회차 감지 ' + S.aiCalls.detectRounds + " · 자료 분리 " + r.aiUsage.boundaries + " · 도식 해석 " + r.aiUsage.visual + " · 배점 구조 " + r.aiUsage.rubric + "</div>";
+      // 요구 20.1·20.3: 이 화면이 보낸 요청 중 응답을 받은 횟수다. 모델 호출 수는 응답에 없어 추정하거나 0으로 표시하지 않는다.
+      '<div id="lib-ai-usage" class="text-[10px] text-slate-400">완료한 AI 요청(이 회차 누적) — 자료 분리 ' + r.aiUsage.boundaries + " · 도식 해석 " + r.aiUsage.visual + " · 배점 구조 " + r.aiUsage.rubric +
+      (S.aiCalls.detectRounds ? " · 회차 감지 " + S.aiCalls.detectRounds + "(이번 등록 화면)" : "") +
+      ". 모델 호출 횟수는 응답에서 확인할 수 없어 표시하지 않습니다.</div>";
     var footer =
       '<button onclick="CPLAStudyLibrary.closeWizard()" class="px-4 py-2.5 rounded-xl bg-slate-100 text-slate-600 text-[12px] font-bold hover:bg-slate-200">닫기</button>' +
       (r.approved
@@ -2432,6 +2454,7 @@
     wizardShell(
       {
         stepLabel: "STEP 3 / 4 · 추출 결과 검토",
+        wide: true,
         title: (r.material.title || "회차 검토") + " · " + CORE.roundLabel(round),
         desc: "왼쪽은 원문 페이지, 오른쪽은 추출 자료입니다. 원문과 다르면 텍스트를 직접 고치세요. 고친 내용은 승인본으로 저장되고 원문은 그대로 남습니다.",
       },
@@ -2487,7 +2510,7 @@
     var r = S.review;
     var scale = S.viewer.zoom || 1;
     return (
-      '<div class="neo-card p-3 md:p-4">' +
+      '<div class="neo-card p-3 md:p-4 lib-viewer-card">' +
       '<div class="flex items-center justify-between gap-2 mb-2">' +
       '<h3 class="text-[12px] font-extrabold text-slate-800">PDF 원본 페이지</h3>' +
       '<div class="flex items-center gap-1">' +
@@ -2552,7 +2575,7 @@
     var scoreHtml =
       kind === "gradingRubric" && tableVerify
         ? '<div class="mt-3 p-3 rounded-xl ' + (scoreWarn.length ? "bg-rose-50 border border-rose-100" : "bg-emerald-50 border border-emerald-100") + '">' +
-          '<p class="text-[11px] font-extrabold ' + (scoreWarn.length ? "text-rose-800" : "text-emerald-800") + '">배점표 검증(결정론)' +
+          '<p class="text-[11px] font-extrabold ' + (scoreWarn.length ? "text-rose-800" : "text-emerald-800") + '">배점표 검증' +
           (scoreWarn.length ? " · 확인 필요 " + scoreWarn.length + "건" : " · 합계 일치") + "</p>" +
           (tableVerify.statedTotal ? '<p class="text-[10px] text-slate-500 mt-0.5">문제에 적힌 배점 합계 ' + tableVerify.statedTotal + "점</p>" : "") +
           (tableVerify.statedMissing ? '<p class="text-[10px] text-amber-800 mt-0.5">원본 배점을 모르는 문항 ' + tableVerify.statedMissing + "개가 있어 문제 배점과의 합계 비교는 하지 않았습니다(일부 배점만 더해 잘못 경고하지 않도록).</p>" : "") +
@@ -2620,7 +2643,7 @@
     return (
       '<div class="neo-card p-3 md:p-4">' +
       '<div class="flex items-center justify-between gap-2 mb-2">' +
-      '<div class="min-w-0"><h3 class="text-[12px] font-extrabold text-slate-800">' + (sel.kind === "question" ? "제" + sel.no + "문 자료" : sel.kind === "gradingRubric" ? "회차 공통 배점표" : "회차 공통 채점평") + "</h3>" +
+      '<div class="min-w-0"><h3 class="text-[12px] font-extrabold text-slate-800">' + (sel.kind === "question" ? "제" + sel.no + "문 자료" : sel.kind === "gradingRubric" ? "강사 배점표" : "강사 채점평") + "</h3>" +
       '<p class="text-[10px] text-slate-400">' + (sourcePages.length ? "출처 p." + sourcePages.join(", ") : "출처 페이지 미확인") + warnHtml + "</p></div>" +
       '<div class="flex gap-1"><button onclick="CPLAStudyLibrary.selectShared(\'instructorFeedback\')" class="px-2 py-1 rounded-lg border border-slate-200 text-[10px] font-bold bg-white">채점평</button><button onclick="CPLAStudyLibrary.selectShared(\'gradingRubric\')" class="px-2 py-1 rounded-lg border border-slate-200 text-[10px] font-bold bg-white">배점표</button></div>' +
       "</div>" +
@@ -3828,6 +3851,10 @@
         setTimeout(function () {
           showError(cap.message);
         }, 400);
+      } else if (typeof root.openExamRound === "function") {
+        // 7단계(제안 A): 등록 직후 그 회차를 펼친 모의고사 준비 화면으로 간다. 자동으로 응시하지 않는다.
+        // 용량 경고가 있으면 경고를 먼저 보이도록 이동하지 않는다(자료 카드의 [모의고사 준비]로 이동).
+        root.openExamRound(r.materialId, r.roundId);
       }
     } catch (e) {
       showError("등록 중 오류: " + (e.message || e));
@@ -3845,11 +3872,41 @@
     }
     var subject = r && r.material ? r.material.subject : "";
     closeWizardSilently();
+    if (r && typeof root.openExamRound === "function") {
+      root.openExamRound(r.materialId, r.roundId);
+      return;
+    }
     if (typeof root.navigate === "function") root.navigate("exam");
     if (subject && el("exam-subject")) {
       el("exam-subject").value = subject;
       if (typeof root.updateExamQList === "function") root.updateExamQList();
     }
+  }
+
+  /** 자료 카드의 [모의고사 준비]: 그 회차를 펼친 모의고사 준비 화면으로 간다. */
+  function goExamRound(materialId, roundId) {
+    if (typeof root.openExamRound === "function") root.openExamRound(materialId, roundId);
+  }
+
+  /** 저장된 회차의 AI 요청 수(완료한 요청만 센다). 숫자가 아니면 0부터 센다. */
+  function restoreAiUsage(u) {
+    var x = u || {};
+    var n = function (v) {
+      return typeof v === "number" && isFinite(v) && v >= 0 ? Math.floor(v) : 0;
+    };
+    return { boundaries: n(x.boundaries), visual: n(x.visual), rubric: n(x.rubric) };
+  }
+
+  /** 7단계(요구 19.8): 모바일 검토 화면에서 원본 PDF와 추출 자료를 전환한다(md 이상은 나란히 보이고 이 값은 쓰지 않는다). */
+  function setPane(pane) {
+    S.viewer.pane = pane === "pdf" ? "pdf" : "text";
+    var grid = el("lib-review-grid");
+    if (grid && grid.dataset) grid.dataset.pane = S.viewer.pane;
+    ["text", "pdf"].forEach(function (p) {
+      var b = el("lib-pane-btn-" + p);
+      if (b && b.setAttribute) b.setAttribute("aria-pressed", S.viewer.pane === p ? "true" : "false");
+    });
+    if (S.viewer.pane === "pdf" && S.review) showViewerPage(S.viewer.page || 1); // 숨겨 있던 캔버스를 지금 너비로 다시 그린다
   }
 
   // ---------------------------------------------------------------- 계정 전환 (2C)
@@ -3964,6 +4021,8 @@
     toggleStep4Selection: toggleStep4Selection,
     registerRound: registerRound,
     goExam: goExam,
+    goExamRound: goExamRound,
+    setPane: setPane,
     hideError: clearError,
     _state: S,
   };
