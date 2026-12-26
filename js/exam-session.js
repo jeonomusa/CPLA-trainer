@@ -422,9 +422,28 @@
     return "cpla-pending-result-" + (id || "unknown") + ".json";
   }
 
+  /**
+   * 빨간펜 첨삭 실행 여부(작업 5.12, 요구 30.2~30.5, Property 25). 문제 문자열 전체 길이(String.length)가 한도 이하일 때만 실행한다.
+   * 실제 요청 차단은 js/redpen.js(승인 예외 limitNotice)가 같은 한도로 한다. 이 함수는 응시 시작 때 사유를 미리 알리는 데 쓴다.
+   * 사용자 동의로 실행하는 경로는 없다.
+   */
+  function annotateDecision(questionText, limit) {
+    var c = root.CPLAStudyCore;
+    var max = Number(limit) > 0 ? Number(limit) : (c && c.LIMITS && c.LIMITS.server && c.LIMITS.server.redpenClient && c.LIMITS.server.redpenClient.questionChars) || 6000;
+    var len = String(questionText == null ? "" : questionText).length;
+    if (len <= max) return { run: true, reason: "", length: len, limit: max };
+    return {
+      run: false,
+      length: len,
+      limit: max,
+      reason: "문제(공통 지문과 본문을 합친 길이)가 " + len.toLocaleString() + "자로 빨간펜 첨삭 한도(" + max.toLocaleString() + "자)를 넘어 이 응시에는 첨삭을 제공하지 않습니다. 채점에는 전체 문제를 사용하며 응시와 채점은 정상 진행됩니다.",
+    };
+  }
+
   var api = {
     VERSION: "1.1.0",
     EXPORT_KIND: EXPORT_KIND,
+    annotateDecision: annotateDecision,
     makePendingResult: makePendingResult,
     normalizePendingResult: normalizePendingResult,
     planRecoveryScreen: planRecoveryScreen,

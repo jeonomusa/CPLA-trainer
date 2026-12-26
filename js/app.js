@@ -2769,7 +2769,11 @@
         const multiWarn = compose.rubricExcluded
           ? `<br><span class="text-rose-600 font-bold">⚠ ${escapeHtml(compose.blocked ? compose.message : '배점표 제외됨: ' + compose.rubricExcluded.reason)}</span>`
           : (compose.rubricBlock ? `<br><span class="text-slate-500 font-bold">강사 배점표 ${compose.rubricBlock.blockCount}개 문항 블록 중 제${escapeHtml(String(compose.rubricBlock.questionNo))}문 블록만 적용됩니다.</span>` : '');
-        noteEl.innerHTML = `${escapeHtml(adapter.noticeText())}<br><span class="${compose.exceeded ? 'text-rose-600 font-bold' : 'text-slate-400 font-bold'}">채점 자료 ${compose.length.toLocaleString()}자 / 한도 ${compose.limit.toLocaleString()}자${compose.exceeded ? ' — 초과: 자료를 끄거나 직접 줄여 주세요(자동 절단 안 함)' : ''}</span>${multiWarn}`;
+        // 5단계: 적용 범위 때문에 빠지거나 막힌 자료, 등록 때 있었지만 지금 찾을 수 없는 자료(요구 16.5·25.5·28.3)
+        const scopeWarn = (compose.blocked && !compose.rubricExcluded ? [compose.message] : (compose.scopeNotes || []).filter(n => n.key !== 'gradingRubric').map(n => n.reason))
+          .concat((adapter.missingMaterials ? adapter.missingMaterials(q, round) : []).map(m => '등록 때 있던 ' + m.label + '을(를) 찾을 수 없습니다. 이 자료 없이 채점됩니다.'))
+          .map(t => `<br><span class="text-rose-600 font-bold">⚠ ${escapeHtml(t)}</span>`).join('');
+        noteEl.innerHTML = `${escapeHtml(adapter.noticeText())}<br><span class="${compose.exceeded ? 'text-rose-600 font-bold' : 'text-slate-400 font-bold'}">채점 자료 ${compose.length.toLocaleString()}자 / 한도 ${compose.limit.toLocaleString()}자${compose.exceeded ? ' — 초과: 자료를 끄거나 직접 줄여 주세요(자동 절단 안 함)' : ''}</span>${multiWarn}${scopeWarn}`;
       }
       panel.classList.remove('hidden');
     }
@@ -2957,12 +2961,17 @@
 
       // 학습자료실 연결 문항은 채점 직전에 승인·활성 자료만 조합한다(채점 엔진은 그대로).
       let libraryCompose = null;
+      const startNotes = []; // 시작할 때 함께 알릴 안내(한 번에 보여 준다)
       if (selQ && selQ.sourceMaterialId && window.CPLAStudyAdapter) {
         libraryCompose = window.CPLAStudyAdapter.composeForQuestion(selQ, examRoundForQuestion(selQ), examMaterialSelection(selQ));
-        if (libraryCompose.empty || libraryCompose.exceeded) {
+        if (libraryCompose.empty || libraryCompose.exceeded || libraryCompose.blocked) {
           showMsg(libraryCompose.message);
           return;
         }
+        // 요구 28.3: 등록 때 있던 강사 자료를 지금 찾을 수 없으면 조용히 채점하지 않고 알린다.
+        const missing = window.CPLAStudyAdapter.missingMaterials ? window.CPLAStudyAdapter.missingMaterials(selQ, examRoundForQuestion(selQ)) : [];
+        if (missing.length) startNotes.push('등록 때 있던 ' + missing.map(m => m.label).join('·') + '을(를) 찾을 수 없어 빼고 채점합니다. 학습자료실에서 자료를 확인해 주세요.');
+        (libraryCompose.scopeNotes || []).filter(n => n.key !== 'gradingRubric').forEach(n => startNotes.push(n.reason));
       }
 
       // '동일 조건 다시 풀기'로 복원한 기준표는 이미 [기본 모범답안 및 배점]·[강사 채점평…] 헤더를 갖고 있다.
@@ -2995,6 +3004,8 @@
       if (selQ && selQ.sourceMaterialId && window.CPLAStudyAdapter && window.CPLAStudyAdapter.composeQuestionText) {
         const qRound = examRoundForQuestion(selQ);
         let qc = window.CPLAStudyAdapter.composeQuestionText(selQ, qRound, qText, { questions: db.questions });
+        // 5단계(요구 11.6): 지정한 참조 지문을 찾지 못하면 임의로 연결하지 않고 시작하지 않는다.
+        if (qc.blocked) { showMsg(qc.message); return; }
         if (qc.needsConfirm) {
           // [취소]는 시험을 시작하지 않는다. 아래 examState·세션·타이머 생성 전에 끝내므로 아무 상태도 바뀌지 않는다.
           if (!window.confirm(window.CPLAStudyAdapter.commonConfirmMessage(qRound))) { showMsg('공통 지문 확인이 취소되어 시험을 시작하지 않았습니다.'); return; }
@@ -3004,13 +3015,22 @@
         finalQuestion = qc.text;
       }
 
+      // 요구 17.1·17.2·17.5·17.7: 모든 문제(직접 입력 포함)의 최종 문제·채점 기준 길이를 서버와 같은 한도로 먼저 잰다. 넘으면 자르지 않고 시작하지 않는다.
+      const startLimits = window.CPLAStudyAdapter && window.CPLAStudyAdapter.checkRequestLimits
+        ? window.CPLAStudyAdapter.checkRequestLimits({ question: finalQuestion, rubric: combinedRubric }) : null;
+      if (startLimits && !startLimits.ok) { showMsg(startLimits.message); return; }
+      // 요구 8.12·30.4: 빨간펜 한도만 넘으면 응시·채점은 진행하고 첨삭 제한 사유를 미리 알린다.
+      const redpenPlan = window.CPLAExamSession && window.CPLAExamSession.annotateDecision ? window.CPLAExamSession.annotateDecision(finalQuestion) : null;
+      if (redpenPlan && !redpenPlan.run) startNotes.push(redpenPlan.reason);
+
       if (examState.timer) clearInterval(examState.timer);
       examState = { subject: sub, question: finalQuestion, rubric: combinedRubric, time: time, seconds: time * 60, totalPage: Math.floor(time / 5), currPage: 1, answers: {}, timer: null, uploadedRubricText: examState.uploadedRubricText, isSubmitting: false, sourceMaterialId: selQ && selQ.sourceMaterialId ? selQ.sourceMaterialId : null, sourceRoundId: selQ && selQ.sourceRoundId ? selQ.sourceRoundId : null, sourceQuestionId: id || null };
 
       beginExamSession(selQ);
       enterExamRoom(false);
       // 배점표가 제외된 채 시작하면(모범답안·채점평만 사용) 시작 화면에서도 사유를 알린다.
-      if (libraryCompose && libraryCompose.rubricExcluded) showMsg('배점표 제외됨: ' + libraryCompose.rubricExcluded.reason);
+      if (libraryCompose && libraryCompose.rubricExcluded) showMsg('배점표 제외됨: ' + libraryCompose.rubricExcluded.reason + (startNotes.length ? ' ' + startNotes.join(' ') : ''));
+      else if (startNotes.length) showMsg(startNotes.join(' '));
     }
 
     /** 시험 화면을 열고 타이머를 돌린다. 새 시작과 임시 답안 복구가 함께 쓴다(expired: 복구 시 남은 시간이 0이면 자동 제출하지 않는다). */
@@ -3967,6 +3987,17 @@
       room.insertBefore(box, room.firstChild);
     }
 
+    /** 답안지 줄을 채점 요청의 답안 문자열로 잇는다. 제출 전 길이 검사와 채점 요청이 같은 값을 쓴다. */
+    function examFullAnswerText() {
+      // 줄과 줄 사이는 줄바꿈으로 잇는다. 40자 줄 끝 단어와 다음 줄 첫 단어가 공백 없이
+      // 붙으면('여부' + '민사소송법') 트랙 B가 없는 법령명으로 오탐하므로 구분자를 유지한다.
+      return (window.CPLASheetLayout && window.CPLASheetLayout.answersToFullAnswer)
+        ? window.CPLASheetLayout.answersToFullAnswer(examState.answers)
+        : Object.keys(examState.answers).sort((a, b) => {
+            const [ap, al] = a.split('-').map(Number); const [bp, bl] = b.split('-').map(Number); return ap !== bp ? ap - bp : al - bl;
+          }).map(k => String(examState.answers[k] || '').replace(/\r/g, '')).filter(v => v.trim()).join('\n');
+    }
+
     async function performSubmitExam() {
       // 저장하지 못한 채점 결과가 남아 있으면 먼저 그것부터 해소한다(새 채점이 이전 결과를 덮지 않게).
       if (pendingExamSave) {
@@ -3975,6 +4006,16 @@
         document.getElementById('exam-setup').style.display = 'none';
         document.getElementById('exam-room').style.display = 'block';
         showExamSubmitError('채점은 완료됐지만 이 기기에 결과를 저장하지 못했습니다.', '다시 저장');
+        return;
+      }
+      // 요구 17.3·17.5·26.6: 답안이 채점 한도를 넘으면 요청을 보내지 않는다. 자르지 않고, 답안은 화면과 임시 저장에 그대로 둔다.
+      // 문제·채점 기준은 시작할 때 검사했다(시작 전에 만든 진행 중 세션은 기존처럼 서버 한도 처리를 따른다).
+      const submitAnswer = examFullAnswerText();
+      const submitLimits = window.CPLAStudyAdapter && window.CPLAStudyAdapter.checkRequestLimits
+        ? window.CPLAStudyAdapter.checkRequestLimits({ answer: submitAnswer, body: { subject: examState.subject, question: examState.question, rubric: examState.rubric, fullAnswer: submitAnswer } }) : null;
+      if (submitLimits && !submitLimits.ok) {
+        saveExamSessionNow();
+        showMsg(submitLimits.message);
         return;
       }
       // 저장 전 용량 점검(§4.2, §5.12): 이미 한도를 넘었으면 채점 요청 전에 막는다(비용 낭비 방지).
@@ -4000,13 +4041,7 @@
           exitFullScreen();
           clearInterval(examState.timer);
           removeExamSubmitError();
-          // 줄과 줄 사이는 줄바꿈으로 잇는다. 40자 줄 끝 단어와 다음 줄 첫 단어가 공백 없이
-          // 붙으면('여부' + '민사소송법') 트랙 B가 없는 법령명으로 오탐하므로 구분자를 유지한다.
-          const fullAnswer = (window.CPLASheetLayout && window.CPLASheetLayout.answersToFullAnswer)
-            ? window.CPLASheetLayout.answersToFullAnswer(examState.answers)
-            : Object.keys(examState.answers).sort((a, b) => {
-                const [ap, al] = a.split('-').map(Number); const [bp, bl] = b.split('-').map(Number); return ap !== bp ? ap - bp : al - bl;
-              }).map(k => String(examState.answers[k] || '').replace(/\r/g, '')).filter(v => v.trim()).join('\n');
+          const fullAnswer = examFullAnswerText();
           saveExamDraft(fullAnswer);
           saveExamSessionNow(); // 채점 중에 페이지를 닫아도 마지막 답안이 남게 한다.
           const submitGroundingPack = gatherExamGroundingMaterials(examState.subject, examState.question, {
@@ -4411,6 +4446,10 @@
         showMsg('결과 또는 발문 정보가 없습니다.');
         return;
       }
+      // 요구 17.5: 다시 채점도 같은 한도로 먼저 잰다. 넘으면 요청을 보내지 않고 기록은 그대로 둔다.
+      const regradeLimits = window.CPLAStudyAdapter && window.CPLAStudyAdapter.checkRequestLimits
+        ? window.CPLAStudyAdapter.checkRequestLimits({ question: rec.question, rubric: rec.rubric || '', answer: rec.fullAnswer || '' }) : null;
+      if (regradeLimits && !regradeLimits.ok) { showMsg(regradeLimits.message); return; }
       retryGroundedRegradeLoading = true;
       showLoading('근거 자료를 다시 선별하고 채점합니다…');
       try {

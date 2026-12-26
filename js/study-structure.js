@@ -325,17 +325,128 @@
     return { rounds: out, legacy: legacy };
   }
 
+  // ---------------------------------------------------------------- 범위 해석 (작업 5.3, 요구 11.5·11.6·15.1·15.2·25.5·25.6)
+
+  /**
+   * 다른 문항 안의 지문 참조(structure.roundPassageRef = { questionNo, ref }, 요구 11.6)를 같은 회차의 원래 문항에서 다시 찾는다.
+   * 텍스트 사본은 없다. 원래 문항이 정확히 하나이고 범위를 다시 찾을 때만 ok다. 그 밖에는 needs_review(임의로 연결하지 않는다).
+   * @returns {{status:'none'|'ok'|'needs_review', text?:string, questionNo?:number, sourceQuestionId?:*, reason?:string}}
+   */
+  function resolveRoundPassage(question, questions) {
+    var link = question && question.structure && question.structure.roundPassageRef;
+    if (!link) return { status: "none" };
+    var no = Number(link.questionNo);
+    if (!question.sourceMaterialId || !isInt(no) || no <= 0 || Number(question.sourceQuestionNo) === no) return { status: "needs_review", reason: "invalid_link", questionNo: no };
+    var src = (Array.isArray(questions) ? questions : []).filter(function (x) {
+      return x && x !== question && String(x.id) !== String(question.id) && str(x.sourceMaterialId) === str(question.sourceMaterialId) &&
+        str(x.sourceRoundId) === str(question.sourceRoundId) && Number(x.sourceQuestionNo) === no;
+    });
+    if (src.length !== 1) return { status: "needs_review", reason: src.length ? "ambiguous_source" : "source_missing", questionNo: no };
+    var r = resolveRangeRef(src[0].question, link.ref);
+    if (r.status === "needs_review") return { status: "needs_review", reason: r.reason || "range_lost", questionNo: no };
+    return { status: "ok", text: str(src[0].question).slice(r.s, r.e), questionNo: no, sourceQuestionId: src[0].id };
+  }
+
+  /** 겹치거나 맞닿은 구간을 합치고 원문 순서로 정렬한다 */
+  function mergeRanges(list) {
+    var sorted = list.slice().sort(function (a, b) { return a[0] - b[0] || a[1] - b[1]; });
+    var out = [];
+    sorted.forEach(function (r) {
+      var last = out[out.length - 1];
+      if (last && r[0] <= last[1]) last[1] = Math.max(last[1], r[1]);
+      else out.push([r[0], r[1]]);
+    });
+    return out;
+  }
+
+  var PART_SEPARATOR = "\n\n";
+
+  /**
+   * 응시 범위(scope = { questionId, partId? })가 쓰는 범위를 모두 검증하고 원문 조각을 돌려준다(Property 4·5·7). 입력은 바꾸지 않는다.
+   *  - 문항 전체: 문제 본문 그대로다. 구조가 없거나 확인 필요여도 기존처럼 문항 전체를 쓴다(요구 9.4, Property 2).
+   *  - 물음: 확인된 구조의 물음만 된다. 앞 지문(passage)·추가 사실관계·물음 본문을 원문 순서로 모은다.
+   *    범위를 하나라도 다시 찾지 못하면 막고, 문항 전체 텍스트로 대신 채우지 않는다(요구 25.5·25.6).
+   *  - 교차 문항 지문(roundPassageRef)은 두 경우 모두 검증한다. 찾지 못하면 막는다.
+   *  - 물음별 모범답안 범위(parts[].modelAnswer)는 문항의 모범답안(q.rubric)에서 다시 찾는다. 없으면 unscoped(쓰는 쪽이 뺀다).
+   *  - 배점: 문항은 레코드 값과 사용자 확인 여부, 물음은 표지에서 읽은 값(확인 절차가 없어 항상 미확인)이다.
+   * @returns {{items: object[], blocked: boolean, blockReason: string|null, message: string, warnings: {code,message}[]}}
+   */
+  function resolveScope(db, scope) {
+    var d = db || {};
+    var sc = scope || {};
+    var qs = Array.isArray(d.questions) ? d.questions : [];
+    var out = { items: [], blocked: false, blockReason: null, message: "", warnings: [] };
+    function block(code, message) {
+      out.blocked = true;
+      out.blockReason = code;
+      out.message = message;
+      out.items = [];
+      return out;
+    }
+    var q = qs.filter(function (x) { return x && sc.questionId != null && String(x.id) === String(sc.questionId); })[0];
+    if (!q) return block("question_missing", "응시할 문항을 찾지 못했습니다.");
+    var rp = resolveRoundPassage(q, qs);
+    if (rp.status === "needs_review")
+      return block("round_passage_unresolved", "제" + (rp.questionNo || "?") + "문에서 참조하도록 지정한 지문을 찾지 못했습니다. 다른 지문을 임의로 연결하지 않고 응시를 막았습니다. 학습자료실의 문항 구조에서 참조 지문을 다시 지정하거나 해제해 주세요.");
+    var item = {
+      kind: sc.partId ? "part" : "question",
+      questionId: q.id,
+      questionNo: q.sourceQuestionNo == null ? null : q.sourceQuestionNo,
+      partId: null,
+      label: null,
+      baseText: str(q.question),
+      roundPassage: rp.status === "ok" ? rp.text : "",
+      roundPassageFrom: rp.status === "ok" ? rp.questionNo : null,
+      modelAnswer: { status: "whole", text: str(q.rubric || q.modelAnswer) },
+      maxScore: typeof q.originalMaxScore === "number" ? q.originalMaxScore : null,
+      maxScoreConfirmed: q.originalMaxScoreConfirmed === true && typeof q.originalMaxScore === "number",
+      dependsOn: null,
+    };
+    if (!sc.partId) {
+      out.items.push(item);
+      return out;
+    }
+    var st = q.structure;
+    if (!isConfirmed(st) || st.single) return block("part_not_confirmed", "이 문항은 확인된 물음 구조가 없어 물음 단위로 응시할 수 없습니다. 문항 전체로 응시하거나 학습자료실에서 구조를 확인해 주세요.");
+    var fresh = revalidateStructure(st, q.question);
+    if (!isConfirmed(fresh)) return block("structure_needs_review", "문제가 바뀌어 물음 범위를 다시 찾지 못했습니다. 문항 전체 자료로 대신 채점하지 않습니다. 학습자료실에서 물음 경계를 다시 지정해 주세요.");
+    var part = (fresh.parts || []).filter(function (p) { return p && p.partId === sc.partId; })[0];
+    if (!part || !part.stem) return block("part_missing", "선택한 물음을 이 문항의 구조에서 찾지 못했습니다.");
+    var text = str(q.question);
+    var ranges = mergeRanges([fresh.passage, part.extraFacts, part.stem].filter(Boolean).map(function (r) { return [r.s, r.e]; }));
+    item.partId = part.partId;
+    item.label = part.label == null ? null : part.label;
+    item.baseText = ranges.map(function (r) { return text.slice(r[0], r[1]); }).join(PART_SEPARATOR);
+    item.maxScore = typeof part.maxScore === "number" ? part.maxScore : null;
+    item.maxScoreConfirmed = false;
+    if (part.modelAnswer) {
+      var ma = resolveRangeRef(str(q.rubric || q.modelAnswer), part.modelAnswer);
+      item.modelAnswer = ma.status === "needs_review" ? { status: "needs_review", text: "" } : { status: "ok", text: str(q.rubric || q.modelAnswer).slice(ma.s, ma.e) };
+    } else item.modelAnswer = { status: "unscoped", text: "" };
+    if (part.dependsOn) {
+      var pre = (fresh.parts || []).filter(function (p) { return p.partId === part.dependsOn; })[0];
+      item.dependsOn = part.dependsOn;
+      out.warnings.push({ code: "depends_on", message: "이 물음은 선행 물음(" + ((pre && pre.label) || part.dependsOn) + ")의 결론을 전제로 합니다. 혼자 풀기 어려울 수 있으니 문항 전체 응시를 권합니다(요구 15.4)." });
+    }
+    out.items.push(item);
+    return out;
+  }
+
   var api = {
     VERSION: VERSION,
     QUOTE: QUOTE,
+    PART_SEPARATOR: PART_SEPARATOR,
     makeRangeRef: makeRangeRef,
     sliceRef: sliceRef,
     resolveRangeRef: resolveRangeRef,
     shiftRanges: shiftRanges,
+    mergeRanges: mergeRanges,
     proposeStructure: proposeStructure,
     revalidateStructure: revalidateStructure,
     isConfirmed: isConfirmed,
     buildExamTree: buildExamTree,
+    resolveRoundPassage: resolveRoundPassage,
+    resolveScope: resolveScope,
   };
 
   if (typeof module !== "undefined" && module.exports) module.exports = api;

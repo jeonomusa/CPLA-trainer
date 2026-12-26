@@ -580,3 +580,38 @@ test("N1-8: 복구한 record는 시험 시작 시점의 question/rubric을 유�
     if (e.item.scope.sourceQuestionId) assert.ok(back.notices.some((n) => n.code === "material_changed"));
   });
 });
+
+// ======================================================================================
+// 작업 5.12·5.13 — 빨간펜 연결부 판단. 판단 함수는 exam-session.js annotateDecision이고 app.js가 응시 시작 때 사유를 알린다.
+// 실제 첨삭 요청 차단은 js/redpen.js 승인 예외(limitNotice)가 같은 경계로 하며, phase2-1-redpen-guard.test.mjs가 요청 횟수로 확인한다.
+// ======================================================================================
+
+// Feature: study-library-phase2-1, Property 25: 빨간펜 첨삭은 문제 전체가 한도 안일 때만 실행된다
+test("Property 25: 빨간펜 첨삭은 문제 문자열 전체 길이가 한도 이하일 때만 실행하고, 넘으면 사유를 주며 동의로 바꿀 수 없다", () => {
+  const runs = forAll("Property 25", (r) => {
+    const len = pick(r, [0, 1, 5999, 6000, 6001, int(r, 0, 12000)]);
+    const unit = pick(r, ["가", "a", "😀"]);
+    return { q: unit.repeat(Math.ceil(len / unit.length) + 1).slice(0, len), limit: r() < 0.3 ? int(r, 100, 9000) : undefined };
+  }, ({ q, limit }) => {
+    const max = limit || 6000;
+    const d = S.annotateDecision(q, limit);
+    assert.equal(d.run, q.length <= max, "전체 길이(String.length)가 한도 이하일 때만 실행");
+    assert.equal(d.length, q.length);
+    assert.equal(d.limit, max);
+    if (d.run) assert.equal(d.reason, "");
+    else {
+      assert.match(d.reason, /첨삭을 제공하지 않습니다/);
+      assert.match(d.reason, /채점에는 전체 문제를 사용/);
+    }
+  });
+  assert.ok(runs >= (process.env.PROP_RUNS ? 1 : 100));
+  assert.equal(S.annotateDecision.length, 2, "동의 같은 다른 입력을 받지 않는다(요구 30.5)");
+  assert.equal(S.annotateDecision("가".repeat(6000)).run, true);
+  assert.equal(S.annotateDecision("가".repeat(6001)).run, false);
+  // 기본 한도는 study-core LIMITS.server.redpenClient(= redpen.js 요청 한도, phase2-1-limits.test.mjs가 대조)를 따른다
+  const sandbox = { window: {}, console };
+  sandbox.globalThis = sandbox;
+  vm.createContext(sandbox);
+  for (const f of ["study-core.js", "exam-session.js"]) vm.runInContext(readFileSync(new URL("../js/" + f, import.meta.url), "utf8"), sandbox, { filename: f });
+  assert.equal(sandbox.window.CPLAExamSession.annotateDecision("").limit, sandbox.window.CPLAStudyCore.LIMITS.server.redpenClient.questionChars);
+});

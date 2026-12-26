@@ -234,7 +234,7 @@ checkRequestLimits({ question, rubric, answer, body }) -> { ok, fields: [{ name,
       gradingRubricEdits?: [{ op, questionNo, afterRow, line }]
       structure?: {
         v: 1, status: 'confirmed'|'needs_review',
-        passage?: RangeRef, roundPassageRef?: { questionId, ref: RangeRef },
+        passage?: RangeRef, roundPassageRef?: { questionNo, ref: RangeRef },   // 5단계: 같은 회차 문항 번호(설계 초안의 questionId 대신)
         parts: [{ partId, label, maxScore?, stem: RangeRef, extraFacts?: RangeRef,
                   modelAnswer?: RangeRef, dependsOn?, independent: true|false|null }]
       }
@@ -250,7 +250,7 @@ RangeRef = { s, e, startQuote, endQuote, hash }
       gradingRubric.verifiedHash?: string   // 상태를 정한 배점표 문자열의 해시(결정이 어느 문자열에 대한 것인지)
       gradingRubric.edits?: [{ op, questionNo, afterRow, line }]
       completeness?: { v: 1, status, codes[], blockedQuestions[], materials, reviewedGaps? }   // 3단계 추출 완전성 요약
-      scopeMap?: [{ kind: 'gradingRubric'|'instructorFeedback', scope: { questionNo?, partId?, general? }, ref: RangeRef }]
+      scopeMap?: [{ kind: 'gradingRubric'|'instructorFeedback', scope: { questionNo?, partId?, general?, none? }, ref: RangeRef }]   // ref는 회차 원문(앞뒤 공백 제외) 기준
       durationMin?: number                  // 원본 시험시간(사용자 입력)
       retainedForQuestions?: true           // 자료 삭제 후에도 등록 문항을 위해 보존(H4)
 ```
@@ -753,6 +753,57 @@ PO가 3단계를 조건부 승인하고 4단계 착수를 승인했다. 서버�
 - **물음 단위 응시:** 5·6단계. 지금은 구조를 저장·표시·재검증만 하고 채점 요청은 바뀌지 않는다.
 - **물음 표지 규칙의 실제 PDF 확인:** 4단계 승인 조건이지만 작업 환경에 실제 PDF가 없다. 합성 데이터로만 검증했다.
 - Firestore 규칙: 새 필드는 `round` map·`questions` list 안에 있어 규칙 변경이 필요 없다고 판단했다. 실제 요청으로는 확인하지 않았다.
+
+## 5단계: 범위별 채점 자료 구현 설계 (PO 승인, 작업 5.1~5.13)
+
+PO가 4단계를 승인하고 5단계 착수를 승인했다. 보호 대상 파일·채점 엔진·서버리스 함수·의존성·Firestore 규칙은 바꾸지 않았다. AI 호출은 없다. 채점 요청은 기존 `gradeAnswerViaServer`와 단일 `rubric` 문자열 구조 그대로다(요구 16.8).
+
+### 범위 해석 (5.3, `js/study-structure.js`)
+
+- `resolveScope(db, { questionId, partId? })`: 문항 전체는 문제 본문 그대로다. 구조가 없거나 확인 필요여도 기존처럼 문항 전체를 쓴다(요구 9.4). 물음은 확인된 구조(`single` 아님)일 때만 되고, 구조 전체를 다시 검증해 하나라도 못 찾으면 막는다. 앞 지문·그 물음의 추가 사실관계·물음 본문을 원문 순서로 모은다(빈 줄로 잇는다). 문항 전체 텍스트로 대신 채우지 않는다(요구 25.6).
+- 배점: 문항은 `originalMaxScore`와 사용자 확인 여부, 물음은 표지에서 읽은 `maxScore`이고 확인 절차가 없어 항상 미확인이다. 시간·종합 점수에는 `confirmedMaxScore`(확인한 값만)를 쓴다(요구 29.3, D12).
+- 선행 물음(`dependsOn`)이 있으면 막지 않고 안내한다(요구 15.4).
+- **교차 문항 지문(요구 11.6):** `structure.roundPassageRef = { questionNo, ref }`. 설계 데이터 모델의 `questionId` 대신 같은 회차 안의 문항 번호를 쓴다. 미등록 초안에는 문항 id가 없고 재등록은 id를 유지하므로 번호가 더 안정적이다. `resolveRoundPassage`는 같은 자료·회차의 그 번호 문항이 정확히 하나이고 범위를 다시 찾을 때만 지문을 돌려준다. 그 밖에는 연결하지 않고 응시를 막는다. 텍스트 사본은 없다.
+
+### 채점 자료 구성 (5.3, `js/study-adapter.js`)
+
+- `composeForScope(db, scope, selection, opts)`: 문제 문자열(`composeQuestionText`)과 채점 자료(`composeForQuestion`)를 범위에 맞게 만들고 요청 길이까지 잰다. 막힐 때는 문자열을 돌려주지 않는다.
+- `composeQuestionText`: 교차 참조 지문을 문제 앞에 붙인다(본문에 이미 있으면 붙이지 않는다, 요구 8.9). 찾지 못하면 `blocked`. 공통 지문 규칙(4단계)은 그대로다.
+- `composeForQuestion(…, { part })`의 범위 반영:
+  - 모범답안: 물음 응시에서 `parts[].modelAnswer` 범위가 있으면 그 부분만, 없으면 뺀다. 범위를 못 찾으면 막는다.
+  - 회차 채점평·배점표: 회차 `scopeMap`이 있으면 이 범위에 지정한 부분만 쓴다. 문항 응시는 그 문항(모든 물음)·일반 주의사항, 물음 응시는 그 물음·일반 주의사항이다. 문항 전체로 지정한 부분은 다른 물음 기준이 섞일 수 있어 물음 응시에서 뺀다(요구 16.4). 지정 항목 하나라도 못 찾으면 그 자료를 쓰는 응시를 막는다(요구 25.5). 배점표에 지정이 있으면 문항 블록 자동 선택보다 지정이 우선한다.
+  - 지정이 없으면 문항 응시는 기존과 같고(Property 2), 물음 응시에서는 그 자료를 뺀다. 문항 전용 채점평·배점표도 물음 범위를 정할 수 없어 물음 응시에서 뺀다.
+  - 검증 상태(3단계)로 빠지는 배점표는 범위 검증으로 막지 않는다. 모든 자료가 빠지면 응시를 막는다(요구 7.13).
+- `missingMaterials`: 등록 때 있던(`hasInstructorFeedback`·`hasGradingRubric`) 강사 자료를 지금 찾을 수 없으면 목록을 돌려준다. 원래 없던 자료는 정상 부재다(요구 28.3).
+
+### 요청 길이 검사 (5.1·5.11)
+
+- `checkRequestLimits({ question, rubric, answer, body })`: 채점 파이프라인이 앞뒤 공백을 지우고 보내므로 같은 값의 `String.length`로 잰다. 한도는 최종 채점·사전 검증 중 작은 값(지금 같음), 본문은 `JSON.stringify`의 UTF-8 바이트다. 사전 검증 결과가 붙는 최종 요청 본문 크기는 미리 알 수 없어 보낼 값만으로 잰다(문자 한도 안이면 2MB 한도에 닿지 않는다).
+- `app.js` 연결: `startExam`은 모든 문제(직접 입력 포함)의 최종 문제·채점 기준을 재고 넘으면 시작하지 않는다(요구 17.7). `performSubmitExam`은 답안을 요청 전에 재고, 넘으면 보내지 않으며 답안은 화면과 임시 저장에 그대로 둔다. `retryGroundedRegradeSameAnswer`도 같은 검사를 한다. 시작 전에 만든 진행 중 세션의 문제·채점 기준은 제출 때 다시 막지 않는다(답안을 잃지 않게, 기존 서버 처리).
+
+### 빨간펜 (5.12)
+
+- `CPLAExamSession.annotateDecision(question, limit)`: 문제 문자열 전체 길이가 한도(기본 `LIMITS.server.redpenClient`, 6,000자) 이하일 때만 실행이다. `startExam`이 넘을 때 사유를 미리 알린다. 실제 요청 차단과 결과 렌더 뒤 호출은 `redpen.js` 승인 예외(2.32)가 이미 하므로 `app.js`에 호출을 더하지 않았다.
+
+### 학습자료실 화면 (5.10·5.3)
+
+- 회차 공통 채점평·배점표 탭의 '적용 범위' 패널: 읽기 전용 원문에서 고른 영역을 문항 전체·물음·일반 주의사항·미적용으로 지정한다. 회차 `scopeMap = [{ kind, scope, ref }]`(범위 참조만). 지정하지 않은 글자 수, 다시 찾지 못한 범위를 보여 준다. 범위 지정만으로는 3단계 검증 상태 기록을 켜지 않는다(기존 회차의 배점표 적용이 바뀌지 않게).
+- 문항 구조 패널에 '다른 문항의 지문 참조'와 '물음별 모범답안 범위'를 더했다. 둘 다 확인된 구조에서만 지정한다. 구조를 다시 확인하거나 물음을 고쳐도 교차 참조는 남고, 해제는 [참조 해제]·[구조 지정 취소]로만 한다.
+
+### 3·4단계 후속 과제 (PO 지시)
+
+- **일부 배점만 알 때의 합계 경고:** 회차 공통 배점표는 모든 문항의 배점을 알 때만 문제 배점 합계와 비교한다. 아는 배점만 더하면 합계가 작아져 맞는 배점표에도 불일치가 났다. 문항 전용 배점표는 그 문항 배점만 보고, 모르면 회차 전체 합계로 대신 비교하지 않는다. 비교하지 않았다는 사실을 화면에 적는다. 배점을 모두 알 때의 불일치 경고는 그대로다.
+- **빈 배점표:** [배점표 검증]에서 배점표가 없으면 "합계가 맞습니다" 대신 검증할 배점표가 없다고 알린다.
+- **미지원 배점 표기:** `detectOriginalScore`는 "총 N점"·"(N점)"이 없고 `[N점]`·`【N점】`·"배점 N"·괄호 없는 "N점" 같은 표기가 있으면 '표기 없음' 대신 확인 필요(`unsupported`)로 두고 값을 읽지 않는다. 확인 해제 비교 키(`scoreMarks`)에 "배점 N"을 더했다.
+- **등록 후 수정 반영(요구 6.1·6.3):** 등록한 회차의 검토 화면에서 고친 문제·모범답안·문항 전용 채점평·배점표는 [모의고사 문항에 반영]을 눌러야 같은 문항 레코드(id 유지)에 들어간다. 화면을 연 때의 등록 문항 값을 기준으로, 그 사이 다른 곳에서 바뀐 필드는 덮지 않는다. 문제·모범답안은 `markEdited`로 최초 원문을 보존하고 구조·배점 확인을 다시 맞춘다. 과거 응시 기록은 바뀌지 않는다.
+- **구조 패널 즉시 갱신:** 검토 화면에서 문제를 고치면 저장 지연을 기다리지 않고 구조 패널(과 등록 회차의 반영 안내, 적용 범위 패널)을 다시 그린다. 입력 중인 칸은 다시 그리지 않는다.
+
+### 하지 않은 것
+
+- 물음 단위 응시 화면과 회차 트리 선택 화면(6.14·7.1), 회차 응시·기록 분류(6단계).
+- 문항 전용 채점평·배점표의 물음별 범위 지정.
+- 확인창으로 누락 자료를 확인받는 흐름(시작 함수의 확인창은 공통 지문 하나라는 기존 테스트 조건).
+- 실제 PDF·브라우저 화면·Firestore 실제 요청 검증.
 
 ## 상세 설계
 

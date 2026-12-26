@@ -261,12 +261,21 @@
   }
 
   /**
-   * 배점 표기("N점", "총 N점") 목록. 확인 뒤의 수정이 배점에 영향을 주는지 가리는 비교 키다.
-   * shortcut: "점"이 없는 배점 표기(예: "배점 30")의 변경은 알아채지 못한다. 그런 자료가 나오면 표기를 더한다.
+   * 배점 표기("N점", "총 N점", "배점 N") 목록. 확인 뒤의 수정이 배점에 영향을 주는지 가리는 비교 키다.
+   * shortcut: 숫자 없이 쓴 배점(예: "배점 삼십")의 변경은 알아채지 못한다. 그런 자료가 나오면 표기를 더한다.
    */
   function scoreMarks(text) {
     var s = String(text || "").replace(/[０-９]/g, function (ch) { return String("０１２３４５６７８９".indexOf(ch)); });
-    return (s.match(/(?:총\s*)?\d+(?:\.\d+)?\s*점/g) || []).join("|").replace(/\s/g, "");
+    return (s.match(/(?:총\s*)?\d+(?:\.\d+)?\s*점|배점\s*[:：]?\s*\d+(?:\.\d+)?/g) || []).join("|").replace(/\s/g, "");
+  }
+
+  /**
+   * 판독 규칙("총 N점", "(N점)")이 읽지 않는 배점 표기(5단계 후속 과제). 값은 읽지 않고 표기만 돌려준다.
+   * 예: "[30점]", "【30점】", "<30점>", "배점 30", 괄호 없는 "30점"
+   */
+  function unsupportedScoreMarks(s) {
+    var found = s.match(/[\[【〔<［〈]\s*\d+(?:\.\d+)?\s*점\s*[\]】〕>］〉]|배점\s*[:：]?\s*\d+(?:\.\d+)?\s*점?|\d+(?:\.\d+)?\s*점/g) || [];
+    return found.map(function (x) { return x.replace(/\s+/g, " ").trim(); }).filter(function (v, i, a) { return a.indexOf(v) === i; }).slice(0, 5);
   }
 
   /** 배점을 확인한 뒤 문제의 배점 표기가 바뀌었으면 확인을 푼다. 값은 새 지문의 확정 판독값(없으면 null)으로 되돌린다 */
@@ -613,7 +622,16 @@
       out.warnings.push({ code: "multiple_totals", message: "총점 표기가 여러 값(" + distinct.join("점, ") + "점)으로 있어 문항 배점을 하나로 정하지 못했습니다." });
       return out;
     }
-    if (!marks.length) return out;
+    if (!marks.length) {
+      // 지원하지 않는 표기가 있으면 '표기 없음'으로 두지 않고 확인 필요로 둔다. 값은 읽지 않는다(5단계 후속 과제).
+      var odd = unsupportedScoreMarks(s);
+      if (odd.length) {
+        out.status = "needs_review";
+        out.source = "unsupported";
+        out.warnings.push({ code: "unsupported_mark", message: "자동으로 읽지 않는 배점 표기(" + odd.join(", ") + ")가 있습니다. 문항 배점으로 쓰지 않았으니 원문을 보고 원본 배점을 입력해 확인해 주세요." });
+      }
+      return out;
+    }
     if (marks.length === 1) {
       var only = marks[0];
       var head = /^\s*제\s*\d+\s*문[.\s]*$/.test(s.slice(0, only.index)) || only.index === 0;

@@ -1440,6 +1440,8 @@
         review.visuals = stored.figureNotes || [];
         review.otherAssignments = restoreExclusions(stored.excludedSegments, review.segments, composed.documentText);
         review.commonScope = stored.commonTextScope; // 4단계: 공통 지문 적용 문항 결정(지문값이 같을 때만 효력)
+        review.scopeMap = Array.isArray(stored.scopeMap) ? JSON.parse(JSON.stringify(stored.scopeMap)) : undefined; // 5단계: 강사 자료 적용 범위
+        if (review.approved) review.recordBase = recordSnapshots(review); // 5단계: 반영할 때 따로 바뀐 필드를 덮지 않기 위한 기준
         // 미등록 회차는 임시저장 초안(문제·모범답안 수정 포함)을 되살린다. 저장 상태가 그때와 같을 때만 쓴다.
         if (!review.approved) {
           var saved = null;
@@ -1684,30 +1686,40 @@
   }
 
   /** 배점표 결정론 검증(기본 경로) — AI 호출 없음 */
-  function verifyText(tableText, statedTotal) {
+  /**
+   * 배점표와 비교할 문제 배점 합계(5단계 후속 과제). 배점을 아는 문항만 더하면 합계가 실제보다 작아져 맞는 배점표에도 불일치 경고가 난다.
+   * 그래서 대상 문항의 배점을 모두 알 때만 합계를 쓰고, 하나라도 모르면 합계 비교를 하지 않는다(missing에 그 수를 남긴다).
+   * ownQ: 문항 전용 배점표의 문항(그 문항 배점만 본다). 없으면 회차 공통 배점표(모든 문항).
+   */
+  function statedTotalOf(r, ownQ) {
+    var list = ownQ ? [ownQ.originalMaxScore] : ((r.drafts && r.drafts.questions) || []).map(function (x) { return x.originalMaxScore; });
+    var known = list.filter(function (n) { return typeof n === "number" && n > 0; });
+    var missing = list.length - known.length;
+    var total = !missing && known.length ? known.reduce(function (a, b) { return a + b; }, 0) : 0;
+    return { total: total || undefined, missing: missing };
+  }
+
+  function verifyText(tableText, stated) {
     if (!RV || !String(tableText || "").trim()) return null;
-    var stated = (statedTotal || [])
-      .filter(function (n) { return typeof n === "number" && n > 0; });
-    var total = stated.length ? stated.reduce(function (a, b) { return a + b; }, 0) : 0;
-    var res = RV.verifyRubric(String(tableText), { statedTotal: total || undefined });
-    res.statedTotal = total || null;
+    var res = RV.verifyRubric(String(tableText), { statedTotal: stated.total });
+    res.statedTotal = stated.total || null;
+    res.statedMissing = stated.missing; // 배점을 모르는 문항 수(합계 비교를 하지 않은 이유)
     return res;
   }
 
   function verifyScoreTable(r) {
     var tableText = (r.drafts && r.drafts.shared && r.drafts.shared.gradingRubric) || "";
     if (!tableText.trim()) return null;
-    var stated = (r.drafts.questions || []).map(function (q) { return q.originalMaxScore; });
-    return verifyText(tableText, stated);
+    return verifyText(tableText, statedTotalOf(r, null));
   }
 
   /** 화면에 보이는 배점표(문항 전용이면 그 표, 아니면 회차 공통)의 검증 결과 */
   function verifyForQuestion(r, q, kind) {
     if (kind !== "gradingRubric") return null;
-    var text = (q && q.gradingRubric) || (r.drafts.shared.gradingRubric || "");
+    var own = !!(q && String(q.gradingRubric || "").trim());
+    var text = own ? q.gradingRubric : r.drafts.shared.gradingRubric || "";
     if (!String(text || "").trim()) return null;
-    var stated = q && q.originalMaxScore ? [q.originalMaxScore] : (r.drafts.questions || []).map(function (x) { return x.originalMaxScore; });
-    return verifyText(text, stated);
+    return verifyText(text, statedTotalOf(r, own ? q : null));
   }
 
   function verifyScoresNow() {
@@ -1715,10 +1727,25 @@
     if (!r) return;
     r.scoreVerify = verifyScoreTable(r);
     r.checked = true; // 사용자가 검증을 실행했으므로 이때부터 검증 상태를 기록한다(기존 회차 포함)
-    var warn = r.scoreVerify ? (r.scoreVerify.warnings || []) : [];
     persistDrafts(r);
     renderStep3();
-    toast(warn.length ? "배점표에서 " + warn.length + "건의 확인 필요 항목을 찾았습니다." : "배점표 합계가 맞습니다.");
+    toast(verifyToast(r));
+  }
+
+  /** [배점표 검증] 결과 안내. 검증할 배점표가 없으면 성공으로 알리지 않는다(5단계 후속 과제) */
+  function verifyToast(r) {
+    var tables = rubricTables(r);
+    if (!tables.length) return "검증할 강사 배점표가 없습니다. 배점표가 원본에 있으면 자료 분리 범위를 확인하거나 직접 입력해 주세요.";
+    var warn = tables.reduce(function (n, t) {
+      var v = t.q ? verifyForQuestion(r, t.q, "gradingRubric") : r.scoreVerify;
+      return n + ((v && v.warnings) || []).length;
+    }, 0);
+    if (warn) return "배점표에서 " + warn + "건의 확인 필요 항목을 찾았습니다.";
+    var skipped = tables.some(function (t) {
+      var v = t.q ? verifyForQuestion(r, t.q, "gradingRubric") : r.scoreVerify;
+      return v && v.statedMissing;
+    });
+    return skipped ? "배점표 안의 합계는 맞습니다. 원본 배점을 모르는 문항이 있어 문제 배점과의 비교는 하지 않았습니다." : "배점표 합계가 맞습니다.";
   }
 
   // ---------------------------------------------------------------- 3단계: 배점표 검증 상태·행 단위 삽입·추출 완전성·원본 배점 확인
@@ -1739,11 +1766,9 @@
     return rubricTables(r).filter(function (t) { return t.key === key; })[0] || null;
   }
 
-  /** 배점표 검증에 쓰는 문제 배점 합계(verifyScoreTable·verifyForQuestion과 같은 규칙) */
+  /** 배점표 검증에 쓰는 문제 배점 합계(verifyScoreTable·verifyForQuestion과 같은 규칙, statedTotalOf) */
   function statedOpts(r, q) {
-    var list = q && q.originalMaxScore ? [q.originalMaxScore] : (r.drafts.questions || []).map(function (x) { return x.originalMaxScore; });
-    var total = list.filter(function (n) { return typeof n === "number" && n > 0; }).reduce(function (a, b) { return a + b; }, 0);
-    return { statedTotal: total || undefined };
+    return { statedTotal: statedTotalOf(r, q || null).total };
   }
 
   function tableState(r, t) {
@@ -1805,7 +1830,10 @@
     if (t.q) {
       t.q.gradingRubric = res.text;
       markFieldEdited(t.q, "gradingRubric");
-    } else r.drafts.shared.gradingRubric = res.text;
+    } else {
+      r.drafts.shared.gradingRubric = res.text;
+      carryScopeMap(r, "gradingRubric"); // 5단계: 삽입 위치 바깥의 적용 범위는 옮기고, 안쪽이면 확인 필요로 남는다
+    }
     t.holder.gradingRubricEdits = (t.holder.gradingRubricEdits || []).concat([res.edit]);
     r.lastInsert = { key: key, questionNo: res.edit.questionNo, before: res.before, after: res.after };
     r.insertForm = { key: key, questionNo: questionNo, afterLine: "", line: "" };
@@ -2269,6 +2297,7 @@
         markFieldEdited(q, kind);
       } else {
         r.drafts.shared[kind] = value;
+        carryScopeMap(r, kind); // 5단계: 적용 범위를 같은 작업 안에서 다시 찾는다(요구 25.7)
       }
       if (kind === "gradingRubric") {
         r.scoreVerify = null;
@@ -2302,10 +2331,27 @@
     setSegmentText(kind, no, textarea.value);
     var counter = el("lib-tab-count");
     if (counter) counter.textContent = textarea.value.length + "자";
+    refreshLivePanels(kind, no);
     clearTimeout(onTextEdit._t);
     onTextEdit._t = setTimeout(function () {
       if (S.review) persistDrafts(S.review);
     }, 600);
+  }
+
+  /**
+   * 입력 중인 본문 칸(포커스)은 그대로 두고, 그 텍스트에 기대는 패널만 다시 그린다(5단계 후속 과제: 문제 수정 즉시 구조 패널 갱신).
+   * 문항 구조 패널은 고친 문제 기준으로 범위·제안·직접 지정 원문을 다시 보이고, 등록 회차의 반영 안내는 차이를 다시 계산한다.
+   */
+  function refreshLivePanels(kind, no) {
+    var r = S.review;
+    if (!r) return;
+    var scope = kind === "instructorFeedback" || kind === "gradingRubric" ? el("lib-scope-box") : null;
+    if (scope) scope.innerHTML = scopeMapHtml(r, kind);
+    if (no == null) return;
+    var box = kind === "question" ? el("lib-struct-panel") : null;
+    if (box) box.innerHTML = structureHtml(r, no);
+    var apply = el("lib-apply-box");
+    if (apply) apply.innerHTML = applyEditsHtml(r, no);
   }
 
   function selectQuestion(no) {
@@ -2509,6 +2555,7 @@
           '<p class="text-[11px] font-extrabold ' + (scoreWarn.length ? "text-rose-800" : "text-emerald-800") + '">배점표 검증(결정론)' +
           (scoreWarn.length ? " · 확인 필요 " + scoreWarn.length + "건" : " · 합계 일치") + "</p>" +
           (tableVerify.statedTotal ? '<p class="text-[10px] text-slate-500 mt-0.5">문제에 적힌 배점 합계 ' + tableVerify.statedTotal + "점</p>" : "") +
+          (tableVerify.statedMissing ? '<p class="text-[10px] text-amber-800 mt-0.5">원본 배점을 모르는 문항 ' + tableVerify.statedMissing + "개가 있어 문제 배점과의 합계 비교는 하지 않았습니다(일부 배점만 더해 잘못 경고하지 않도록).</p>" : "") +
           (tableVerify.totals && tableVerify.totals.bonusTotal ? '<p class="text-[10px] text-slate-500 mt-0.5">기본 배점 합계 ' + tableVerify.totals.rowScoreSum + "점 · 가점(별도) " + tableVerify.totals.bonusTotal + "점</p>" : "") +
           (scoreWarn.length ? '<ul class="text-[11px] text-slate-700 mt-1 space-y-1">' + scoreWarn.slice(0, 8).map(function (w) { return "<li>· " + esc(w.message || w) + "</li>"; }).join("") + "</ul>" : "") +
           '<p class="text-[10px] text-slate-400 mt-1">숫자는 자동 보정하지 않습니다. 강사 원문을 확인해 주세요.</p>' +
@@ -2580,7 +2627,9 @@
       '<div class="flex flex-wrap gap-1 mb-2">' + tabs + "</div>" +
       '<textarea id="lib-tab-text" oninput="CPLAStudyLibrary.onTextEdit(\'' + kind + '\',' + (sel.kind === "question" ? sel.no : "null") + ',this)" class="w-full h-56 md:h-72 p-3 rounded-xl border border-slate-200 bg-white text-[12px] leading-relaxed outline-none focus:ring-1 focus:ring-emerald-400 resize-y" placeholder="이 자료가 비어 있습니다. 직접 입력할 수 있습니다.">' + esc(text) + "</textarea>" +
       '<div class="flex items-center justify-between mt-1"><span class="text-[10px] text-slate-400">원문 ' + (text || "").length + '자 · 고친 내용은 승인본으로 저장, 원문은 보존</span><span id="lib-tab-count" class="text-[10px] text-slate-400">' + (text || "").length + "자</span></div>" +
-      (kind === "question" && q ? structureHtml(r, q.questionNo) : "") +
+      (q && r.approved ? '<div id="lib-apply-box">' + applyEditsHtml(r, q.questionNo) + "</div>" : "") +
+      (kind === "question" && q ? '<div id="lib-struct-panel">' + structureHtml(r, q.questionNo) + "</div>" : "") +
+      (kind === "instructorFeedback" || kind === "gradingRubric" ? '<div id="lib-scope-box">' + scopeMapHtml(r, kind) + "</div>" : "") +
       scoreHtml +
       stateHtml +
       tailHtml +
@@ -2676,7 +2725,7 @@
     if (!r) return "";
     if (r.draftSaveFailed) return "이 기기에 임시저장하지 못했습니다. 닫으면 등록하지 않은 초안이 사라질 수 있습니다. 닫을까요?";
     if (r.approved && r.unregisteredEdits)
-      return "이미 등록한 회차에서 고친 문항 자료는 모의고사에 반영되지 않으며 닫으면 사라집니다. 문제·모범답안은 모의고사의 문제 관리에서 고칠 수 있습니다. 닫을까요?";
+      return "이미 등록한 회차에서 고친 문항 자료 중 [모의고사 문항에 반영]을 누르지 않은 내용은 모의고사에 반영되지 않으며 닫으면 사라집니다. 닫을까요?";
     return "";
   }
 
@@ -2797,6 +2846,7 @@
         rec.excludedSegments = excludedMarks(r);
       }
       rec.commonTextScope = r.commonScope || undefined;
+      rec.scopeMap = Array.isArray(r.scopeMap) && r.scopeMap.length ? r.scopeMap.slice() : undefined; // 5단계: 강사 자료 적용 범위(범위 참조만, 텍스트 사본 없음)
       rec.segments = (r.segments || []).map(function (s) {
         return { type: s.type, questionNo: s.questionNo, start: s.start, end: s.end, page: s.page, chars: s.chars, anchorsVerified: s.anchorsVerified !== false, repaired: !!s.repaired };
       });
@@ -2844,7 +2894,13 @@
 
   function structOf(t) {
     var st = t.holder.structure;
-    return st && st.status === "confirmed" && !st.single ? JSON.parse(JSON.stringify(st)) : { v: 1, status: "confirmed", passage: null, parts: [] };
+    return withPassageLink(st, st && st.status === "confirmed" && !st.single ? JSON.parse(JSON.stringify(st)) : { v: 1, status: "confirmed", passage: null, parts: [] });
+  }
+
+  /** 새로 만드는 구조에도 사용자가 지정한 교차 문항 지문 참조(5단계)를 이어 둔다. 해제는 rpClear·구조 지정 취소로만 한다 */
+  function withPassageLink(prev, next) {
+    if (prev && prev.roundPassageRef && !next.roundPassageRef) next.roundPassageRef = JSON.parse(JSON.stringify(prev.roundPassageRef));
+    return next;
   }
 
   function nextPartId(st) {
@@ -2860,13 +2916,13 @@
     if (!SA || !t) return;
     var p = SA.proposeStructure(t.text);
     if (!p.parts.length) return toast("확인할 물음 후보가 없습니다. 물음이 있으면 직접 지정해 주세요.");
-    await saveStructure(r, t, { v: 1, status: "confirmed", passage: p.passage, parts: p.parts });
+    await saveStructure(r, t, withPassageLink(t.holder.structure, { v: 1, status: "confirmed", passage: p.passage, parts: p.parts }));
   }
 
   /** [물음 없는 하나의 문제] 문항 전체만 응시 단위로 쓴다(요구 10.3) */
   async function structSingle(no) {
     var r = S.review, t = structTarget(r, no);
-    if (t) await saveStructure(r, t, { v: 1, status: "confirmed", single: true, parts: [] });
+    if (t) await saveStructure(r, t, withPassageLink(t.holder.structure, { v: 1, status: "confirmed", single: true, parts: [] }));
   }
 
   async function structClear(no) {
@@ -2932,7 +2988,7 @@
     st.parts.forEach(function (p) {
       if (p.dependsOn === partId) { p.dependsOn = null; p.independent = null; }
     });
-    await saveStructure(r, t, st.parts.length || st.passage ? st : null);
+    await saveStructure(r, t, st.parts.length || st.passage || st.roundPassageRef ? st : null);
   }
 
   /** 원문 위에 공통 지문·물음·추가 사실관계를 색으로 구분해 보인다. 겹치는 표시는 앞의 것만 칠한다 */
@@ -2976,7 +3032,7 @@
       }).join("");
       return '<li class="flex flex-wrap items-center gap-1.5 text-[11px]">' +
         '<span class="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-800 font-bold">' + esc(p.label || p.partId) + "</span>" +
-        '<span class="text-slate-500">' + (p.stem ? p.stem.e - p.stem.s : 0) + "자" + (typeof p.maxScore === "number" ? " · " + p.maxScore + "점" : "") + (p.extraFacts ? " · 추가 사실관계 있음" : "") + "</span>" +
+        '<span class="text-slate-500">' + (p.stem ? p.stem.e - p.stem.s : 0) + "자" + (typeof p.maxScore === "number" ? " · " + p.maxScore + "점(표기 판독, 미확인)" : "") + (p.extraFacts ? " · 추가 사실관계 있음" : "") + " · " + esc(maStatusLabel(t, p)) + "</span>" +
         '<select onchange="CPLAStudyLibrary.structSetDepends(' + no + ",'" + esc(p.partId) + "',this.value)\" class=\"px-1 py-0.5 rounded border border-slate-200 text-[10px]\">" + opts + "</select>" +
         btn("CPLAStudyLibrary.structRemovePart(" + no + ",'" + esc(p.partId) + "')", "빼기") +
         "</li>";
@@ -3007,8 +3063,142 @@
           btn("CPLAStudyLibrary.structFromSelection(" + no + ",'facts')", "선택 영역 → 이 물음의 추가 사실관계")
         : "") +
       "</div></details>" +
+      (confirmed ? passageLinkHtml(r, no, t, st) + (parts.length ? partAnswerHtml(no, t, parts) : "") : "") +
       "</div>"
     );
+  }
+
+  // ---------------------------------------------------------------- 5단계: 교차 문항 지문 참조·물음별 모범답안 범위 (작업 5.3, 요구 11.6·16.4)
+
+  /** 같은 회차의 다른 문항 번호의 문제 텍스트(등록 회차는 등록 문항, 미등록 회차는 검토 초안). 하나로 정하지 못하면 null */
+  function questionTextOf(r, no) {
+    if (r.approved) {
+      var rec = registeredRecord(r, no);
+      return rec ? String(rec.question || "") : null;
+    }
+    var d = draftFor(no);
+    return d ? String(d.question || "") : null;
+  }
+
+  function passageLinkHtml(r, no, t, st) {
+    var SA = structApi();
+    var others = (r.drafts.questions || []).filter(function (q) { return q.questionNo !== no; });
+    if (!others.length && !st.roundPassageRef) return "";
+    var link = st.roundPassageRef;
+    var status = "";
+    if (link) {
+      var src = questionTextOf(r, link.questionNo);
+      var res = src == null ? { status: "needs_review" } : SA.resolveRangeRef(src, link.ref);
+      status = res.status === "needs_review"
+        ? '<p class="text-[10px] text-rose-700 font-bold">제' + esc(link.questionNo) + "문의 참조 지문을 찾지 못했습니다. 응시를 막습니다. 다시 지정하거나 해제해 주세요.</p>"
+        : '<p class="text-[10px] text-emerald-700 font-bold">제' + esc(link.questionNo) + "문 지문 " + (res.e - res.s) + "자를 참조합니다(사본 없음). 응시할 때 이 문제 앞에 붙습니다.</p>";
+    }
+    var pick = r.rpSource && r.rpSource.no === no ? r.rpSource.src : null;
+    var srcText = pick != null ? questionTextOf(r, pick) : null;
+    var opts = '<option value="">참조할 문항 고르기</option>' + others.map(function (q) {
+      return '<option value="' + q.questionNo + '"' + (String(pick) === String(q.questionNo) ? " selected" : "") + ">제" + q.questionNo + "문</option>";
+    }).join("");
+    return (
+      '<details class="text-[11px]"' + (link || pick != null ? " open" : "") + '><summary class="cursor-pointer font-bold text-slate-700">다른 문항의 지문 참조</summary>' +
+      '<p class="text-[10px] text-slate-500 mt-1">이 문항이 다른 문항의 사례를 전제로 하면, 그 문항 원문에서 지문 범위를 골라 연결합니다. 직접 지정한 경우에만 연결하고, 원래 문항에서 찾지 못하면 응시를 막습니다.</p>' +
+      status +
+      '<div class="flex flex-wrap items-center gap-1.5 mt-1"><select onchange="CPLAStudyLibrary.rpPick(' + no + ',this.value)" class="px-1 py-0.5 rounded border border-slate-200 text-[10px]">' + opts + "</select>" +
+      (link ? '<button onclick="CPLAStudyLibrary.rpClear(' + no + ')" class="px-2 py-1 rounded-lg text-[10px] font-bold bg-white border border-slate-200 text-slate-700">참조 해제</button>' : "") + "</div>" +
+      (srcText != null
+        ? '<textarea id="lib-rp-src" readonly class="w-full h-28 mt-1 p-2 rounded-lg border border-slate-200 bg-white text-[11px] leading-relaxed">' + esc(srcText) + "</textarea>" +
+          '<button onclick="CPLAStudyLibrary.rpSet(' + no + ')" class="mt-1 px-2 py-1 rounded-lg text-[10px] font-bold bg-white border border-slate-200 text-slate-700">선택 영역 → 이 문항의 참조 지문</button>'
+        : "") +
+      "</details>"
+    );
+  }
+
+  function rpPick(no, value) {
+    var r = S.review;
+    if (!r) return;
+    r.rpSource = value ? { no: no, src: Number(value) } : null;
+    renderReviewPanes();
+  }
+
+  async function rpSet(no) {
+    var r = S.review, SA = structApi(), t = structTarget(r, no);
+    if (!SA || !t || !SA.isConfirmed(t.holder.structure)) return toast("먼저 이 문항의 구조를 확인해 주세요.");
+    var src = r.rpSource && r.rpSource.no === no ? r.rpSource.src : null;
+    var text = src != null ? questionTextOf(r, src) : null;
+    var ta = el("lib-rp-src");
+    if (text == null || !ta || ta.value !== text) return toast("참조할 문항을 고른 뒤 그 원문에서 영역을 드래그해 주세요.");
+    var s = ta.selectionStart, e = ta.selectionEnd;
+    while (s < e && /\s/.test(text.charAt(s))) s++;
+    while (e > s && /\s/.test(text.charAt(e - 1))) e--;
+    var ref = e > s ? SA.makeRangeRef(text, s, e) : null;
+    if (!ref) return toast("참조 원문에서 지문 영역을 먼저 드래그해 선택해 주세요.");
+    var st = JSON.parse(JSON.stringify(t.holder.structure));
+    st.roundPassageRef = { questionNo: src, ref: ref };
+    r.rpSource = null;
+    await saveStructure(r, t, st);
+  }
+
+  async function rpClear(no) {
+    var r = S.review, t = structTarget(r, no);
+    if (!t || !t.holder.structure || !t.holder.structure.roundPassageRef) return;
+    var st = JSON.parse(JSON.stringify(t.holder.structure));
+    delete st.roundPassageRef;
+    await saveStructure(r, t, st);
+  }
+
+  /** 물음별 모범답안 범위가 가리키는 모범답안 텍스트(등록 회차는 등록 문항 rubric, 미등록은 검토 초안) */
+  function maText(t) {
+    return String((t.record ? t.holder.rubric : t.holder.modelAnswer) || "");
+  }
+
+  function maStatusLabel(t, p) {
+    if (!p.modelAnswer) return "모범답안 범위 미지정";
+    var SA = structApi();
+    return SA && SA.resolveRangeRef(maText(t), p.modelAnswer).status !== "needs_review" ? "모범답안 범위 지정됨" : "모범답안 범위 확인 필요";
+  }
+
+  function partAnswerHtml(no, t, parts) {
+    var text = maText(t);
+    if (!text.trim()) return "";
+    var withRange = parts.filter(function (p) { return p.modelAnswer; });
+    return (
+      '<details class="text-[11px]"><summary class="cursor-pointer font-bold text-slate-700">물음별 모범답안 범위</summary>' +
+      '<p class="text-[10px] text-slate-500 mt-1">물음 하나만 응시할 때는 여기서 지정한 모범답안 부분만 채점에 씁니다. 지정하지 않으면 그 물음 응시에서는 모범답안을 빼고, 문항 전체 모범답안으로 대신하지 않습니다.</p>' +
+      '<textarea id="lib-ma-src" readonly class="w-full h-28 mt-1 p-2 rounded-lg border border-slate-200 bg-white text-[11px] leading-relaxed">' + esc(text) + "</textarea>" +
+      '<div class="flex flex-wrap items-center gap-1.5 mt-1"><select id="lib-ma-part" class="px-1 py-0.5 rounded border border-slate-200 text-[10px]">' +
+      parts.map(function (p) { return '<option value="' + esc(p.partId) + '">' + esc(p.label || p.partId) + "</option>"; }).join("") + "</select>" +
+      '<button onclick="CPLAStudyLibrary.maSet(' + no + ')" class="px-2 py-1 rounded-lg text-[10px] font-bold bg-white border border-slate-200 text-slate-700">선택 영역 → 이 물음의 모범답안</button>' +
+      withRange.map(function (p) {
+        return '<button onclick="CPLAStudyLibrary.maClear(' + no + ",'" + esc(p.partId) + "')\" class=\"px-2 py-1 rounded-lg text-[10px] font-bold bg-white border border-slate-200 text-slate-700\">" + esc(p.label || p.partId) + " 범위 빼기</button>";
+      }).join("") +
+      "</div></details>"
+    );
+  }
+
+  async function maSet(no) {
+    var r = S.review, SA = structApi(), t = structTarget(r, no);
+    if (!SA || !t || !SA.isConfirmed(t.holder.structure)) return;
+    var text = maText(t);
+    var ta = el("lib-ma-src");
+    if (!ta || ta.value !== text) return toast("모범답안 원문에서 영역을 드래그해 주세요.");
+    var s = ta.selectionStart, e = ta.selectionEnd;
+    while (s < e && /\s/.test(text.charAt(s))) s++;
+    while (e > s && /\s/.test(text.charAt(e - 1))) e--;
+    var ref = e > s ? SA.makeRangeRef(text, s, e) : null;
+    if (!ref) return toast("모범답안 원문에서 영역을 먼저 드래그해 선택해 주세요.");
+    var pid = (el("lib-ma-part") || {}).value;
+    var st = structOf(t);
+    var part = st.parts.filter(function (p) { return p.partId === pid; })[0];
+    if (!part) return toast("모범답안을 연결할 물음을 고르세요.");
+    part.modelAnswer = ref;
+    await saveStructure(r, t, st);
+  }
+
+  async function maClear(no, partId) {
+    var r = S.review, t = structTarget(r, no);
+    if (!t || !t.holder.structure) return;
+    var st = structOf(t);
+    st.parts.forEach(function (p) { if (p.partId === partId) delete p.modelAnswer; });
+    await saveStructure(r, t, st);
   }
 
   /** 지금 회차의 공통 지문(등록 때 저장할 값과 같다) */
@@ -3071,6 +3261,249 @@
       (r.commonScope ? '<button onclick="CPLAStudyLibrary.clearCommonScope()" class="px-2 py-1 rounded-lg bg-white border border-slate-200 text-[10px] font-bold">지정 취소</button>' : "") +
       "</div></div>"
     );
+  }
+
+  // ---------------------------------------------------------------- 5단계: 강사 자료 적용 범위 지정 (작업 5.10, 요구 16.2·16.5)
+
+  var SCOPE_KIND_LABEL = { instructorFeedback: "강사 채점평", gradingRubric: "강사 배점표" };
+
+  /** 범위 지정의 기준 텍스트: 회차 공통 자료(저장하는 값과 같게 앞뒤 공백 제외). 채점 어댑터도 같은 값으로 범위를 찾는다 */
+  function scopeBaseText(r, kind) {
+    return String((r.drafts && r.drafts.shared && r.drafts.shared[kind]) || "").trim();
+  }
+
+  function scopeTargets(r) {
+    var out = [{ value: "general", label: "일반 주의사항(모든 문항·물음)" }];
+    (r.drafts.questions || []).forEach(function (q) {
+      out.push({ value: "q:" + q.questionNo, label: "제" + q.questionNo + "문 전체" });
+      var t = structTarget(r, q.questionNo);
+      var st = t && t.holder.structure;
+      if (st && st.status === "confirmed" && !st.single)
+        (st.parts || []).forEach(function (p) { out.push({ value: "q:" + q.questionNo + ":" + p.partId, label: "제" + q.questionNo + "문 · " + (p.label || p.partId) }); });
+    });
+    out.push({ value: "none", label: "미적용(채점에 쓰지 않음)" });
+    return out;
+  }
+
+  function scopeLabel(r, sc) {
+    if (sc.general) return "일반 주의사항";
+    if (sc.none) return "미적용";
+    if (!sc.partId) return "제" + sc.questionNo + "문 전체";
+    var t = structTarget(r, Number(sc.questionNo));
+    var p = t && t.holder.structure && (t.holder.structure.parts || []).filter(function (x) { return x.partId === sc.partId; })[0];
+    return "제" + sc.questionNo + "문 · " + (p ? p.label || p.partId : sc.partId + "(구조에 없음)");
+  }
+
+  /** 회차 공통 자료 텍스트가 바뀐 뒤 범위를 다시 찾아 옮긴다(요구 25.2·25.3·25.7). 못 찾은 범위는 그대로 두고 화면·응시가 확인 필요로 다룬다 */
+  function carryScopeMap(r, kind) {
+    var SA = structApi();
+    if (!SA || !Array.isArray(r.scopeMap)) return;
+    var text = scopeBaseText(r, kind);
+    r.scopeMap = r.scopeMap.map(function (x) {
+      if (!x || x.kind !== kind) return x;
+      var res = SA.resolveRangeRef(text, x.ref);
+      return res.status === "moved" ? Object.assign({}, x, { ref: Object.assign({}, x.ref, { s: res.s, e: res.e }) }) : x;
+    });
+  }
+
+  function scopeMapHtml(r, kind) {
+    var SA = structApi();
+    var sel = r.selected || {};
+    var own = sel.kind === "question" && draftFor(sel.no) && String(draftFor(sel.no)[kind] || "").trim();
+    if (own) return '<p class="mt-2 text-[10px] text-slate-500">이 문항 전용 ' + esc(SCOPE_KIND_LABEL[kind]) + "은(는) 이 문항에만 적용됩니다. 물음 응시에는 쓰지 않습니다(물음별 범위 지정은 회차 공통 자료에서 합니다).</p>";
+    var text = scopeBaseText(r, kind);
+    if (!SA || !text) return "";
+    var all = Array.isArray(r.scopeMap) ? r.scopeMap : [];
+    var rows = [];
+    var covered = [];
+    var lost = 0;
+    all.forEach(function (x, i) {
+      if (!x || x.kind !== kind) return;
+      var res = SA.resolveRangeRef(text, x.ref);
+      if (res.status === "needs_review") lost++;
+      else covered.push([res.s, res.e]);
+      rows.push('<li class="flex flex-wrap items-center gap-1.5 text-[11px]"><span class="px-1.5 py-0.5 rounded bg-sky-100 text-sky-800 font-bold">' + esc(scopeLabel(r, x.scope)) + "</span>" +
+        '<span class="' + (res.status === "needs_review" ? "text-rose-700 font-bold" : "text-slate-500") + '">' + (res.status === "needs_review" ? "원문에서 다시 찾지 못함(응시 차단)" : esc(text.slice(res.s, Math.min(res.e, res.s + 40)).replace(/\s+/g, " ")) + (res.e - res.s > 40 ? "…" : "")) + "</span>" +
+        '<button onclick="CPLAStudyLibrary.scopeRemove(' + i + ')" class="px-2 py-0.5 rounded border border-slate-200 bg-white text-[10px] font-bold">빼기</button></li>');
+    });
+    var rest = 0;
+    if (rows.length) {
+      var merged = SA.mergeRanges(covered);
+      var inCover = 0;
+      merged.forEach(function (m) { inCover += text.slice(m[0], m[1]).replace(/\s/g, "").length; });
+      rest = text.replace(/\s/g, "").length - inCover;
+    }
+    var opts = scopeTargets(r).map(function (o) { return '<option value="' + esc(o.value) + '">' + esc(o.label) + "</option>"; }).join("");
+    return (
+      '<div class="mt-3 p-3 rounded-xl bg-sky-50 border border-sky-100 space-y-1.5">' +
+      '<p class="text-[11px] font-extrabold text-slate-800">' + esc(SCOPE_KIND_LABEL[kind]) + " 적용 범위</p>" +
+      '<p class="text-[10px] text-slate-600">' + (rows.length
+        ? "지정한 부분만 해당 문항·물음의 채점에 씁니다. 다른 문항 기준은 넣지 않습니다." + (rest > 0 ? " 지정하지 않은 " + rest + "자는 채점에 쓰지 않습니다." : "")
+        : "지정 전 · 문항 응시는 기존처럼 이 자료 전체(배점표는 해당 문항 블록만)를 쓰고, 물음 응시에는 쓰지 않습니다.") + "</p>" +
+      (lost ? '<p class="text-[10px] text-rose-700 font-bold">다시 찾지 못한 범위 ' + lost + "개가 있어 이 자료를 쓰는 응시를 막습니다. 빼고 다시 지정해 주세요.</p>" : "") +
+      (rows.length ? '<ul class="space-y-1">' + rows.join("") + "</ul>" : "") +
+      '<details class="text-[11px]"><summary class="cursor-pointer font-bold text-slate-700">범위 지정하기</summary>' +
+      '<textarea id="lib-scope-src" readonly class="w-full h-28 mt-1 p-2 rounded-lg border border-slate-200 bg-white text-[11px] leading-relaxed">' + esc(text) + "</textarea>" +
+      '<div class="flex flex-wrap items-center gap-1.5 mt-1"><select id="lib-scope-target" class="px-1 py-0.5 rounded border border-slate-200 text-[10px] max-w-[16rem]">' + opts + "</select>" +
+      '<button onclick="CPLAStudyLibrary.scopeAssign(\'' + kind + '\')" class="px-2 py-1 rounded-lg text-[10px] font-bold bg-white border border-slate-200 text-slate-700">선택 영역 지정</button></div>' +
+      "</details></div>"
+    );
+  }
+
+  /** 선택한 원문 영역을 고른 대상(문항·물음·일반 주의사항·미적용)에 지정한다. 원문은 바뀌지 않고 위치만 저장한다 */
+  async function scopeAssign(kind) {
+    var r = S.review, SA = structApi();
+    if (!r || !SA || !SCOPE_KIND_LABEL[kind]) return;
+    var text = scopeBaseText(r, kind);
+    var ta = el("lib-scope-src");
+    if (!text || !ta || ta.value !== text) return toast("범위를 지정할 원문을 다시 열어 주세요.");
+    var s = ta.selectionStart, e = ta.selectionEnd;
+    while (s < e && /\s/.test(text.charAt(s))) s++;
+    while (e > s && /\s/.test(text.charAt(e - 1))) e--;
+    var ref = e > s ? SA.makeRangeRef(text, s, e) : null;
+    if (!ref) return toast("원문에서 지정할 영역을 먼저 드래그해 선택해 주세요.");
+    var v = String((el("lib-scope-target") || {}).value || "");
+    var scope = v === "general" ? { general: true } : v === "none" ? { none: true } : null;
+    var m = /^q:(\d+)(?::(.+))?$/.exec(v);
+    if (m) scope = m[2] ? { questionNo: Number(m[1]), partId: m[2] } : { questionNo: Number(m[1]) };
+    if (!scope) return toast("적용할 대상을 고르세요.");
+    var list = Array.isArray(r.scopeMap) ? r.scopeMap.slice() : [];
+    var dup = list.some(function (x) { return x && x.kind === kind && x.ref && x.ref.s === ref.s && x.ref.e === ref.e && JSON.stringify(x.scope) === JSON.stringify(scope); });
+    if (dup) return toast("이미 같은 범위를 같은 대상에 지정했습니다.");
+    list.push({ kind: kind, scope: scope, ref: ref });
+    r.scopeMap = list; // 검증 상태 기록(r.checked)은 켜지 않는다: 범위 지정만으로 기존 회차의 배점표 적용이 바뀌지 않게 한다
+    await persistDrafts(r);
+    renderReviewPanes();
+  }
+
+  async function scopeRemove(index) {
+    var r = S.review;
+    if (!r || !Array.isArray(r.scopeMap) || !r.scopeMap[index]) return;
+    r.scopeMap = r.scopeMap.filter(function (x, i) { return i !== index; });
+    await persistDrafts(r);
+    renderReviewPanes();
+  }
+
+  // ---------------------------------------------------------------- 5단계: 등록한 회차에서 고친 문항 자료의 명시적 반영 (요구 6.3·6.4, 후속 과제)
+
+  var APPLY_FIELDS = [
+    { draft: "question", rec: "question", orig: "sourceOriginalQuestion", label: "문제" },
+    { draft: "modelAnswer", rec: "rubric", orig: "sourceOriginalModelAnswer", label: "모범답안" },
+    { draft: "instructorFeedback", rec: "instructorFeedback", orig: null, label: "문항 전용 채점평", trim: true },
+    { draft: "gradingRubric", rec: "gradingRubric", orig: null, label: "문항 전용 배점표", trim: true },
+  ];
+
+  /** 같은 회차·번호의 등록 문항. 둘 이상이면 어느 것인지 정할 수 없어 null */
+  function registeredRecord(r, no) {
+    var list = (db().questions || []).filter(function (q) {
+      return q && q.sourceRoundId === r.roundId && (!q.sourceMaterialId || q.sourceMaterialId === r.materialId) && q.sourceQuestionNo === no;
+    });
+    return list.length === 1 ? list[0] : null;
+  }
+
+  function fieldValue(f, holder, key) {
+    var v = String((holder && holder[key]) == null ? "" : holder[key]);
+    return f.trim ? v.trim() : v;
+  }
+
+  /** 화면을 연 때의 등록 문항 값. 반영할 때 그 사이 다른 곳(문제 관리·다른 기기)에서 바뀐 필드를 덮지 않으려고 둔다 */
+  function recordSnapshots(r) {
+    var out = {};
+    (r.drafts.questions || []).forEach(function (d) {
+      var rec = registeredRecord(r, d.questionNo);
+      if (!rec) return;
+      out[d.questionNo] = {};
+      APPLY_FIELDS.forEach(function (f) { out[d.questionNo][f.rec] = fieldValue(f, rec, f.rec); });
+    });
+    return out;
+  }
+
+  /** 검토 초안과 등록 문항의 차이. apply: 반영할 필드, conflicts: 화면을 연 뒤 등록 문항이 따로 바뀐 필드(덮지 않는다) */
+  function editPlan(r, no) {
+    var d = draftFor(no), rec = registeredRecord(r, no);
+    var out = { draft: d, record: rec, apply: [], conflicts: [] };
+    if (!d || !rec) return out;
+    var base = (r.recordBase && r.recordBase[no]) || null;
+    APPLY_FIELDS.forEach(function (f) {
+      var dv = fieldValue(f, d, f.draft), rv = fieldValue(f, rec, f.rec);
+      if (dv === rv) return;
+      if (!base || base[f.rec] !== rv) out.conflicts.push(f);
+      else out.apply.push(f);
+    });
+    return out;
+  }
+
+  function applyEditsHtml(r, no) {
+    if (!r || !r.approved) return "";
+    var plan = editPlan(r, no);
+    if (!plan.record) return plan.draft ? '<p class="mt-2 text-[10px] text-amber-800">등록된 제' + no + "문 레코드를 하나로 찾지 못해 이 화면의 수정은 모의고사에 반영할 수 없습니다.</p>" : "";
+    if (!plan.apply.length && !plan.conflicts.length) return "";
+    return (
+      '<div class="mt-2 p-2.5 rounded-xl bg-amber-50 border border-amber-100 space-y-1">' +
+      (plan.apply.length ? '<p class="text-[11px] font-extrabold text-amber-800">모의고사에 아직 반영하지 않은 수정: ' + esc(plan.apply.map(function (f) { return f.label; }).join(", ")) + "</p>" : "") +
+      (plan.conflicts.length ? '<p class="text-[10px] text-rose-700 font-bold">화면을 연 뒤 등록 문항이 따로 바뀐 항목(' + esc(plan.conflicts.map(function (f) { return f.label; }).join(", ")) + ")은 덮지 않습니다. 화면을 다시 열어 확인해 주세요.</p>" : "") +
+      '<p class="text-[10px] text-slate-600">반영하면 모의고사 문항이 바뀌고 최초 원문은 보존됩니다. 이미 본 시험 기록은 바뀌지 않습니다.</p>' +
+      (plan.apply.length ? '<button onclick="CPLAStudyLibrary.applyEditsToRegistered(' + no + ')" class="px-3 py-1.5 rounded-lg bg-amber-600 text-white text-[11px] font-bold">모의고사 문항에 반영</button>' : "") +
+      "</div>"
+    );
+  }
+
+  /**
+   * 등록한 회차의 검토 화면에서 고친 문제·모범답안·문항 전용 채점평·배점표를 같은 문항 레코드(id 유지)에 반영한다(요구 6.1·6.3).
+   * 사용자가 누를 때만 반영하고, 화면을 연 뒤 등록 문항이 따로 바뀐 필드는 덮지 않는다. 문제·모범답안은 처음 고칠 때 원문을 보존한다(markEdited).
+   */
+  async function applyEditsToRegistered(no) {
+    var r = S.review;
+    if (!r || !r.approved) return;
+    var plan = editPlan(r, no);
+    if (!plan.record) return showError("등록된 제" + no + "문 레코드를 하나로 찾지 못해 반영하지 않았습니다.");
+    if (!plan.apply.length) return toast(plan.conflicts.length ? "등록 문항이 화면을 연 뒤 따로 바뀌어 반영하지 않았습니다. 화면을 다시 열어 주세요." : "반영할 수정 내용이 없습니다.");
+    var d = plan.draft;
+    if (plan.apply.some(function (f) { return f.rec === "question"; }) && !String(d.question || "").trim()) return showError("문제를 비운 채로는 반영할 수 없습니다.");
+    var labels = plan.apply.map(function (f) { return f.label; }).join(", ");
+    if (!confirm("제" + no + "문의 " + labels + " 수정 내용을 모의고사 문항에 반영할까요?\n최초 원문은 보존되고, 이미 본 시험 기록은 바뀌지 않습니다." + (plan.conflicts.length ? "\n\n따로 바뀐 항목(" + plan.conflicts.map(function (f) { return f.label; }).join(", ") + ")은 반영하지 않습니다." : ""))) return;
+    var list = db().questions;
+    var idx = list.indexOf(plan.record);
+    var next = plan.record;
+    var shared = r.drafts.shared || {};
+    plan.apply.forEach(function (f) {
+      var v = fieldValue(f, d, f.draft);
+      if (f.orig) {
+        next = CORE.markEdited(next, f.rec, f.orig, v); // 원문 보존·배점 확인 해제·구조 재검증(작업 4.12)
+        return;
+      }
+      next = Object.assign({}, next, { edited: true });
+      var had = !!String(plan.record[f.rec] || "").trim() || !!String(shared[f.rec] || "").trim();
+      if (f.rec === "gradingRubric") {
+        if (v) next.gradingRubric = v;
+        else delete next.gradingRubric;
+        var edits = d.gradingRubricEdits || [];
+        next.gradingRubricEdits = v && edits.length ? edits.slice() : undefined;
+        var qv = v ? verifyForQuestion(r, d, "gradingRubric") : null;
+        var qs = v ? tableState(r, tableByKey(r, "q" + no)) : null;
+        next.scoreTableVerify = qv ? { warnings: (qv.warnings || []).map(function (w) { return w.message || String(w); }), statedTotal: qv.statedTotal, verifyState: qs ? qs.state : undefined, verifiedHash: qs ? qs.hash : undefined } : null;
+        next.hasGradingRubric = !!v || !!String(shared.gradingRubric || "").trim();
+      } else {
+        next.instructorFeedback = v;
+        next.hasInstructorFeedback = !!v || !!String(shared.instructorFeedback || "").trim();
+      }
+      // 원래 없던 자료를 새로 넣었으면 그 자료를 적용 대상으로 켠다(있던 자료의 사용자 선택은 바꾸지 않는다)
+      if (v && !had) next.materialLink = Object.assign({}, next.materialLink, f.rec === "gradingRubric" ? { gradingRubric: true } : { instructorFeedback: true });
+    });
+    if (plan.apply.some(function (f) { return f.rec === "rubric"; }) && String(next.rubric || "").trim() && !String(plan.record.rubric || "").trim())
+      next.materialLink = Object.assign({}, next.materialLink, { modelAnswer: true });
+    if (idx >= 0) list[idx] = next;
+    // 반영한 값을 새 기준으로 삼고, 문제 텍스트 기준인 배점 확인 상태를 초안에 맞춘다
+    r.recordBase = r.recordBase || {};
+    r.recordBase[no] = {};
+    APPLY_FIELDS.forEach(function (f) { r.recordBase[no][f.rec] = fieldValue(f, next, f.rec); });
+    d.scoreConfirmed = next.originalMaxScoreConfirmed === true;
+    d.originalMaxScore = next.originalMaxScore == null ? null : next.originalMaxScore;
+    r.unregisteredEdits = (r.drafts.questions || []).some(function (q) { return editPlan(r, q.questionNo).apply.length > 0; });
+    saveDbFor(r);
+    await persistDrafts(r);
+    renderReviewPanes();
+    toast("제" + no + "문의 " + labels + " 수정 내용을 모의고사 문항에 반영했습니다.");
   }
 
   // ---------------------------------------------------------------- STEP 4 · 등록
@@ -3137,6 +3570,7 @@
       commonText: (r.segments || []).length ? keptOtherText(r) || undefined : (findRound(r.roundId, r.materialId) || {}).commonText,
       excludedSegments: (r.segments || []).length ? excludedMarks(r) : (findRound(r.roundId, r.materialId) || {}).excludedSegments,
       commonTextScope: r.commonScope || undefined, // 4단계: 공통 지문 적용 문항
+      scopeMap: Array.isArray(r.scopeMap) && r.scopeMap.length ? r.scopeMap.slice() : undefined, // 5단계: 강사 자료 적용 범위
     };
     var questions = (r.drafts.questions || [])
       .map(function (q, i) {
@@ -3258,9 +3692,10 @@
       '<h3 class="text-[13px] font-extrabold text-slate-800 mb-1">회차 공통 자료 적용</h3>' +
       '<p class="text-[11px] text-slate-500 mb-2">채점평·배점표는 문항마다 복사하지 않고 회차 1곳에 저장한 뒤 문항이 참조합니다.</p>' +
       '<div class="space-y-1.5">' +
-      selectionRow("modelAnswer", "모범답안", !!String(r.drafts.shared.originalInstructorFeedback || "").length || true, (r.drafts.questions[0] || {}).modelAnswer, sel.modelAnswer) +
-      selectionRow("instructorFeedback", "강사 채점평", !!String(r.drafts.shared.instructorFeedback || "").trim(), r.drafts.shared.instructorFeedback, sel.instructorFeedback, absentLabel(comp, "instructorFeedback")) +
-      selectionRow("gradingRubric", "강사 배점표", !!String(r.drafts.shared.gradingRubric || "").trim(), r.drafts.shared.gradingRubric, sel.gradingRubric, absentLabel(comp, "gradingRubric")) +
+      // 원래 없는 자료는 고를 수 없게 하고, 문항 전용 자료만 있어도 '있음'으로 본다(5단계: 표시와 실제 적용이 같게)
+      selectionRow("modelAnswer", "모범답안", materialPresent(r, "modelAnswer"), materialSample(r, "modelAnswer"), sel.modelAnswer, "원본에 없음") +
+      selectionRow("instructorFeedback", "강사 채점평", materialPresent(r, "instructorFeedback"), materialSample(r, "instructorFeedback"), sel.instructorFeedback, absentLabel(comp, "instructorFeedback")) +
+      selectionRow("gradingRubric", "강사 배점표", materialPresent(r, "gradingRubric"), materialSample(r, "gradingRubric"), sel.gradingRubric, absentLabel(comp, "gradingRubric")) +
       "</div>" +
       '<p class="text-[10px] text-slate-400 mt-2">' + esc(CORE.MATERIAL_NOTICE) + "</p>" +
       "</div>" +
@@ -3311,6 +3746,21 @@
       '<span class="text-[10px] text-slate-400">확인하지 않으면 확인되지 않은 배점으로 저장됩니다.</span></div>' +
       "</div>"
     );
+  }
+
+  /** 등록 화면의 자료 적용 선택: 회차 공통 자료 또는 등록 대상 문항 중 하나라도 그 자료가 있는가 */
+  function materialPresent(r, key) {
+    if (key !== "modelAnswer" && String(r.drafts.shared[key] || "").trim()) return true;
+    return (r.drafts.questions || []).some(function (q, i) {
+      return !(r.step4 && r.step4.include[i] === false) && !!String(q[key] || "").trim();
+    });
+  }
+
+  /** 글자 수 표시에 쓸 자료(회차 공통이 있으면 그것, 없으면 처음 나오는 문항 자료) */
+  function materialSample(r, key) {
+    if (key !== "modelAnswer" && String(r.drafts.shared[key] || "").trim()) return r.drafts.shared[key];
+    var q = (r.drafts.questions || []).filter(function (x) { return String(x[key] || "").trim(); })[0];
+    return q ? q[key] : "";
   }
 
   function selectionRow(key, label, available, text, applied, absent) {
@@ -3497,6 +3947,14 @@
     structRemovePart: structRemovePart,
     setCommonScope: setCommonScope,
     clearCommonScope: clearCommonScope,
+    rpPick: rpPick,
+    rpSet: rpSet,
+    rpClear: rpClear,
+    maSet: maSet,
+    maClear: maClear,
+    scopeAssign: scopeAssign,
+    scopeRemove: scopeRemove,
+    applyEditsToRegistered: applyEditsToRegistered,
     viewerStep: viewerStep,
     viewerZoom: viewerZoom,
     jumpToPage: jumpToPage,

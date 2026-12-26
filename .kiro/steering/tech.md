@@ -32,7 +32,7 @@ inclusion: always
 - **자르지 않고 413 거절**: `process-ai-convert`의 구조 분석 모드(`detect_rounds`, `extract_boundaries`, `extract_rubric_structure`). 본문 3.5MB, 페이지 목록 60,000자, 회차 원문 150,000자, 배점표 40,000자. 안내 문구에 해결 방법이 들어 있다.
 - **400 거절**: `exam-grounded-explain`(문제 12,000자, 답안 24,000자, 기준 발췌 16,000자)과 소형 API(`ai-tutor`, `compare-concepts`, `generate-paragraph`, `search-law`, `generate-outline`, `analyze-study-history`, `fc-assist`)는 `Input too long`을 돌려준다.
 - 예외: `process-ai-convert`의 `exam`·`flashcard` 모드는 원문을 3,000자에서 조용히 자른다.
-- 서버의 조용한 절단에 기대지 않는다. 학습자료 연결 문항은 `js/study-adapter.js`가 28,000자 초과를 먼저 검사해 채점 요청을 막는다(`js/app.js`). 학습자료 연결이 없는 기존 문항은 이 검사를 거치지 않아 서버가 자른다.
+- 서버의 조용한 절단에 기대지 않는다. 5단계부터 `js/app.js`가 응시 시작(문제·채점 기준), 제출(답안), 다시 채점 전에 `CPLAStudyAdapter.checkRequestLimits`로 서버와 같은 한도를 재고, 넘으면 요청을 보내지 않는다(직접 입력 문제 포함). 예외: 5단계 전에 시작한 진행 중 세션의 문제·채점 기준은 제출 때 다시 막지 않아 서버가 자를 수 있다.
 
 ## 테스트
 - `npm test`는 `scripts/*.test.mjs` 4개를 이름으로 지정해 실행한다(Node 내장 러너). 기준: 152개 통과. 외부 의존성이 없어 `npm install`은 필요 없다.
